@@ -49,7 +49,11 @@ pub fn int_key(i: usize) -> std::vec::Vec<u8> {
 /// Only used for testing
 #[cfg(all(feature = "std", not(miri)))]
 pub fn big_value(i: usize) -> std::vec::Vec<u8> {
-  ::std::format!("{i:0>width$}", width = 1_048_576).into_bytes()
+  let digits = ::std::format!("{i}");
+  let mut buf = ::std::vec![b'0'; 1_048_576usize.max(digits.len())];
+  let start = buf.len() - digits.len();
+  buf[start..].copy_from_slice(digits.as_bytes());
+  buf
 }
 
 /// Only used for testing

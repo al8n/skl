@@ -55,7 +55,6 @@ impl<C: BytesComparator> Builder<C> {
       .to_arena_options()
       .with_maximum_alignment(max_align)
       .map_anon::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator>()
-      .map_err(Into::into)
       .and_then(|arena| T::construct(arena, options, false, cmp).map_err(invalid_data))
   }
 

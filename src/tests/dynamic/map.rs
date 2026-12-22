@@ -1674,22 +1674,6 @@ macro_rules! __dynamic_map_tests {
       $crate::tests::dynamic::map::reopen_mmap4::<$ty>($prefix);
     }
 
-    // #[cfg(not(miri))]
-    // mod high_compression {
-    //   use super::*;
-
-    //   __unit_tests!($crate::tests::map |$prefix, $ty, $crate::tests::TEST_HIGH_COMPRESSION_OPTIONS| {
-    //     #[cfg(feature = "std")]
-    //     concurrent_basic,
-    //     #[cfg(feature = "std")]
-    //     concurrent_basic2,
-    //     #[cfg(feature = "std")]
-    //     concurrent_one_key,
-    //     #[cfg(feature = "std")]
-    //     concurrent_one_key2,
-    //   });
-    // }
-
     $crate::__unit_tests!($crate::tests::dynamic::map |$prefix, $ty, $crate::tests::dynamic::BIG_TEST_OPTIONS| {
       #[cfg(all(feature = "std", not(miri)))]
       concurrent_basic_big_values,

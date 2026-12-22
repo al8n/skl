@@ -127,6 +127,113 @@ fn random_height_bounds_and_distribution() {
   }
 }
 
+#[test]
+fn fast_compression_reuses_exact_mvcc_key_without_prefix_scan() {
+  use crate::{
+    dynamic::{
+      multiple_version::{sync::SkipMap as DynamicMvcc, Map as DynamicMvccMap},
+      Builder as DynamicBuilder,
+    },
+    generic::{
+      multiple_version::{sync::SkipMap as GenericMvcc, Map as GenericMvccMap},
+      Ascend, Builder as GenericBuilder,
+    },
+    options::CompressionPolicy,
+    Arena as _, Height,
+  };
+
+  let long_key = [b'k'; 256];
+  let prefix_key = &long_key[..128];
+  let h1 = Height::MIN;
+
+  // Generic MVCC: exact-equal key reuse saves key bytes; prefix key allocates independently.
+  let gen_none = GenericBuilder::<Ascend>::new()
+    .with_capacity(64 * 1024)
+    .with_compression_policy(CompressionPolicy::None)
+    .alloc::<GenericMvcc<[u8], [u8]>>()
+    .unwrap();
+  let gen_fast = GenericBuilder::<Ascend>::new()
+    .with_capacity(64 * 1024)
+    .with_compression_policy(CompressionPolicy::Fast)
+    .alloc::<GenericMvcc<[u8], [u8]>>()
+    .unwrap();
+
+  gen_none
+    .insert_at_height(1, h1, long_key.as_slice(), b"v1".as_slice())
+    .unwrap();
+  gen_none
+    .insert_at_height(2, h1, long_key.as_slice(), b"v2".as_slice())
+    .unwrap();
+  gen_fast
+    .insert_at_height(1, h1, long_key.as_slice(), b"v1".as_slice())
+    .unwrap();
+  gen_fast
+    .insert_at_height(2, h1, long_key.as_slice(), b"v2".as_slice())
+    .unwrap();
+
+  assert!(
+    gen_fast.allocated() + 200 <= gen_none.allocated(),
+    "exact-equal MVCC key must be reused under CompressionPolicy::Fast"
+  );
+  assert_eq!(gen_fast.get(1, long_key.as_slice()).unwrap().value(), b"v1");
+  assert_eq!(gen_fast.get(2, long_key.as_slice()).unwrap().value(), b"v2");
+
+  // Prefix key is NOT scanned/aliased to `long_key`'s buffer.
+  let before_prefix_none = gen_none.allocated();
+  let before_prefix_fast = gen_fast.allocated();
+  gen_none
+    .insert_at_height(1, h1, prefix_key, b"vp".as_slice())
+    .unwrap();
+  gen_fast
+    .insert_at_height(1, h1, prefix_key, b"vp".as_slice())
+    .unwrap();
+  assert_eq!(
+    gen_fast.allocated() - before_prefix_fast,
+    gen_none.allocated() - before_prefix_none,
+    "prefix keys must not be scanned or aliased"
+  );
+  assert_eq!(gen_fast.get(1, prefix_key).unwrap().value(), b"vp");
+
+  // Dynamic MVCC: identical contract.
+  let dyn_none = DynamicBuilder::new()
+    .with_capacity(64 * 1024)
+    .with_compression_policy(CompressionPolicy::None)
+    .alloc::<DynamicMvcc>()
+    .unwrap();
+  let dyn_fast = DynamicBuilder::new()
+    .with_capacity(64 * 1024)
+    .with_compression_policy(CompressionPolicy::Fast)
+    .alloc::<DynamicMvcc>()
+    .unwrap();
+
+  dyn_none
+    .insert_at_height(1, h1, long_key.as_slice(), b"v1")
+    .unwrap();
+  dyn_none
+    .insert_at_height(2, h1, long_key.as_slice(), b"v2")
+    .unwrap();
+  dyn_fast
+    .insert_at_height(1, h1, long_key.as_slice(), b"v1")
+    .unwrap();
+  dyn_fast
+    .insert_at_height(2, h1, long_key.as_slice(), b"v2")
+    .unwrap();
+
+  assert!(dyn_fast.allocated() + 200 <= dyn_none.allocated());
+  assert_eq!(dyn_fast.get(1, long_key.as_slice()).unwrap().value(), b"v1");
+  assert_eq!(dyn_fast.get(2, long_key.as_slice()).unwrap().value(), b"v2");
+
+  let dyn_before_none = dyn_none.allocated();
+  let dyn_before_fast = dyn_fast.allocated();
+  dyn_none.insert_at_height(1, h1, prefix_key, b"vp").unwrap();
+  dyn_fast.insert_at_height(1, h1, prefix_key, b"vp").unwrap();
+  assert_eq!(
+    dyn_fast.allocated() - dyn_before_fast,
+    dyn_none.allocated() - dyn_before_none
+  );
+  assert_eq!(dyn_fast.get(1, prefix_key).unwrap().value(), b"vp");
+}
+
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __unit_tests {

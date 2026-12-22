@@ -32,9 +32,6 @@ pub(crate) const TEST_OPTIONS_WITH_OPTIMISTIC_FREELIST: Builder = Builder::new()
 pub(crate) const TEST_OPTIONS_WITH_PESSIMISTIC_FREELIST: Builder = Builder::new()
   .with_capacity(ARENA_SIZE as u32)
   .with_freelist(rarena_allocator::Freelist::Pessimistic);
-// pub(crate) const TEST_HIGH_COMPRESSION_OPTIONS: Options = Options::new()
-//   .with_capacity(ARENA_SIZE as u32)
-//   .with_compression_policy(crate::CompressionPolicy::High);
 #[cfg(all(
   all(feature = "std", not(miri)),
   any(

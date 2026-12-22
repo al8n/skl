@@ -57,22 +57,22 @@ pub mod unsync {
   #[repr(transparent)]
   pub struct SkipMap<K: ?Sized, V: ?Sized, C = Ascend>(SkipList<K, V, C>);
 
-  impl<K: ?Sized, V: ?Sized> Clone for SkipMap<K, V> {
+  impl<K: ?Sized, V: ?Sized, C: Clone> Clone for SkipMap<K, V, C> {
     #[inline]
     fn clone(&self) -> Self {
       Self(self.0.clone())
     }
   }
 
-  impl<K: ?Sized, V: ?Sized> From<SkipList<K, V>> for SkipMap<K, V> {
+  impl<K: ?Sized, V: ?Sized, C> From<SkipList<K, V, C>> for SkipMap<K, V, C> {
     #[inline]
-    fn from(list: SkipList<K, V>) -> Self {
+    fn from(list: SkipList<K, V, C>) -> Self {
       Self(list)
     }
   }
 
-  impl<K: ?Sized + 'static, V: ?Sized + 'static> crate::traits::List for SkipMap<K, V> {
-    type Constructable = SkipList<K, V>;
+  impl<K: ?Sized + 'static, V: ?Sized + 'static, C> crate::traits::List for SkipMap<K, V, C> {
+    type Constructable = SkipList<K, V, C>;
 
     #[inline]
     fn as_ref(&self) -> &Self::Constructable {
@@ -93,14 +93,17 @@ pub mod unsync {
     }
   }
 
-  impl<K, V> super::Map<K, V> for SkipMap<K, V>
+  impl<K, V, C> super::Map<K, V, C> for SkipMap<K, V, C>
   where
     K: ?Sized + 'static,
     V: ?Sized + 'static,
+    C: 'static,
   {
     type Allocator = Allocator;
     type RefCounter = RefCounter;
   }
+
+  __define_generic_writer!(unsync, __writer_methods_generic_unique);
 }
 
 /// Implementations for concurrent environments.
@@ -201,6 +204,8 @@ pub mod sync {
     type Allocator = Allocator;
     type RefCounter = RefCounter;
   }
+
+  __define_generic_writer!(sync, __writer_methods_generic_unique);
 }
 
 /// A fast, ARENA based `SkipMap` that supports forward and backward iteration.

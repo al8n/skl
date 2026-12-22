@@ -20,6 +20,9 @@ mod allocator;
 
 pub use allocator::GenericAllocator;
 
+#[macro_use]
+mod writer;
+
 /// The dynamic key-value type `SkipMap`s.
 pub mod dynamic;
 
@@ -102,6 +105,11 @@ impl<P> Default for Inserter<'_, P> {
 }
 
 impl<P> Inserter<'_, P> {
+  #[inline]
+  pub(crate) const fn height(&self) -> u32 {
+    self.height
+  }
+
   #[inline]
   pub(crate) fn reset(&mut self) {
     self.height = 0;

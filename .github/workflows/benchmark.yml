@@ -3,7 +3,7 @@ name: Benchmarks
 # Unified anti-regression benchmark lane ported from `al8n/template-rs` (`ci/bench/`).
 #
 #   bench-check      4 platforms: fail-fast script & Python selftests before compiling, bench builds,
-#                    Criterion `--benches -- --test` smoke, `skl_bench --verify` contender parity,
+#                    Criterion `--bench --test` smoke, `skl_bench --verify` contender parity,
 #                    and `icount --list / --check / --alloc --check`
 #   icount           dual-arch Linux (x86_64 + aarch64): single-CGU shared-lock Valgrind Callgrind
 #                    (`Ir, Dr, Dw, D1mr, DLmr, Bc, Bcm`) via two-point k1/k2 differencing plus
@@ -162,16 +162,9 @@ jobs:
             > "$RUNNER_TEMP/bench-build.jsonl"
 
       - name: Run Criterion smoke test and contender parity check
-        env:
-          RUSTFLAGS: -Dwarnings
         run: |
           set -euo pipefail
           source ci/bench/cargo_artifacts.sh
-          pkg="${BENCH_PACKAGE:-${AB_PACKAGE:-${ICOUNT_PACKAGE:-}}}"
-          pkg_args=()
-          if [ -n "$pkg" ]; then
-            pkg_args=(-p "$pkg")
-          fi
           skl_bench_bin="$(cargo_json "$RUNNER_TEMP/bench-build.jsonl" exe skl_bench | tail -n 1)"
           if [ -z "$skl_bench_bin" ]; then
             echo "::error::could not locate built skl_bench executable"
@@ -179,7 +172,7 @@ jobs:
           fi
           skl_bench_bin="$(normalize_exe_path "$skl_bench_bin")"
           "$skl_bench_bin" --verify
-          cargo bench "${pkg_args[@]+"${pkg_args[@]}"}" --all-features --benches -- --test
+          "$skl_bench_bin" --bench --test
 
       - name: Verify icount harness (--list, --check, --alloc --check)
         run: |

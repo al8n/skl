@@ -29,6 +29,9 @@ REQUIRED_EVENTS = ("Ir", "Dr", "Dw", "D1mr", "D1mw", "DLmr", "DLmw", "Bc", "Bcm"
 DISPLAY_METRICS = ("Ir", "D1mr", "DLmr", "Bc", "Bcm")
 MONOTONIC_METRICS = ("Ir", "Dr", "Dw", "Bc")
 LINEARITY_TOLERANCE = 0.10
+# Cache-miss counters on L2-resident workloads can differ by a few startup misses
+# across independent processes when per-iteration misses are 0.
+MISS_NOISE_SLACK = 8
 CACHE_SIM_ARGS = (
     "--cache-sim=yes",
     "--I1=32768,8,64",
@@ -118,7 +121,8 @@ def compute_per_iter(
             )
 
     for metric in REQUIRED_EVENTS:
-        if t3[metric] < t1[metric]:
+        slack = 0 if metric in MONOTONIC_METRICS else MISS_NOISE_SLACK
+        if t3[metric] + slack < t1[metric]:
             raise ValueError(
                 f"negative slope on {metric} for `{side}` `{row}`: "
                 f"{metric}({base_n})={t1[metric]}, {metric}({3 * base_n})={t3[metric]}"
@@ -143,7 +147,7 @@ def compute_per_iter(
         )
 
     span = float(2 * base_n)
-    return {ev: (t3[ev] - t1[ev]) / span for ev in REQUIRED_EVENTS}
+    return {ev: max(0.0, (t3[ev] - t1[ev]) / span) for ev in REQUIRED_EVENTS}
 
 
 def detect_host_triple() -> str:
@@ -730,6 +734,27 @@ def selftest() -> int:
             expect("non-monotonic Ir fails", False, "unexpectedly succeeded")
         except ValueError as err:
             expect("non-monotonic Ir fails", "non-monotonic Ir" in str(err), str(err))
+
+        # Tiny startup DLmr jitter (within MISS_NOISE_SLACK) clamps to 0.0.
+        dlmr_jitter = {
+            10: {k: 100 for k in REQUIRED_EVENTS} | {"Ir": 10000, "DLmr": 1702},
+            20: {k: 200 for k in REQUIRED_EVENTS} | {"Ir": 20000, "DLmr": 1702},
+            30: {k: 300 for k in REQUIRED_EVENTS} | {"Ir": 30000, "DLmr": 1701},
+        }
+        jitter_res = compute_per_iter("base", row, 10, dlmr_jitter)
+        expect("tiny DLmr startup jitter clamps to 0.0", jitter_res["DLmr"] == 0.0, str(jitter_res))
+
+        # Large negative DLmr slope (> MISS_NOISE_SLACK) must still fail.
+        dlmr_neg = {
+            10: {k: 100 for k in REQUIRED_EVENTS} | {"Ir": 10000, "DLmr": 1700},
+            20: {k: 200 for k in REQUIRED_EVENTS} | {"Ir": 20000, "DLmr": 1650},
+            30: {k: 300 for k in REQUIRED_EVENTS} | {"Ir": 30000, "DLmr": 1600},
+        }
+        try:
+            compute_per_iter("base", row, 10, dlmr_neg)
+            expect("large negative DLmr slope fails", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("large negative DLmr slope fails", "negative slope on DLmr" in str(err), str(err))
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

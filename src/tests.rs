@@ -308,6 +308,19 @@ fn rejects_legacy_v0_mmap_before_construct() {
     },
   };
 
+  fn assert_version_rejected<T>(cap: u32, res: std::io::Result<T>) {
+    let err = match res {
+      Ok(_) => panic!("expected legacy v0 mmap (cap={cap}) to be rejected"),
+      Err(err) => err,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let msg = err.to_string();
+    assert!(
+      msg.contains("expected version 1, but found version 0") || msg == "bad version",
+      "unexpected error for legacy v0 mmap (cap={cap}): {msg}"
+    );
+  }
+
   let dir = ::tempfile::tempdir().unwrap();
   for cap in [512u32, 4096u32] {
     let path = dir.path().join(::std::format!("legacy_v0_{cap}.skl"));
@@ -326,64 +339,45 @@ fn rejects_legacy_v0_mmap_before_construct() {
       arena.flush().unwrap();
     }
 
-    let assert_version_rejected = |err: std::io::Error| {
-      assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-      let msg = err.to_string();
-      assert!(
-        msg.contains("expected version 1, but found version 0") || msg == "bad version",
-        "unexpected error for legacy v0 mmap (cap={cap}): {msg}"
-      );
-    };
-
     unsafe {
+      assert_version_rejected(cap, DynamicBuilder::new().map::<DynamicUnique, _>(&path));
       assert_version_rejected(
-        DynamicBuilder::new()
-          .map::<DynamicUnique, _>(&path)
-          .unwrap_err(),
-      );
-      assert_version_rejected(
+        cap,
         DynamicBuilder::new()
           .with_read(true)
           .with_write(true)
-          .map_mut::<DynamicUnique, _>(&path)
-          .unwrap_err(),
+          .map_mut::<DynamicUnique, _>(&path),
       );
+      assert_version_rejected(cap, DynamicBuilder::new().map::<DynamicMvcc, _>(&path));
       assert_version_rejected(
-        DynamicBuilder::new()
-          .map::<DynamicMvcc, _>(&path)
-          .unwrap_err(),
-      );
-      assert_version_rejected(
+        cap,
         DynamicBuilder::new()
           .with_read(true)
           .with_write(true)
-          .map_mut::<DynamicMvcc, _>(&path)
-          .unwrap_err(),
+          .map_mut::<DynamicMvcc, _>(&path),
       );
 
       assert_version_rejected(
-        GenericBuilder::<Ascend>::new()
-          .map::<GenericUnique<[u8], [u8]>, _>(&path)
-          .unwrap_err(),
+        cap,
+        GenericBuilder::<Ascend>::new().map::<GenericUnique<[u8], [u8]>, _>(&path),
       );
       assert_version_rejected(
+        cap,
         GenericBuilder::<Ascend>::new()
           .with_read(true)
           .with_write(true)
-          .map_mut::<GenericUnique<[u8], [u8]>, _>(&path)
-          .unwrap_err(),
+          .map_mut::<GenericUnique<[u8], [u8]>, _>(&path),
       );
       assert_version_rejected(
-        GenericBuilder::<Ascend>::new()
-          .map::<GenericMvcc<[u8], [u8]>, _>(&path)
-          .unwrap_err(),
+        cap,
+        GenericBuilder::<Ascend>::new().map::<GenericMvcc<[u8], [u8]>, _>(&path),
       );
       assert_version_rejected(
+        cap,
         GenericBuilder::<Ascend>::new()
           .with_read(true)
           .with_write(true)
-          .map_mut::<GenericMvcc<[u8], [u8]>, _>(&path)
-          .unwrap_err(),
+          .map_mut::<GenericMvcc<[u8], [u8]>, _>(&path),
       );
     }
   }

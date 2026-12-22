@@ -267,6 +267,18 @@ def build_icount_target(
 
     proc = subprocess.run(cmd, cwd=tree, env=env, stdout=subprocess.PIPE, text=True)
     if proc.returncode != 0:
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("reason") == "compiler-message":
+                rendered = (msg.get("message") or {}).get("rendered")
+                if rendered:
+                    sys.stderr.write(rendered)
         die(f"`{' '.join(cmd)}` failed in `{tree}` with exit code {proc.returncode}")
 
     exe = None

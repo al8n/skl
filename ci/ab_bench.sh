@@ -145,16 +145,36 @@ rpath = false
 EOF
 }
 
+dump_json_errors() {
+  local build_json="$1"
+  python3 - "$build_json" <<'PY' >&2
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    for line in handle:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        msg = json.loads(line)
+        if msg.get("reason") == "compiler-message":
+            rendered = (msg.get("message") or {}).get("rendered")
+            if rendered:
+                sys.stderr.write(rendered)
+PY
+}
+
 build_direct() {
   local side_name="$1"
   local tree="$2"
   local target_dir="$3"
-  (
+  if ! (
     cd "$tree"
     env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS "${target_rustflags_var}=${target_flags}" \
       CARGO_TARGET_DIR="$target_dir" \
       cargo bench -p skl --target "$host_triple" --bench skl_bench --no-run --message-format=json
-  ) >"$work/build-${side_name}.json"
+  ) >"$work/build-${side_name}.json"; then
+    dump_json_errors "$work/build-${side_name}.json"
+    exit 1
+  fi
   extract_exe "$work/build-${side_name}.json" "skl_bench"
 }
 
@@ -162,12 +182,15 @@ build_harness() {
   local side_name="$1"
   local harness_dir="$2"
   local target_dir="$3"
-  (
+  if ! (
     cd "$harness_dir"
     env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS "${target_rustflags_var}=${target_flags}" \
       CARGO_TARGET_DIR="$target_dir" \
       cargo build --release --target "$host_triple" --bin skl_bench --message-format=json
-  ) >"$work/build-${side_name}.json"
+  ) >"$work/build-${side_name}.json"; then
+    dump_json_errors "$work/build-${side_name}.json"
+    exit 1
+  fi
   extract_exe "$work/build-${side_name}.json" "skl_bench"
 }
 

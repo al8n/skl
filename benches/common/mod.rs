@@ -316,8 +316,8 @@ pub fn run_skl_generic_insert(
     .get(keys[keys.len() - 1].as_slice())
     .expect("last key must exist");
   let checksum = (map.len() as u64)
-    ^ fold_bytes(first.value()).rotate_left(11)
-    ^ fold_bytes(last.value()).rotate_left(23);
+    ^ fold_bytes(first.raw_value()).rotate_left(11)
+    ^ fold_bytes(last.raw_value()).rotate_left(23);
   black_box(checksum)
 }
 
@@ -343,8 +343,8 @@ pub fn run_skl_generic_prefix_insert(
     .get(keys[keys.len() - 1].as_slice())
     .expect("last prefix key must exist");
   let checksum = (map.len() as u64)
-    ^ fold_bytes(first.value()).rotate_left(11)
-    ^ fold_bytes(last.value()).rotate_left(23);
+    ^ fold_bytes(first.raw_value()).rotate_left(11)
+    ^ fold_bytes(last.raw_value()).rotate_left(23);
   black_box(checksum)
 }
 
@@ -424,7 +424,7 @@ pub fn run_skl_mvcc_insert(
     .expect("latest version must exist");
   let checksum = (map.len() as u64)
     ^ map.maximum_version().rotate_left(7)
-    ^ fold_bytes(latest.value()).rotate_left(19);
+    ^ fold_bytes(latest.raw_value()).rotate_left(19);
   black_box(checksum)
 }
 
@@ -434,7 +434,7 @@ pub fn run_skl_generic_get_hit(map: &GenericSkipMap<[u8], [u8]>, data: &Workload
     let ent = map
       .get(data.rand_keys[idx].as_slice())
       .expect("hit query must find key");
-    acc = acc.wrapping_add(fold_bytes(ent.value()));
+    acc = acc.wrapping_add(fold_bytes(ent.raw_value()));
   }
   black_box(acc)
 }
@@ -456,7 +456,7 @@ pub fn run_skl_mvcc_get_hit(map: &MvccSkipMap<[u8], [u8]>, data: &WorkloadData) 
     let ent = map
       .get(1, data.rand_keys[idx].as_slice())
       .expect("mvcc hit query must find key");
-    acc = acc.wrapping_add(fold_bytes(ent.value()));
+    acc = acc.wrapping_add(fold_bytes(ent.raw_value()));
   }
   black_box(acc)
 }
@@ -487,7 +487,7 @@ pub fn run_skl_generic_range_scan(map: &GenericSkipMap<[u8], [u8]>, data: &Workl
   let mut acc = 0u64;
   for (lo, hi) in &data.range_windows {
     for ent in map.range(lo.as_slice()..hi.as_slice()) {
-      acc = fold_ordered_entry(acc, ent.raw_key(), ent.value());
+      acc = fold_ordered_entry(acc, ent.raw_key(), ent.raw_value());
     }
   }
   black_box(acc)
@@ -553,7 +553,7 @@ pub fn run_skl_concurrent_rw_mix(
           let ent = m
             .get(pre_keys[idx].as_slice())
             .expect("preloaded key must remain readable");
-          local = local.wrapping_add(fold_bytes(ent.value()));
+          local = local.wrapping_add(fold_bytes(ent.raw_value()));
         }
         acc_ref.fetch_add(local, Ordering::Relaxed);
       });
@@ -617,7 +617,7 @@ pub fn run_skl_mvcc_concurrent_rw_mix(
           let ent = m
             .get(1, pre_keys[idx].as_slice())
             .expect("preloaded mvcc key must remain readable at version 1");
-          local = local.wrapping_add(fold_bytes(ent.value()));
+          local = local.wrapping_add(fold_bytes(ent.raw_value()));
         }
         acc_ref.fetch_add(local, Ordering::Relaxed);
       });

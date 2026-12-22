@@ -175,8 +175,14 @@ fn fast_compression_reuses_exact_mvcc_key_without_prefix_scan() {
     gen_fast.allocated() + 200 <= gen_none.allocated(),
     "exact-equal MVCC key must be reused under CompressionPolicy::Fast"
   );
-  assert_eq!(gen_fast.get(1, long_key.as_slice()).unwrap().value(), b"v1");
-  assert_eq!(gen_fast.get(2, long_key.as_slice()).unwrap().value(), b"v2");
+  assert_eq!(
+    gen_fast.get(1, long_key.as_slice()).unwrap().raw_value(),
+    b"v1"
+  );
+  assert_eq!(
+    gen_fast.get(2, long_key.as_slice()).unwrap().raw_value(),
+    b"v2"
+  );
 
   // Prefix key is NOT scanned/aliased to `long_key`'s buffer.
   let before_prefix_none = gen_none.allocated();
@@ -192,7 +198,7 @@ fn fast_compression_reuses_exact_mvcc_key_without_prefix_scan() {
     gen_none.allocated() - before_prefix_none,
     "prefix keys must not be scanned or aliased"
   );
-  assert_eq!(gen_fast.get(1, prefix_key).unwrap().value(), b"vp");
+  assert_eq!(gen_fast.get(1, prefix_key).unwrap().raw_value(), b"vp");
 
   // Dynamic MVCC: identical contract.
   let dyn_none = DynamicBuilder::new()
@@ -270,7 +276,7 @@ fn meta_cache_line_layout() {
     .alloc::<UniqueSkipMap<[u8], [u8]>>()
     .unwrap();
   u.insert(b"k".as_slice(), b"v".as_slice()).unwrap();
-  assert_eq!(u.get(b"k".as_slice()).unwrap().value(), b"v");
+  assert_eq!(u.get(b"k".as_slice()).unwrap().raw_value(), b"v");
 
   let m = Builder::<Ascend>::new()
     .with_capacity(1024)
@@ -278,7 +284,7 @@ fn meta_cache_line_layout() {
     .alloc::<MvccSkipMap<[u8], [u8]>>()
     .unwrap();
   m.insert(1, b"k".as_slice(), b"v".as_slice()).unwrap();
-  assert_eq!(m.get(1, b"k".as_slice()).unwrap().value(), b"v");
+  assert_eq!(m.get(1, b"k".as_slice()).unwrap().raw_value(), b"v");
 }
 
 #[macro_export]

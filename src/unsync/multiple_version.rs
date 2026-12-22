@@ -21,10 +21,6 @@ node!(
       type ValuePointer = UnsyncValuePointer;
       type Pointer = NodePointer;
 
-      fn set_version(&mut self, version: Version) {
-        self.version = version;
-      }
-
       impl WithVersion for VersionedNode {}
 
       node_pointer!(VersionedNode {

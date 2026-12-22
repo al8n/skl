@@ -4,23 +4,20 @@ use core::{
   ops::{Bound, RangeBounds},
 };
 
-use dbutils::{buffer::VacantBuffer, equivalentor::BytesComparator};
+use dbutils::equivalentor::BytesComparator;
 use rarena_allocator::offset::Allocator as _;
 
 use crate::{
   allocator::{Allocator, Meta, Node, NodePointer},
   error::Error,
   random_height,
-  types::{Height, ValueBuilder},
+  types::Height,
   Active, Header, MaybeTombstone, Version,
 };
 
 use super::{iterator, EntryRef, RefCounter, SkipList};
 
 mod update;
-
-type RemoveValueBuilder<E> =
-  ValueBuilder<std::boxed::Box<dyn Fn(&mut VacantBuffer<'_>) -> Result<usize, E>>>;
 
 impl<C, A, R> SkipList<C, A, R>
 where

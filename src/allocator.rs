@@ -1,16 +1,24 @@
 use dbutils::buffer::VacantBuffer;
 use either::Either;
-use rarena_allocator::offset::{Allocator as ArenaAllocator, Buffer, BytesRefMut};
+use rarena_allocator::offset::{
+  Allocator as ArenaAllocator, Buffer, ContiguousLayout, ContiguousReservation, PublishedSpan,
+  SubBump, SubBumpOwned, VacantBuffer as ArenaVacantBuffer,
+};
 
 use super::{
   decode_key_size_and_height, encode_key_size_and_height,
   error::{ArenaError, Error},
   options::Options,
-  types::{internal::ValuePointer as ValuePointerType, Height, KeyBuilder, ValueBuilder},
+  types::{internal::ValuePointer as ValuePointerType, Height},
   Version, REMOVE,
 };
 
-use core::{marker::PhantomData, mem, ptr::NonNull, sync::atomic::Ordering};
+use core::{
+  marker::PhantomData,
+  mem::{self, MaybeUninit},
+  ptr::NonNull,
+  sync::atomic::Ordering,
+};
 
 /// The allocator used to allocate nodes in the `SkipMap`.
 pub trait Allocator: Sealed {}
@@ -28,7 +36,113 @@ mod sealed {
 
   use super::*;
 
-  #[derive(Debug)]
+  /// Allocation source unifying direct `&Arena` access with per-writer `SubBump` handles.
+  pub(crate) trait AllocSource<A: ArenaAllocator> {
+    fn alloc_contiguous(
+      &mut self,
+      layout: &ContiguousLayout,
+    ) -> Result<ContiguousReservation<'_, A>, ArenaError>;
+
+    fn alloc_uninit(&mut self, size: u32) -> Result<ArenaVacantBuffer<'_, A>, ArenaError>;
+  }
+
+  impl<A: ArenaAllocator> AllocSource<A> for &A {
+    #[inline(always)]
+    fn alloc_contiguous(
+      &mut self,
+      layout: &ContiguousLayout,
+    ) -> Result<ContiguousReservation<'_, A>, ArenaError> {
+      (*self).alloc_contiguous(layout)
+    }
+
+    #[inline(always)]
+    fn alloc_uninit(&mut self, size: u32) -> Result<ArenaVacantBuffer<'_, A>, ArenaError> {
+      (*self).alloc_uninit(size)
+    }
+  }
+
+  impl<A: ArenaAllocator> AllocSource<A> for SubBump<'_, A> {
+    #[inline(always)]
+    fn alloc_contiguous(
+      &mut self,
+      layout: &ContiguousLayout,
+    ) -> Result<ContiguousReservation<'_, A>, ArenaError> {
+      SubBump::alloc_contiguous(self, layout)
+    }
+
+    #[inline(always)]
+    fn alloc_uninit(&mut self, size: u32) -> Result<ArenaVacantBuffer<'_, A>, ArenaError> {
+      SubBump::alloc_uninit(self, size)
+    }
+  }
+
+  impl<A: ArenaAllocator> AllocSource<A> for SubBumpOwned<A> {
+    #[inline(always)]
+    fn alloc_contiguous(
+      &mut self,
+      layout: &ContiguousLayout,
+    ) -> Result<ContiguousReservation<'_, A>, ArenaError> {
+      SubBumpOwned::alloc_contiguous(self, layout)
+    }
+
+    #[inline(always)]
+    fn alloc_uninit(&mut self, size: u32) -> Result<ArenaVacantBuffer<'_, A>, ArenaError> {
+      SubBumpOwned::alloc_uninit(self, size)
+    }
+  }
+
+  /// Two-lane key encoder: pre-encoded byte slices copy directly into uninitialized arena
+  /// storage without zero-filling, while builder closures receive a zeroed `VacantBuffer`.
+  pub(crate) enum KeyInput<'a, F> {
+    Slice(&'a [u8]),
+    Builder { max_size: u32, fill: F },
+  }
+
+  /// Two-lane value encoder: pre-encoded byte slices copy directly into uninitialized arena
+  /// storage without zero-filling, while builder closures receive a zeroed `VacantBuffer`.
+  pub(crate) enum ValueInput<'a, F> {
+    Slice(&'a [u8]),
+    Builder { max_size: u32, fill: F },
+  }
+
+  pub(crate) type NoBuilderFn<E> = for<'v> fn(&mut VacantBuffer<'v>) -> Result<usize, E>;
+
+  #[inline]
+  pub(crate) const fn slice_key<E>(bytes: &[u8]) -> KeyInput<'_, NoBuilderFn<E>> {
+    KeyInput::Slice(bytes)
+  }
+
+  #[inline]
+  pub(crate) const fn slice_value<E>(bytes: &[u8]) -> ValueInput<'_, NoBuilderFn<E>> {
+    ValueInput::Slice(bytes)
+  }
+
+  #[inline]
+  pub(crate) const fn no_value<E>() -> Option<ValueInput<'static, NoBuilderFn<E>>> {
+    None
+  }
+
+  impl<F> KeyInput<'_, F> {
+    #[inline]
+    fn reserved_size(&self) -> u32 {
+      match self {
+        Self::Slice(bytes) => bytes.len() as u32,
+        Self::Builder { max_size, .. } => *max_size,
+      }
+    }
+  }
+
+  impl<F> ValueInput<'_, F> {
+    #[inline]
+    fn reserved_size(&self) -> u32 {
+      match self {
+        Self::Slice(bytes) => bytes.len() as u32,
+        Self::Builder { max_size, .. } => *max_size,
+      }
+    }
+  }
+
+  #[derive(Debug, Clone, Copy)]
   pub struct Pointer {
     pub(crate) offset: u32,
     pub(crate) size: u32,
@@ -41,49 +155,314 @@ mod sealed {
     }
   }
 
+  #[derive(Debug, Clone, Copy)]
+  pub(crate) struct VacantKeySpan {
+    pub(crate) offset: u32,
+    pub(crate) len: u32,
+    pub(crate) memory_offset: u32,
+    pub(crate) memory_size: u32,
+  }
+
+  impl VacantKeySpan {
+    #[inline]
+    pub(crate) const fn empty(offset: u32) -> Self {
+      Self {
+        offset,
+        len: 0,
+        memory_offset: 0,
+        memory_size: 0,
+      }
+    }
+
+    #[inline]
+    pub(crate) const fn from_published(span: PublishedSpan) -> Self {
+      Self {
+        offset: span.offset(),
+        len: span.len(),
+        memory_offset: span.memory_offset(),
+        memory_size: span.memory_size(),
+      }
+    }
+
+    #[inline]
+    pub(crate) const fn into_separate_key(self) -> Option<SeparateKeySpan> {
+      if self.memory_size > 0 {
+        Some(SeparateKeySpan {
+          memory_offset: self.memory_offset,
+          memory_size: self.memory_size,
+          slack: self.memory_size - self.len,
+        })
+      } else {
+        None
+      }
+    }
+  }
+
+  /// RAII owner of a pre-allocated vacant key span until ownership transfers into `Deallocator`.
+  ///
+  /// Guarantees zero leaked bytes if a comparator panics during `find_splice`, if `find_splice`
+  /// finds an existing key, or if node allocation or a value builder fails or unwinds.
+  #[derive(Debug)]
+  pub(crate) struct VacantKeyGuard<'a, A: Sealed> {
+    arena: &'a A,
+    span: VacantKeySpan,
+    armed: bool,
+  }
+
+  impl<'a, A: Sealed> VacantKeyGuard<'a, A> {
+    #[inline]
+    pub(crate) const fn empty(arena: &'a A, data_offset: u32) -> Self {
+      Self {
+        arena,
+        span: VacantKeySpan::empty(data_offset),
+        armed: false,
+      }
+    }
+
+    #[inline]
+    pub(crate) const fn from_published(arena: &'a A, span: PublishedSpan) -> Self {
+      let span = VacantKeySpan::from_published(span);
+      let armed = span.memory_size > 0;
+      Self { arena, span, armed }
+    }
+
+    #[inline]
+    pub(crate) const fn span(&self) -> VacantKeySpan {
+      self.span
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+      // SAFETY: `span` was committed in `self.arena` and initialized over `[offset .. offset + len)`.
+      unsafe {
+        self
+          .arena
+          .get_bytes(self.span.offset as usize, self.span.len as usize)
+      }
+    }
+
+    /// Returns the committed key bytes with the arena lifetime `'a`.
+    ///
+    /// # Safety
+    /// The caller must not drop this guard (or otherwise deallocate `self.span`) while the
+    /// returned slice is in use.
+    #[inline]
+    pub(crate) unsafe fn as_bytes_arena_lifetime(&self) -> &'a [u8] {
+      self
+        .arena
+        .get_bytes(self.span.offset as usize, self.span.len as usize)
+    }
+
+    #[inline]
+    pub(crate) fn disarm_into_separate_key(&mut self) -> Option<SeparateKeySpan> {
+      self.armed = false;
+      self.span.into_separate_key()
+    }
+  }
+
+  impl<A: Sealed> Drop for VacantKeyGuard<'_, A> {
+    #[inline]
+    fn drop(&mut self) {
+      if self.armed && self.span.memory_size > 0 {
+        self.armed = false;
+        // SAFETY: While armed, `span` is private and unpublished.
+        unsafe {
+          self
+            .arena
+            .dealloc(self.span.memory_offset, self.span.memory_size);
+        }
+      }
+    }
+  }
+
+  #[derive(Debug, Clone, Copy)]
+  pub(crate) struct OwnedSpan {
+    pub(crate) memory_offset: u32,
+    pub(crate) memory_size: u32,
+  }
+
+  #[derive(Debug, Clone, Copy)]
+  pub(crate) struct SeparateKeySpan {
+    pub(crate) memory_offset: u32,
+    pub(crate) memory_size: u32,
+    /// `memory_size - actual_key_len` (front alignment padding plus unreclaimed tail slack).
+    pub(crate) slack: u32,
+  }
+
+  #[derive(Debug)]
   pub struct Deallocator {
-    pub(crate) node: Option<Pointer>,
-    pub(crate) key: Option<Pointer>,
-    pub(crate) value: Option<Pointer>,
+    /// Primary contiguous block `[memory_offset .. memory_offset + memory_size)`.
+    contig: OwnedSpan,
+    /// Exact live skiplist payload inside `contig` (`Node::size(h) [+ actual_key_len] [+ actual_val_len]`).
+    live_contig_bytes: u32,
+    /// Separate pre-allocated key span only for non-empty `Key::Vacant` / `Key::RemoveVacant`.
+    separate_key: Option<SeparateKeySpan>,
+    /// Start offset of a non-empty inline key sitting at the tail of `contig` (tombstones with
+    /// inline keys, or active entries whose reserved value size was 0).
+    tail_inline_key_offset: Option<u32>,
+    /// `(val_offset, actual_val_len)` for active entries with a non-empty inline value.
+    inline_value: Option<(u32, u32)>,
   }
 
   impl Deallocator {
     #[inline]
-    pub fn dealloc<A: Sealed>(self, arena: &A) {
+    pub(crate) fn inline_value(&self) -> Option<(u32, u32)> {
+      self.inline_value
+    }
+
+    #[inline]
+    pub(crate) fn dealloc_all<A: Sealed>(self, arena: &A) {
+      // SAFETY: All owned spans are private and unpublished when `dealloc_all` is called.
       unsafe {
-        if let Some(ptr) = self.node {
-          arena.dealloc(ptr.offset, ptr.size);
+        if self.contig.memory_size > 0 {
+          arena.dealloc(self.contig.memory_offset, self.contig.memory_size);
         }
-
-        if let Some(ptr) = self.key {
-          arena.dealloc(ptr.offset, ptr.size);
-        }
-
-        if let Some(ptr) = self.value {
-          arena.dealloc(ptr.offset, ptr.size);
+        if let Some(k) = self.separate_key {
+          arena.dealloc(k.memory_offset, k.memory_size);
         }
       }
     }
 
     #[inline]
-    pub fn dealloc_node_and_key<A: Sealed>(self, arena: &A) {
-      unsafe {
-        if let Some(ptr) = self.node {
-          arena.dealloc(ptr.offset, ptr.size);
-        }
-
-        if let Some(ptr) = self.key {
-          arena.dealloc(ptr.offset, ptr.size);
-        }
+    pub(crate) fn charge_published_slack<A: Sealed>(&self, arena: &A) {
+      let contig_slack = self.contig.memory_size - self.live_contig_bytes;
+      let key_slack = self.separate_key.map_or(0, |k| k.slack);
+      let total_slack = contig_slack + key_slack;
+      if total_slack > 0 {
+        arena.increase_discarded(total_slack);
       }
     }
 
     #[inline]
-    pub fn dealloc_key_by_ref<A: Sealed>(&mut self, arena: &A) {
-      if let Some(ptr) = self.key.take() {
+    pub(crate) fn dealloc_prefix_keep_value<A: Sealed>(self, arena: &A) -> (u32, u32) {
+      let (val_off, actual_val_len) = self
+        .inline_value
+        .expect("dealloc_prefix_keep_value requires a non-empty inline value");
+      let mem_off = self.contig.memory_offset;
+      let mem_end = mem_off + self.contig.memory_size;
+      let val_end = val_off + actual_val_len;
+
+      // SAFETY: The contiguous block and any separate key are private and unpublished;
+      // `[mem_off .. val_off)`, `[val_off .. val_end)`, and `[val_end .. mem_end)` are disjoint.
+      unsafe {
+        if let Some(k) = self.separate_key {
+          arena.dealloc(k.memory_offset, k.memory_size);
+        }
+        let prefix_len = val_off - mem_off;
+        if prefix_len > 0 {
+          arena.dealloc(mem_off, prefix_len);
+        }
+        if mem_end > val_end {
+          arena.dealloc(val_end, mem_end - val_end);
+        }
+      }
+
+      (val_off, actual_val_len)
+    }
+
+    #[inline]
+    pub(crate) fn reuse_key<A: Sealed>(
+      &mut self,
+      arena: &A,
+      unlinked_node: &<A::Node as Node>::Pointer,
+      reused: Pointer,
+      height: u8,
+    ) {
+      if let Some(k) = self.separate_key.take() {
+        unlinked_node.set_key_offset(reused.offset);
+        unlinked_node.set_key_size_and_height(encode_key_size_and_height(reused.size, height));
+        // SAFETY: `unlinked_node` is unpublished and `k` is privately owned.
         unsafe {
-          arena.dealloc(ptr.offset, ptr.size);
+          arena.dealloc(k.memory_offset, k.memory_size);
         }
+      } else if let Some(k_off) = self.tail_inline_key_offset.take() {
+        unlinked_node.set_key_offset(reused.offset);
+        unlinked_node.set_key_size_and_height(encode_key_size_and_height(reused.size, height));
+        let mem_off = self.contig.memory_offset;
+        let mem_end = mem_off + self.contig.memory_size;
+        let tail_len = mem_end - k_off;
+        if tail_len > 0 {
+          // SAFETY: `[k_off .. mem_end)` is private, unpublished, and disjoint from the node prefix.
+          unsafe {
+            arena.dealloc(k_off, tail_len);
+          }
+        }
+        self.contig.memory_size = k_off - mem_off;
+        self.live_contig_bytes = <A::Node as Node>::size(height) as u32;
+      }
+    }
+  }
+
+  /// Unwind-safe drop guard for an allocated but not-yet-published skiplist node.
+  ///
+  /// While armed (before level-0 publication), dropping reclaims 100% of owned private spans.
+  /// Immediately upon level-0 CAS success, [`disarm_published`](Self::disarm_published) accounts
+  /// exact padding/tail slack to `discarded` and disarms the guard so higher-level linking panics
+  /// never deallocate reachable bytes.
+  #[derive(Debug)]
+  pub(crate) struct UnlinkedNodeGuard<'a, A: Sealed> {
+    arena: &'a A,
+    deallocator: Option<Deallocator>,
+  }
+
+  impl<'a, A: Sealed> UnlinkedNodeGuard<'a, A> {
+    #[inline]
+    pub(crate) const fn new(arena: &'a A, deallocator: Deallocator) -> Self {
+      Self {
+        arena,
+        deallocator: Some(deallocator),
+      }
+    }
+
+    #[inline]
+    pub(crate) fn inline_value(&self) -> Option<(u32, u32)> {
+      self
+        .deallocator
+        .as_ref()
+        .and_then(Deallocator::inline_value)
+    }
+
+    #[inline]
+    pub(crate) fn disarm_published(&mut self) {
+      if let Some(d) = self.deallocator.take() {
+        d.charge_published_slack(self.arena);
+      }
+    }
+
+    #[inline]
+    pub(crate) fn dealloc_all(mut self) {
+      if let Some(d) = self.deallocator.take() {
+        d.dealloc_all(self.arena);
+      }
+    }
+
+    #[inline]
+    pub(crate) fn dealloc_prefix_keep_value(mut self) -> (u32, u32) {
+      self
+        .deallocator
+        .take()
+        .expect("UnlinkedNodeGuard already disarmed")
+        .dealloc_prefix_keep_value(self.arena)
+    }
+
+    #[inline]
+    pub(crate) fn reuse_key(
+      &mut self,
+      unlinked_node: &<A::Node as Node>::Pointer,
+      reused: Pointer,
+      height: u8,
+    ) {
+      if let Some(d) = self.deallocator.as_mut() {
+        d.reuse_key(self.arena, unlinked_node, reused, height);
+      }
+    }
+  }
+
+  impl<A: Sealed> Drop for UnlinkedNodeGuard<'_, A> {
+    #[inline]
+    fn drop(&mut self) {
+      if let Some(d) = self.deallocator.take() {
+        d.dealloc_all(self.arena);
       }
     }
   }
@@ -129,97 +508,19 @@ mod sealed {
 
     fn full(value_offset: u32, max_height: u8) -> Self;
 
+    fn new_entry(
+      value_offset: u32,
+      value_size: u32,
+      key_offset: u32,
+      key_size_and_height: u32,
+      version: Version,
+    ) -> Self;
+
     fn flags() -> Flags;
 
     #[inline]
     fn size(max_height: u8) -> usize {
       mem::size_of::<Self>() + (max_height as usize) * mem::size_of::<Self::Link>()
-    }
-
-    fn value_pointer(&self) -> &Self::ValuePointer;
-
-    fn set_value_pointer(&mut self, offset: u32, size: u32);
-
-    #[inline]
-    fn update_value<A: Allocator>(&self, arena: &A, offset: u32, value_size: u32) {
-      let (_, old_len) = self.value_pointer().swap(offset, value_size);
-      if old_len != Self::ValuePointer::REMOVE {
-        arena.increase_discarded(old_len);
-      }
-    }
-
-    #[inline]
-    fn clear_value<A: Allocator>(
-      &self,
-      arena: &A,
-      success: Ordering,
-      failure: Ordering,
-    ) -> Result<(), (u32, u32)> {
-      self
-        .value_pointer()
-        .compare_remove(success, failure)
-        .map(|(_, old_len)| {
-          if old_len != REMOVE {
-            arena.increase_discarded(old_len);
-          }
-        })
-    }
-
-    fn set_key_size_and_height(&mut self, key_size_and_height: u32);
-
-    fn set_key_offset(&mut self, key_offset: u32);
-
-    fn set_version(&mut self, version: Version);
-
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
-    #[inline]
-    unsafe fn get_value<'a, 'b: 'a, A: Allocator>(&'a self, arena: &'b A) -> Option<&'b [u8]> {
-      let (offset, len) = self.value_pointer().load();
-
-      if len == <Self::ValuePointer as ValuePointer>::REMOVE {
-        return None;
-      }
-
-      Some(arena.get_bytes(offset as usize, len as usize))
-    }
-
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
-    #[inline]
-    unsafe fn get_value_by_value_offset<'a, 'b: 'a, A: Allocator>(
-      &'a self,
-      arena: &'b A,
-      offset: u32,
-      len: u32,
-    ) -> Option<&'b [u8]> {
-      if len == <Self::ValuePointer as ValuePointer>::REMOVE {
-        return None;
-      }
-
-      Some(arena.get_bytes(offset as usize, len as usize))
-    }
-
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
-    #[inline]
-    unsafe fn get_value_with_pointer<'a, 'b: 'a, A: Allocator>(
-      &'a self,
-      arena: &'b A,
-    ) -> (Option<&'b [u8]>, ValuePointerType) {
-      let (offset, len) = self.value_pointer().load();
-
-      if len == <Self::ValuePointer as ValuePointer>::REMOVE {
-        return (None, ValuePointerType::new(offset, len));
-      }
-
-      (
-        Some(arena.get_bytes(offset as usize, len as usize)),
-        ValuePointerType::new(offset, len),
-      )
     }
   }
 
@@ -254,12 +555,11 @@ mod sealed {
       prev_offset: u32,
       next_offset: u32,
     ) {
-      let tower_ptr_offset = self.offset() as usize
-        + mem::size_of::<Self::Node>()
-        + idx * mem::size_of::<<Self::Node as Node>::Link>();
-      let tower_ptr: *mut <Self::Node as Node>::Link =
-        arena.get_pointer_mut(tower_ptr_offset).cast();
-      *tower_ptr = Link::new(next_offset, prev_offset);
+      // Tower slots are pre-initialized to `Link::new(0, 0)` before publication, so link
+      // updates go strictly through interior-mutable `&Link` stores.
+      let link = self.tower(arena, idx);
+      link.store_prev_offset(prev_offset, Ordering::Relaxed);
+      link.store_next_offset(next_offset, Ordering::Relaxed);
     }
 
     /// ## Safety
@@ -302,20 +602,12 @@ mod sealed {
       failure: Ordering,
     ) -> Result<u32, u32>;
 
-    // /// ## Safety
-    // /// - the pointer must be valid
-    // unsafe fn as_ref<A: Sealed>(&self, arena: &A) -> &Self::Node;
-
-    // /// ## Safety
-    // /// - the pointer must be valid
-    // unsafe fn as_mut<A: Sealed>(&self, arena: &A) -> &mut Self::Node;
-
     fn value_pointer(&self) -> &<Self::Node as Node>::ValuePointer;
 
     #[inline]
     fn update_value<A: Allocator>(&self, arena: &A, offset: u32, value_size: u32) {
       let (_, old_len) = NodePointer::value_pointer(self).swap(offset, value_size);
-      if old_len != <Self::Node as Node>::ValuePointer::REMOVE {
+      if old_len != <Self::Node as Node>::ValuePointer::REMOVE && old_len != 0 {
         arena.increase_discarded(old_len);
       }
     }
@@ -330,7 +622,7 @@ mod sealed {
       NodePointer::value_pointer(self)
         .compare_remove(success, failure)
         .map(|(_, old_len)| {
-          if old_len != REMOVE {
+          if old_len != REMOVE && old_len != 0 {
             arena.increase_discarded(old_len);
           }
         })
@@ -341,10 +633,8 @@ mod sealed {
       self.value_pointer().tombstone()
     }
 
-    #[allow(dead_code)]
     fn set_key_size_and_height(&self, key_size_and_height: u32);
 
-    #[allow(dead_code)]
     fn set_key_offset(&self, key_offset: u32);
 
     fn key_size_and_height(&self) -> u32;
@@ -364,20 +654,6 @@ mod sealed {
     #[inline]
     unsafe fn get_key<'a, 'b: 'a, A: Allocator>(&'a self, arena: &'b A) -> &'b [u8] {
       arena.get_bytes(self.key_offset() as usize, self.key_size() as usize)
-    }
-
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
-    #[inline]
-    unsafe fn get_value<'a, 'b: 'a, A: Allocator>(&'a self, arena: &'b A) -> Option<&'b [u8]> {
-      let (offset, len) = self.value_pointer().load();
-
-      if len == <<Self::Node as Node>::ValuePointer as ValuePointer>::REMOVE {
-        return None;
-      }
-
-      Some(arena.get_bytes(offset as usize, len as usize))
     }
 
     /// ## Safety
@@ -422,11 +698,6 @@ mod sealed {
     #[inline]
     unsafe fn get_value_pointer<A: Allocator>(&self) -> ValuePointerType {
       let (offset, len) = self.value_pointer().load();
-
-      if len == <<Self::Node as Node>::ValuePointer as ValuePointer>::REMOVE {
-        return ValuePointerType::new(offset, len);
-      }
-
       ValuePointerType::new(offset, len)
     }
   }
@@ -581,107 +852,167 @@ mod sealed {
       ArenaAllocator::unify(Deref::deref(self))
     }
 
-    #[inline]
-    fn prefix_slice(&self) -> &[u8] {
-      let arena = Deref::deref(self);
-
-      // Safety: the slice must within range
-      unsafe { arena.get_bytes(0, self.data_offset()) }
-    }
-
     fn new(arena: Self::Allocator, opts: Options) -> Self;
 
-    fn fetch_vacant_key<'a, E>(
+    #[inline]
+    unsafe fn encode_key_part<'a, E, F>(
       &'a self,
+      res: &mut ContiguousReservation<'_, Self::Allocator>,
+      part_idx: usize,
+      input: KeyInput<'_, F>,
+    ) -> Result<u32, E>
+    where
+      F: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
+    {
+      match input {
+        KeyInput::Slice(src) => {
+          if !src.is_empty() {
+            res
+              .part_vacant(part_idx)
+              .expect("contiguous key part in bounds")
+              .put_slice(src)
+              .expect("contiguous key part capacity matches slice length");
+          }
+          Ok(src.len() as u32)
+        }
+        KeyInput::Builder { max_size, fill } => {
+          if max_size == 0 {
+            let mut dbutils_buf = VacantBuffer::new(0, NonNull::dangling());
+            let _ = fill(&mut dbutils_buf)?;
+            Ok(0)
+          } else {
+            let part_slice = res
+              .part_as_uninit_bytes_mut(part_idx)
+              .expect("contiguous key part in bounds");
+            part_slice.fill(MaybeUninit::new(0));
+            let part_ptr = part_slice.as_mut_ptr().cast::<u8>();
+            let mut dbutils_buf =
+              VacantBuffer::new(max_size as usize, NonNull::new_unchecked(part_ptr));
+            let _ = fill(&mut dbutils_buf)?;
+            Ok(dbutils_buf.len() as u32)
+          }
+        }
+      }
+    }
+
+    #[inline]
+    unsafe fn encode_value_part<'a, E, F>(
+      &'a self,
+      res: &mut ContiguousReservation<'_, Self::Allocator>,
+      part_idx: usize,
+      input: ValueInput<'_, F>,
+    ) -> Result<u32, E>
+    where
+      F: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
+    {
+      match input {
+        ValueInput::Slice(src) => {
+          if !src.is_empty() {
+            res
+              .part_vacant(part_idx)
+              .expect("contiguous value part in bounds")
+              .put_slice(src)
+              .expect("contiguous value part capacity matches slice length");
+          }
+          Ok(src.len() as u32)
+        }
+        ValueInput::Builder { max_size, fill } => {
+          if max_size == 0 {
+            let mut dbutils_buf = VacantBuffer::new(0, NonNull::dangling());
+            let _ = fill(&mut dbutils_buf)?;
+            Ok(0)
+          } else {
+            let part_slice = res
+              .part_as_uninit_bytes_mut(part_idx)
+              .expect("contiguous value part in bounds");
+            part_slice.fill(MaybeUninit::new(0));
+            let part_ptr = part_slice.as_mut_ptr().cast::<u8>();
+            let mut dbutils_buf =
+              VacantBuffer::new(max_size as usize, NonNull::new_unchecked(part_ptr));
+            let _ = fill(&mut dbutils_buf)?;
+            Ok(dbutils_buf.len() as u32)
+          }
+        }
+      }
+    }
+
+    #[inline]
+    unsafe fn run_zero_cap_key<'a, E, F>(&'a self, input: KeyInput<'_, F>) -> Result<(), E>
+    where
+      F: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
+    {
+      match input {
+        KeyInput::Slice(src) => {
+          debug_assert!(src.is_empty());
+          Ok(())
+        }
+        KeyInput::Builder { max_size, fill } => {
+          debug_assert_eq!(max_size, 0);
+          let mut dbutils_buf = VacantBuffer::new(0, NonNull::dangling());
+          let _ = fill(&mut dbutils_buf)?;
+          Ok(())
+        }
+      }
+    }
+
+    #[inline]
+    unsafe fn run_zero_cap_value<'a, E, F>(&'a self, input: ValueInput<'_, F>) -> Result<(), E>
+    where
+      F: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
+    {
+      match input {
+        ValueInput::Slice(src) => {
+          debug_assert!(src.is_empty());
+          Ok(())
+        }
+        ValueInput::Builder { max_size, fill } => {
+          debug_assert_eq!(max_size, 0);
+          let mut dbutils_buf = VacantBuffer::new(0, NonNull::dangling());
+          let _ = fill(&mut dbutils_buf)?;
+          Ok(())
+        }
+      }
+    }
+
+    fn fetch_vacant_key<'a, E, S>(
+      &'a self,
+      src: &mut S,
       key_size: u32,
       key: impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
-    ) -> Result<(u32, VacantBuffer<'a>), Either<E, Error>> {
-      let (key_offset, key_size) = self
-        .alloc_bytes(key_size)
-        .map(|mut b| {
-          unsafe {
-            b.detach();
-          }
-          (b.offset(), b.capacity())
-        })
+    ) -> Result<VacantKeyGuard<'a, Self>, Either<E, Error>>
+    where
+      S: AllocSource<Self::Allocator>,
+    {
+      let data_offset = self.data_offset() as u32;
+      if key_size == 0 {
+        let mut dbutils_vk = unsafe { VacantBuffer::new(0, NonNull::dangling()) };
+        let _ = key(&mut dbutils_vk).map_err(Either::Left)?;
+        return Ok(VacantKeyGuard::empty(self, data_offset));
+      }
+
+      let mut vb = src
+        .alloc_uninit(key_size)
         .map_err(|e| Either::Right(e.into()))?;
+      let spare = vb.spare_capacity_mut();
+      spare[..key_size as usize].fill(MaybeUninit::new(0));
+      let ptr = spare.as_mut_ptr().cast::<u8>();
+      let mut dbutils_vk =
+        unsafe { VacantBuffer::new(key_size as usize, NonNull::new_unchecked(ptr)) };
+      let _ = key(&mut dbutils_vk).map_err(Either::Left)?;
+      let actual_len = dbutils_vk.len();
+      drop(dbutils_vk);
 
-      let mut vk = unsafe {
-        VacantBuffer::new(
-          key_size,
-          NonNull::new_unchecked(self.get_pointer_mut(key_offset)),
-        )
-      };
-      key(&mut vk)
-        .map_err(|e| {
-          unsafe {
-            self.dealloc(key_offset as u32, key_size as u32);
-          }
-          Either::Left(e)
-        })
-        .map(|_| (key_offset as u32, vk))
-    }
-
-    #[inline]
-    unsafe fn fill_vacant_key<'a, E>(
-      &'a self,
-      size: u32,
-      offset: u32,
-      f: impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
-    ) -> Result<(u32, Pointer), E> {
-      let buf = self.get_pointer_mut(offset as usize);
-      let mut oval = VacantBuffer::new(size as usize, NonNull::new_unchecked(buf));
-      if let Err(e) = f(&mut oval) {
-        self.dealloc(offset, size);
-        return Err(e);
+      if actual_len == 0 {
+        drop(vb);
+        return Ok(VacantKeyGuard::empty(self, data_offset));
       }
 
-      let len = oval.len();
-      let remaining = oval.remaining();
-      if remaining != 0 {
-        #[cfg(feature = "tracing")]
-        tracing::warn!("vacant value is not fully filled, remaining {remaining} bytes");
-        let deallocated = self.dealloc(offset + len as u32, remaining as u32);
-        if deallocated {
-          return Ok((
-            oval.len() as u32,
-            Pointer::new(offset, size - remaining as u32),
-          ));
-        }
+      // SAFETY: All `key_size >= actual_len` bytes in `spare` were zero-initialized above.
+      unsafe {
+        vb.advance_init(actual_len);
       }
-      Ok((oval.len() as u32, Pointer::new(offset, size)))
-    }
-
-    #[inline]
-    unsafe fn fill_vacant_value<'a, E>(
-      &'a self,
-      offset: u32,
-      size: u32,
-      f: impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
-    ) -> Result<(u32, Pointer), E> {
-      let buf = self.get_pointer_mut(offset as usize);
-      let mut oval = VacantBuffer::new(size as usize, NonNull::new_unchecked(buf));
-      if let Err(e) = f(&mut oval) {
-        self.dealloc(offset, size);
-        return Err(e);
-      }
-
-      let len = oval.len();
-      let remaining = oval.remaining();
-      if remaining != 0 {
-        #[cfg(feature = "tracing")]
-        tracing::warn!("vacant value is not fully filled, remaining {remaining} bytes");
-        let deallocated = self.dealloc(offset + len as u32, remaining as u32);
-
-        if deallocated {
-          return Ok((
-            oval.len() as u32,
-            Pointer::new(offset, size - remaining as u32),
-          ));
-        }
-      }
-
-      Ok((oval.len() as u32, Pointer::new(offset, size)))
+      let span = vb.commit_and_trim();
+      Ok(VacantKeyGuard::from_published(self, span))
     }
 
     #[inline]
@@ -694,310 +1025,629 @@ mod sealed {
         let mut meta = self.alloc::<Self::Meta>()?;
         let buf_off = meta.buffer_offset();
         let ptr_off = meta.offset();
+        meta.write(Self::Meta::new(magic_version));
+        meta.detach();
+        drop(meta);
         if ptr_off > buf_off {
           // Zero alignment padding between the allocation start and the aligned `Meta` slot
           // so every byte in `[data_offset .. tail_end)` is initialized on disk and under MSan/Miri.
           ptr::write_bytes(self.raw_mut_ptr().add(buf_off), 0, ptr_off - buf_off);
         }
-        meta.write(Self::Meta::new(magic_version));
-        meta.detach();
-        drop(meta);
         let ptr = NonNull::new_unchecked(self.raw_mut_ptr().add(ptr_off).cast::<Self::Meta>());
         Ok((ptr_off, ptr))
       }
     }
 
+    /// Allocates `[Node | Tower | Key | Value]` (or `[Node | Tower | Key]` / `[Node | Tower]`
+    /// when `val_cap == 0`) in one contiguous uninitialized allocation.
     #[inline]
-    fn allocate_pure_node(
-      &self,
-      height: u32,
-    ) -> Result<BytesRefMut<'_, Self::Allocator>, ArenaError> {
-      self.alloc_aligned_bytes::<Self::Node>(
-        height * mem::size_of::<<Self::Node as Node>::Link>() as u32,
-      )
-    }
-
-    /// Allocates a `Node`, key and value
-    fn allocate_entry_node<'a, KE, VE>(
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_entry_node<'a, KE, VE, S, KF, VF>(
       &'a self,
+      src: &mut S,
       version: Version,
       height: u32,
-      key_builder: KeyBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, KE>>,
-      value_builder: ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, VE>>,
-    ) -> Result<(<Self::Node as Node>::Pointer, Deallocator), Among<KE, VE, Error>> {
-      let (key_size, kf) = key_builder.into_components();
-      let (value_size, vf) = value_builder.into_components();
+      key_input: KeyInput<'_, KF>,
+      value_input: ValueInput<'_, VF>,
+    ) -> Result<(<Self::Node as Node>::Pointer, Deallocator), Among<KE, VE, Error>>
+    where
+      S: AllocSource<Self::Allocator>,
+      KF: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, KE>,
+      VF: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, VE>,
+    {
+      let key_cap = key_input.reserved_size();
+      let val_cap = value_input.reserved_size();
+      let node_tower_size = <Self::Node as Node>::size(height as u8) as u32;
 
-      unsafe {
-        let mut node = self
-          .allocate_pure_node(height)
+      let (layout, _) = ContiguousLayout::new()
+        .push_typed::<Self::Node>()
+        .map_err(|e| Among::Right(e.into()))?;
+      let (layout, _) = layout
+        .push_slice::<<Self::Node as Node>::Link>(height)
+        .map_err(|e| Among::Right(e.into()))?;
+
+      if val_cap > 0 {
+        let (layout, _) = layout
+          .push_bytes(key_cap)
           .map_err(|e| Among::Right(e.into()))?;
-        let node_ptr = node.as_mut_ptr().cast::<Self::Node>();
-        let node_offset = node.offset();
-
-        let mut key = self
-          .alloc_bytes(key_size as u32)
+        let (layout, _) = layout
+          .push_bytes(val_cap)
           .map_err(|e| Among::Right(e.into()))?;
-        let key_offset = key.offset();
-        let key_cap = key.capacity();
-        let mut value = self
-          .alloc_bytes(value_size as u32)
+
+        let mut res = src
+          .alloc_contiguous(&layout)
           .map_err(|e| Among::Right(e.into()))?;
-        let value_offset = value.offset();
+        let base_offset = res.base_offset();
+        let key_part_offset = res.part_offset(2).expect("key part offset");
+        let val_part_offset = res.part_offset(3).expect("value part offset");
 
-        // Safety: the node is well aligned
-        let node_ref = &mut *node_ptr;
-        node_ref.set_value_pointer(value_offset as u32, value_size as u32);
-        node_ref.set_key_offset(key_offset as u32);
-        node_ref.set_key_size_and_height(encode_key_size_and_height(key_cap as u32, height as u8));
-        node_ref.set_version(version);
+        let actual_key_len =
+          unsafe { self.encode_key_part(&mut res, 2, key_input) }.map_err(Among::Left)?;
+        let actual_val_len =
+          unsafe { self.encode_value_part(&mut res, 3, value_input) }.map_err(Among::Middle)?;
 
-        key.detach();
-        let (_, key_deallocate_info) = self
-          .fill_vacant_key(key_cap as u32, key_offset as u32, kf)
-          .map_err(Among::Left)?;
-        value.detach();
-        let (_, value_deallocate_info) = self
-          .fill_vacant_value(value_offset as u32, value_size as u32, vf)
-          .map_err(Among::Middle)?;
-        node.detach();
+        for slot in res
+          .part_as_uninit_slice_mut::<<Self::Node as Node>::Link>(1)
+          .map_err(|e| Among::Right(e.into()))?
+        {
+          slot.write(Link::new(0, 0));
+        }
 
+        let node_key_offset = if actual_key_len == 0 {
+          base_offset
+        } else {
+          key_part_offset
+        };
+        let node_val_offset = if actual_val_len == 0 {
+          base_offset
+        } else {
+          val_part_offset
+        };
+        res
+          .part_as_uninit_mut::<Self::Node>(0)
+          .map_err(|e| Among::Right(e.into()))?
+          .write(<Self::Node as Node>::new_entry(
+            node_val_offset,
+            actual_val_len,
+            node_key_offset,
+            encode_key_size_and_height(actual_key_len, height as u8),
+            version,
+          ));
+
+        let published = res
+          .commit_trim_last(actual_val_len)
+          .map_err(|e| Among::Right(e.into()))?;
+        let ptr = unsafe {
+          NonNull::new_unchecked(
+            self
+              .arena()
+              .raw_mut_ptr()
+              .add(published.base_offset() as usize),
+          )
+        };
         let deallocator = Deallocator {
-          node: Some(Pointer::new(node_offset as u32, node.capacity() as u32)),
-          key: Some(key_deallocate_info),
-          value: Some(value_deallocate_info),
+          contig: OwnedSpan {
+            memory_offset: published.memory_offset(),
+            memory_size: published.memory_size(),
+          },
+          live_contig_bytes: node_tower_size + actual_key_len + actual_val_len,
+          separate_key: None,
+          tail_inline_key_offset: None,
+          inline_value: (actual_val_len > 0).then_some((val_part_offset, actual_val_len)),
         };
 
-        Ok((
-          NodePointer::new(node_offset as u32, NonNull::new_unchecked(node_ptr as _)),
-          deallocator,
-        ))
+        Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
+      } else if key_cap > 0 {
+        let (layout, _) = layout
+          .push_bytes(key_cap)
+          .map_err(|e| Among::Right(e.into()))?;
+
+        let mut res = src
+          .alloc_contiguous(&layout)
+          .map_err(|e| Among::Right(e.into()))?;
+        let base_offset = res.base_offset();
+        let key_part_offset = res.part_offset(2).expect("key part offset");
+
+        let actual_key_len =
+          unsafe { self.encode_key_part(&mut res, 2, key_input) }.map_err(Among::Left)?;
+        unsafe { self.run_zero_cap_value(value_input) }.map_err(Among::Middle)?;
+
+        for slot in res
+          .part_as_uninit_slice_mut::<<Self::Node as Node>::Link>(1)
+          .map_err(|e| Among::Right(e.into()))?
+        {
+          slot.write(Link::new(0, 0));
+        }
+
+        let node_key_offset = if actual_key_len == 0 {
+          base_offset
+        } else {
+          key_part_offset
+        };
+        res
+          .part_as_uninit_mut::<Self::Node>(0)
+          .map_err(|e| Among::Right(e.into()))?
+          .write(<Self::Node as Node>::new_entry(
+            base_offset,
+            0,
+            node_key_offset,
+            encode_key_size_and_height(actual_key_len, height as u8),
+            version,
+          ));
+
+        let published = res
+          .commit_trim_last(actual_key_len)
+          .map_err(|e| Among::Right(e.into()))?;
+        let ptr = unsafe {
+          NonNull::new_unchecked(
+            self
+              .arena()
+              .raw_mut_ptr()
+              .add(published.base_offset() as usize),
+          )
+        };
+        let deallocator = Deallocator {
+          contig: OwnedSpan {
+            memory_offset: published.memory_offset(),
+            memory_size: published.memory_size(),
+          },
+          live_contig_bytes: node_tower_size + actual_key_len,
+          separate_key: None,
+          tail_inline_key_offset: (actual_key_len > 0).then_some(key_part_offset),
+          inline_value: None,
+        };
+
+        Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
+      } else {
+        let mut res = src
+          .alloc_contiguous(&layout)
+          .map_err(|e| Among::Right(e.into()))?;
+        let base_offset = res.base_offset();
+
+        unsafe { self.run_zero_cap_key(key_input) }.map_err(Among::Left)?;
+        unsafe { self.run_zero_cap_value(value_input) }.map_err(Among::Middle)?;
+
+        for slot in res
+          .part_as_uninit_slice_mut::<<Self::Node as Node>::Link>(1)
+          .map_err(|e| Among::Right(e.into()))?
+        {
+          slot.write(Link::new(0, 0));
+        }
+
+        res
+          .part_as_uninit_mut::<Self::Node>(0)
+          .map_err(|e| Among::Right(e.into()))?
+          .write(<Self::Node as Node>::new_entry(
+            base_offset,
+            0,
+            base_offset,
+            encode_key_size_and_height(0, height as u8),
+            version,
+          ));
+
+        let published = res.commit();
+        let ptr = unsafe {
+          NonNull::new_unchecked(
+            self
+              .arena()
+              .raw_mut_ptr()
+              .add(published.base_offset() as usize),
+          )
+        };
+        let deallocator = Deallocator {
+          contig: OwnedSpan {
+            memory_offset: published.memory_offset(),
+            memory_size: published.memory_size(),
+          },
+          live_contig_bytes: node_tower_size,
+          separate_key: None,
+          tail_inline_key_offset: None,
+          inline_value: None,
+        };
+
+        Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
       }
     }
 
-    /// Allocates a tombstone `Node`
-    fn allocate_tombstone_node<E>(
-      &self,
+    /// Allocates `[Node | Tower | Value]` (or `[Node | Tower]` when `val_cap == 0`) referencing
+    /// an already-allocated key (`Key::Pointer` or `Key::Vacant`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_value_node<'a, E, S, VF>(
+      &'a self,
+      src: &mut S,
       version: Version,
       height: u32,
       key_offset: u32,
-      key_size: usize,
-    ) -> Result<(<Self::Node as Node>::Pointer, Deallocator), Either<E, Error>> {
-      let key_size = key_size as u32;
+      key_len: u32,
+      mut vacant_key: Option<VacantKeyGuard<'a, Self>>,
+      value_input: ValueInput<'_, VF>,
+    ) -> Result<(<Self::Node as Node>::Pointer, Deallocator), Either<E, Error>>
+    where
+      S: AllocSource<Self::Allocator>,
+      VF: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
+    {
+      let val_cap = value_input.reserved_size();
+      let node_tower_size = <Self::Node as Node>::size(height as u8) as u32;
 
-      unsafe {
-        let mut node = self
-          .alloc_aligned_bytes::<Self::Node>(
-            height * mem::size_of::<<Self::Node as Node>::Link>() as u32,
-          )
-          .map_err(|e| Either::Right(e.into()))?;
-        let node_ptr = node.as_mut_ptr().cast::<Self::Node>();
-        let node_offset = node.offset();
-
-        // Safety: the node is well aligned
-        let node_ref = &mut *node_ptr;
-        node_ref.set_value_pointer(
-          node_offset as u32,
-          <<Self::Node as Node>::ValuePointer>::REMOVE,
-        );
-        node_ref.set_key_offset(key_offset);
-        node_ref.set_key_size_and_height(encode_key_size_and_height(key_size, height as u8));
-        node_ref.set_version(version);
-
-        node.detach();
-
-        let deallocator = Deallocator {
-          node: Some(Pointer::new(node_offset as u32, node.capacity() as u32)),
-          key: None,
-          value: None,
-        };
-
-        Ok((
-          NodePointer::new(node_offset as u32, NonNull::new_unchecked(node_ptr as _)),
-          deallocator,
-        ))
-      }
-    }
-
-    /// Allocates a `Node`, key
-    fn allocate_tombstone_node_with_key_builder<'a, E>(
-      &'a self,
-      version: Version,
-      height: u32,
-      key_size: usize,
-      kf: impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
-    ) -> Result<(<Self::Node as Node>::Pointer, Deallocator), Either<E, Error>> {
-      let key_size = key_size as u32;
-
-      unsafe {
-        let mut node = self
-          .alloc_aligned_bytes::<Self::Node>(
-            height * mem::size_of::<<Self::Node as Node>::Link>() as u32,
-          )
-          .map_err(|e| Either::Right(e.into()))?;
-        let node_ptr = node.as_mut_ptr().cast::<Self::Node>();
-        let node_offset = node.offset();
-        let value_offset = node_offset + node.capacity();
-
-        let mut key = self
-          .alloc_bytes(key_size)
-          .map_err(|e| Either::Right(e.into()))?;
-        let key_offset = key.offset();
-        let key_cap = key.capacity();
-
-        // Safety: the node is well aligned
-        let node_ref = &mut *node_ptr;
-        node_ref.set_value_pointer(
-          value_offset as u32,
-          <Self::Node as Node>::ValuePointer::REMOVE,
-        );
-        node_ref.set_key_offset(key_offset as u32);
-        node_ref.set_key_size_and_height(encode_key_size_and_height(key_cap as u32, height as u8));
-        node_ref.set_version(version);
-
-        key.detach();
-        let (_, key_deallocate_info) = self
-          .fill_vacant_key(key_cap as u32, key_offset as u32, kf)
-          .map_err(Either::Left)?;
-
-        node.detach();
-
-        let deallocator = Deallocator {
-          node: Some(Pointer::new(node_offset as u32, node.capacity() as u32)),
-          key: Some(key_deallocate_info),
-          value: None,
-        };
-
-        Ok((
-          NodePointer::new(node_offset as u32, NonNull::new_unchecked(node_ptr as _)),
-          deallocator,
-        ))
-      }
-    }
-
-    /// Allocates a `Node`, value
-    fn allocate_value_node<'a, E>(
-      &'a self,
-      version: Version,
-      height: u32,
-      key_size: usize,
-      key_offset: u32,
-      value_builder: ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>>,
-    ) -> Result<(<Self::Node as Node>::Pointer, Deallocator), Either<E, Error>> {
-      let (value_size, vf) = value_builder.into_components();
-
-      let value_size = value_size as u32;
-
-      unsafe {
-        let mut node = self
-          .alloc_aligned_bytes::<Self::Node>(
-            height * mem::size_of::<<Self::Node as Node>::Link>() as u32,
-          )
-          .map_err(|e| Either::Right(e.into()))?;
-        let node_ptr = node.as_mut_ptr().cast::<Self::Node>();
-        let node_offset = node.offset();
-
-        let mut value = self
-          .alloc_bytes(value_size)
-          .map_err(|e| Either::Right(e.into()))?;
-        let value_offset = value.offset();
-
-        // Safety: the node is well aligned
-        let node_ref = &mut *node_ptr;
-        node_ref.set_value_pointer(value_offset as u32, value_size);
-        node_ref.set_key_offset(key_offset);
-        node_ref.set_key_size_and_height(encode_key_size_and_height(key_size as u32, height as u8));
-        node_ref.set_version(version);
-
-        value.detach();
-        let (_, value_deallocate_info) = self
-          .fill_vacant_value(value_offset as u32, value_size, vf)
-          .map_err(Either::Left)?;
-
-        node.detach();
-
-        let deallocator = Deallocator {
-          node: Some(Pointer::new(node_offset as u32, node.capacity() as u32)),
-          key: None,
-          value: Some(value_deallocate_info),
-        };
-
-        Ok((
-          NodePointer::new(node_offset as u32, NonNull::new_unchecked(node_ptr as _)),
-          deallocator,
-        ))
-      }
-    }
-
-    fn allocate_full_node(
-      &self,
-      max_height: u8,
-    ) -> Result<<Self::Node as Node>::Pointer, ArenaError> {
-      // Safety: node and links do not need to be dropped, and they are recoverable.
-      unsafe {
-        let mut node = self.alloc_aligned_bytes::<Self::Node>(
-          ((max_height as usize) * mem::size_of::<<Self::Node as Node>::Link>()) as u32,
-        )?;
-
-        // Safety: node do not need to be dropped.
-        node.detach();
-        let node_offset = node.offset();
-        let value_offset = self.allocated();
-
-        let node_ptr = node.as_mut_ptr().cast::<Self::Node>();
-        let full_node = <Self::Node as Node>::full(value_offset as u32, max_height);
-        ptr::write(node_ptr, full_node);
-
-        Ok(NodePointer::new(
-          node_offset as u32,
-          NonNull::new_unchecked(node_ptr as _),
-        ))
-      }
-    }
-
-    #[inline]
-    fn allocate_and_update_value<'a, E>(
-      &'a self,
-      node: &<Self::Node as Node>::Pointer,
-      value_builder: ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>>,
-    ) -> Result<(), Either<E, Error>> {
-      let (value_size, f) = value_builder.into_components();
-      let value_size = value_size as u32;
-      let mut bytes = self
-        .alloc_bytes(value_size)
+      let (layout, _) = ContiguousLayout::new()
+        .push_typed::<Self::Node>()
         .map_err(|e| Either::Right(e.into()))?;
-      let value_offset = bytes.offset();
+      let (layout, _) = layout
+        .push_slice::<<Self::Node as Node>::Link>(height)
+        .map_err(|e| Either::Right(e.into()))?;
 
-      let mut oval = unsafe {
-        VacantBuffer::new(
-          value_size as usize,
-          NonNull::new_unchecked(self.get_pointer_mut(value_offset)),
+      let (published, actual_val_len, val_part_offset) = if val_cap > 0 {
+        let (layout, _) = layout
+          .push_bytes(val_cap)
+          .map_err(|e| Either::Right(e.into()))?;
+        let mut res = src
+          .alloc_contiguous(&layout)
+          .map_err(|e| Either::Right(e.into()))?;
+        let base_offset = res.base_offset();
+        let val_part_offset = res.part_offset(2).expect("value part offset");
+
+        let actual_val_len =
+          unsafe { self.encode_value_part(&mut res, 2, value_input) }.map_err(Either::Left)?;
+
+        for slot in res
+          .part_as_uninit_slice_mut::<<Self::Node as Node>::Link>(1)
+          .map_err(|e| Either::Right(e.into()))?
+        {
+          slot.write(Link::new(0, 0));
+        }
+
+        let node_val_offset = if actual_val_len == 0 {
+          base_offset
+        } else {
+          val_part_offset
+        };
+        res
+          .part_as_uninit_mut::<Self::Node>(0)
+          .map_err(|e| Either::Right(e.into()))?
+          .write(<Self::Node as Node>::new_entry(
+            node_val_offset,
+            actual_val_len,
+            key_offset,
+            encode_key_size_and_height(key_len, height as u8),
+            version,
+          ));
+
+        let published = res
+          .commit_trim_last(actual_val_len)
+          .map_err(|e| Either::Right(e.into()))?;
+        (published, actual_val_len, val_part_offset)
+      } else {
+        let mut res = src
+          .alloc_contiguous(&layout)
+          .map_err(|e| Either::Right(e.into()))?;
+        let base_offset = res.base_offset();
+
+        unsafe { self.run_zero_cap_value(value_input) }.map_err(Either::Left)?;
+
+        for slot in res
+          .part_as_uninit_slice_mut::<<Self::Node as Node>::Link>(1)
+          .map_err(|e| Either::Right(e.into()))?
+        {
+          slot.write(Link::new(0, 0));
+        }
+
+        res
+          .part_as_uninit_mut::<Self::Node>(0)
+          .map_err(|e| Either::Right(e.into()))?
+          .write(<Self::Node as Node>::new_entry(
+            base_offset,
+            0,
+            key_offset,
+            encode_key_size_and_height(key_len, height as u8),
+            version,
+          ));
+
+        (res.commit(), 0, base_offset)
+      };
+
+      let separate_key = vacant_key
+        .as_mut()
+        .and_then(VacantKeyGuard::disarm_into_separate_key);
+      let ptr = unsafe {
+        NonNull::new_unchecked(
+          self
+            .arena()
+            .raw_mut_ptr()
+            .add(published.base_offset() as usize),
         )
       };
-      f(&mut oval).map_err(Either::Left)?;
+      let deallocator = Deallocator {
+        contig: OwnedSpan {
+          memory_offset: published.memory_offset(),
+          memory_size: published.memory_size(),
+        },
+        live_contig_bytes: node_tower_size + actual_val_len,
+        separate_key,
+        tail_inline_key_offset: None,
+        inline_value: (actual_val_len > 0).then_some((val_part_offset, actual_val_len)),
+      };
 
-      let remaining = oval.remaining();
-      let mut discard = 0;
-      if remaining != 0
-        && unsafe { !self.dealloc((value_offset + oval.len()) as u32, remaining as u32) }
-      {
-        discard += remaining;
+      Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
+    }
+
+    /// Allocates `[Node | Tower | Key]` (or `[Node | Tower]` when `key_cap == 0`) for a tombstone
+    /// node with an inline key.
+    #[inline]
+    fn allocate_tombstone_node_with_key<'a, E, S, KF>(
+      &'a self,
+      src: &mut S,
+      version: Version,
+      height: u32,
+      key_input: KeyInput<'_, KF>,
+    ) -> Result<(<Self::Node as Node>::Pointer, Deallocator), Either<E, Error>>
+    where
+      S: AllocSource<Self::Allocator>,
+      KF: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
+    {
+      let key_cap = key_input.reserved_size();
+      let node_tower_size = <Self::Node as Node>::size(height as u8) as u32;
+
+      let (layout, _) = ContiguousLayout::new()
+        .push_typed::<Self::Node>()
+        .map_err(|e| Either::Right(e.into()))?;
+      let (layout, _) = layout
+        .push_slice::<<Self::Node as Node>::Link>(height)
+        .map_err(|e| Either::Right(e.into()))?;
+
+      let (published, actual_key_len, tail_inline_key_offset) = if key_cap > 0 {
+        let (layout, _) = layout
+          .push_bytes(key_cap)
+          .map_err(|e| Either::Right(e.into()))?;
+        let mut res = src
+          .alloc_contiguous(&layout)
+          .map_err(|e| Either::Right(e.into()))?;
+        let base_offset = res.base_offset();
+        let key_part_offset = res.part_offset(2).expect("key part offset");
+
+        let actual_key_len =
+          unsafe { self.encode_key_part(&mut res, 2, key_input) }.map_err(Either::Left)?;
+
+        for slot in res
+          .part_as_uninit_slice_mut::<<Self::Node as Node>::Link>(1)
+          .map_err(|e| Either::Right(e.into()))?
+        {
+          slot.write(Link::new(0, 0));
+        }
+
+        let node_key_offset = if actual_key_len == 0 {
+          base_offset
+        } else {
+          key_part_offset
+        };
+        res
+          .part_as_uninit_mut::<Self::Node>(0)
+          .map_err(|e| Either::Right(e.into()))?
+          .write(<Self::Node as Node>::new_entry(
+            base_offset,
+            <Self::Node as Node>::ValuePointer::REMOVE,
+            node_key_offset,
+            encode_key_size_and_height(actual_key_len, height as u8),
+            version,
+          ));
+
+        let published = res
+          .commit_trim_last(actual_key_len)
+          .map_err(|e| Either::Right(e.into()))?;
+        (
+          published,
+          actual_key_len,
+          (actual_key_len > 0).then_some(key_part_offset),
+        )
+      } else {
+        let mut res = src
+          .alloc_contiguous(&layout)
+          .map_err(|e| Either::Right(e.into()))?;
+        let base_offset = res.base_offset();
+
+        unsafe { self.run_zero_cap_key(key_input) }.map_err(Either::Left)?;
+
+        for slot in res
+          .part_as_uninit_slice_mut::<<Self::Node as Node>::Link>(1)
+          .map_err(|e| Either::Right(e.into()))?
+        {
+          slot.write(Link::new(0, 0));
+        }
+
+        res
+          .part_as_uninit_mut::<Self::Node>(0)
+          .map_err(|e| Either::Right(e.into()))?
+          .write(<Self::Node as Node>::new_entry(
+            base_offset,
+            <Self::Node as Node>::ValuePointer::REMOVE,
+            base_offset,
+            encode_key_size_and_height(0, height as u8),
+            version,
+          ));
+
+        (res.commit(), 0, None)
+      };
+
+      let ptr = unsafe {
+        NonNull::new_unchecked(
+          self
+            .arena()
+            .raw_mut_ptr()
+            .add(published.base_offset() as usize),
+        )
+      };
+      let deallocator = Deallocator {
+        contig: OwnedSpan {
+          memory_offset: published.memory_offset(),
+          memory_size: published.memory_size(),
+        },
+        live_contig_bytes: node_tower_size + actual_key_len,
+        separate_key: None,
+        tail_inline_key_offset,
+        inline_value: None,
+      };
+
+      Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
+    }
+
+    /// Allocates `[Node | Tower]` for a tombstone referencing an external key (`Key::RemovePointer`
+    /// or `Key::RemoveVacant`).
+    #[inline]
+    fn allocate_tombstone_node<'a, S>(
+      &'a self,
+      src: &mut S,
+      version: Version,
+      height: u32,
+      key_offset: u32,
+      key_len: u32,
+      mut vacant_key: Option<VacantKeyGuard<'a, Self>>,
+    ) -> Result<(<Self::Node as Node>::Pointer, Deallocator), Error>
+    where
+      S: AllocSource<Self::Allocator>,
+    {
+      let node_tower_size = <Self::Node as Node>::size(height as u8) as u32;
+      let (layout, _) = ContiguousLayout::new().push_typed::<Self::Node>()?;
+      let (layout, _) = layout.push_slice::<<Self::Node as Node>::Link>(height)?;
+
+      let mut res = src.alloc_contiguous(&layout)?;
+      let base_offset = res.base_offset();
+
+      for slot in res.part_as_uninit_slice_mut::<<Self::Node as Node>::Link>(1)? {
+        slot.write(Link::new(0, 0));
       }
 
-      unsafe {
-        bytes.detach();
+      res
+        .part_as_uninit_mut::<Self::Node>(0)?
+        .write(<Self::Node as Node>::new_entry(
+          base_offset,
+          <Self::Node as Node>::ValuePointer::REMOVE,
+          key_offset,
+          encode_key_size_and_height(key_len, height as u8),
+          version,
+        ));
+
+      let published = res.commit();
+      let separate_key = vacant_key
+        .as_mut()
+        .and_then(VacantKeyGuard::disarm_into_separate_key);
+      let ptr = unsafe {
+        NonNull::new_unchecked(
+          self
+            .arena()
+            .raw_mut_ptr()
+            .add(published.base_offset() as usize),
+        )
+      };
+      let deallocator = Deallocator {
+        contig: OwnedSpan {
+          memory_offset: published.memory_offset(),
+          memory_size: published.memory_size(),
+        },
+        live_contig_bytes: node_tower_size,
+        separate_key,
+        tail_inline_key_offset: None,
+        inline_value: None,
+      };
+
+      Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
+    }
+
+    fn allocate_full_node(&self, max_height: u8) -> Result<<Self::Node as Node>::Pointer, Error> {
+      let (layout, _) = ContiguousLayout::new().push_typed::<Self::Node>()?;
+      let (layout, _) = layout.push_slice::<<Self::Node as Node>::Link>(max_height as u32)?;
+
+      let mut res = self.arena().alloc_contiguous(&layout)?;
+      let base_offset = res.base_offset();
+
+      for slot in res.part_as_uninit_slice_mut::<<Self::Node as Node>::Link>(1)? {
+        slot.write(Link::new(0, 0));
       }
 
-      if discard != 0 {
-        self.increase_discarded(discard as u32);
-      }
+      res
+        .part_as_uninit_mut::<Self::Node>(0)?
+        .write(<Self::Node as Node>::full(base_offset, max_height));
 
-      let (_, old_len) = node.value_pointer().swap(value_offset as u32, value_size);
-      if old_len != <<Self::Node as Node>::ValuePointer as ValuePointer>::REMOVE {
-        self.increase_discarded(old_len);
+      let published = res.commit();
+      let mem_off = published.memory_offset() as usize;
+      let base_off = published.base_offset() as usize;
+      if base_off > mem_off {
+        unsafe {
+          ptr::write_bytes(self.raw_mut_ptr().add(mem_off), 0, base_off - mem_off);
+        }
       }
+      let ptr = unsafe { NonNull::new_unchecked(self.arena().raw_mut_ptr().add(base_off)) };
 
-      Ok(())
+      Ok(NodePointer::new(published.base_offset(), ptr))
+    }
+
+    #[inline]
+    fn allocate_and_update_value<'a, E, S, VF>(
+      &'a self,
+      src: &mut S,
+      node: &<Self::Node as Node>::Pointer,
+      value_input: ValueInput<'_, VF>,
+    ) -> Result<(), Either<E, Error>>
+    where
+      S: AllocSource<Self::Allocator>,
+      VF: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
+    {
+      match value_input {
+        ValueInput::Slice(bytes) => {
+          if bytes.is_empty() {
+            node.update_value(self, node.offset(), 0);
+            return Ok(());
+          }
+          let mut vb = src
+            .alloc_uninit(bytes.len() as u32)
+            .map_err(|e| Either::Right(e.into()))?;
+          vb.put_slice(bytes)
+            .expect("vacant buffer capacity matches slice length");
+          let span = vb.commit_and_trim();
+          let slack = span.memory_size() - span.len();
+          if slack > 0 {
+            self.increase_discarded(slack);
+          }
+          node.update_value(self, span.offset(), span.len());
+          Ok(())
+        }
+        ValueInput::Builder { max_size, fill } => {
+          if max_size == 0 {
+            let mut dbutils_vb = unsafe { VacantBuffer::new(0, NonNull::dangling()) };
+            let _ = fill(&mut dbutils_vb).map_err(Either::Left)?;
+            node.update_value(self, node.offset(), 0);
+            return Ok(());
+          }
+          let mut vb = src
+            .alloc_uninit(max_size)
+            .map_err(|e| Either::Right(e.into()))?;
+          let spare = vb.spare_capacity_mut();
+          spare[..max_size as usize].fill(MaybeUninit::new(0));
+          let ptr = spare.as_mut_ptr().cast::<u8>();
+          let mut dbutils_vb =
+            unsafe { VacantBuffer::new(max_size as usize, NonNull::new_unchecked(ptr)) };
+          let _ = fill(&mut dbutils_vb).map_err(Either::Left)?;
+          let actual_len = dbutils_vb.len();
+          drop(dbutils_vb);
+
+          if actual_len == 0 {
+            drop(vb);
+            node.update_value(self, node.offset(), 0);
+            return Ok(());
+          }
+
+          // SAFETY: All `max_size >= actual_len` bytes in `spare` were zero-initialized above.
+          unsafe {
+            vb.advance_init(actual_len);
+          }
+          let span = vb.commit_and_trim();
+          let slack = span.memory_size() - span.len();
+          if slack > 0 {
+            self.increase_discarded(slack);
+          }
+          node.update_value(self, span.offset(), span.len());
+          Ok(())
+        }
+      }
     }
 
     fn max_key_size(&self) -> usize;

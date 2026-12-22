@@ -14,8 +14,6 @@ node!(
       type ValuePointer = AtomicValuePointer;
       type Pointer = NodePointer;
 
-      fn set_version(&mut self, version: Version) {}
-
       impl WithoutVersion for RawNode {}
 
       node_pointer!(RawNode {{

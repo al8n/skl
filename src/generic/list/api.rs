@@ -4,7 +4,6 @@ use core::{
 };
 
 use dbutils::{
-  buffer::VacantBuffer,
   equivalentor::{TypeRefComparator, TypeRefQueryComparator},
   types::Type,
 };
@@ -12,19 +11,15 @@ use rarena_allocator::offset::Allocator as _;
 
 use crate::{
   allocator::{Allocator, Meta, Node, NodePointer},
-  error::Error,
   generic::{Active, MaybeTombstone},
   random_height, ty_ref,
-  types::{Height, ValueBuilder},
+  types::Height,
   Header, Version,
 };
 
 use super::{iterator, EntryRef, RefCounter, SkipList};
 
 mod update;
-
-type RemoveValueBuilder<E> =
-  ValueBuilder<std::boxed::Box<dyn Fn(&mut VacantBuffer<'_>) -> Result<usize, E>>>;
 
 impl<K, V, C, A, R> SkipList<K, V, C, A, R>
 where

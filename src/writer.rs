@@ -29,10 +29,10 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the key was newly inserted.
     /// - Returns `Ok(Some(old))` if the key already existed and its value was updated.
     #[inline]
-    pub fn insert(
+    pub fn insert<'k>(
       &mut self,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
-      value: impl Into<dbutils::types::MaybeStructured<'_, V>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
+      value: impl Into<dbutils::types::MaybeStructured<'k, V>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       among::Among<K::Error, V::Error, crate::error::Error>,
@@ -49,11 +49,11 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the key was newly inserted.
     /// - Returns `Ok(Some(old))` if the key already existed and its value was updated.
     #[inline]
-    pub fn insert_at_height(
+    pub fn insert_at_height<'k>(
       &mut self,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
-      value: impl Into<dbutils::types::MaybeStructured<'_, V>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
+      value: impl Into<dbutils::types::MaybeStructured<'k, V>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       among::Among<K::Error, V::Error, crate::error::Error>,
@@ -81,9 +81,13 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the key was newly inserted.
     /// - Returns `Ok(Some(old))` if the key already existed and its value was updated.
     #[inline]
-    pub fn insert_with_value_builder<E>(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn insert_with_value_builder<'k, E>(
       &mut self,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
       value_builder: crate::ValueBuilder<
         impl for<'v> FnOnce(&mut dbutils::buffer::VacantBuffer<'v>) -> Result<usize, E>,
       >,
@@ -104,10 +108,14 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the key was newly inserted.
     /// - Returns `Ok(Some(old))` if the key already existed and its value was updated.
     #[inline]
-    pub fn insert_at_height_with_value_builder<E>(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn insert_at_height_with_value_builder<'k, E>(
       &mut self,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
       value_builder: crate::ValueBuilder<
         impl for<'v> FnOnce(&mut dbutils::buffer::VacantBuffer<'v>) -> Result<usize, E>,
       >,
@@ -138,10 +146,10 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the key was newly inserted.
     /// - Returns `Ok(Some(existing))` if the key already existed without modifying it.
     #[inline]
-    pub fn get_or_insert(
+    pub fn get_or_insert<'k>(
       &mut self,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
-      value: impl Into<dbutils::types::MaybeStructured<'_, V>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
+      value: impl Into<dbutils::types::MaybeStructured<'k, V>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       among::Among<K::Error, V::Error, crate::error::Error>,
@@ -158,11 +166,11 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the key was newly inserted.
     /// - Returns `Ok(Some(existing))` if the key already existed without modifying it.
     #[inline]
-    pub fn get_or_insert_at_height(
+    pub fn get_or_insert_at_height<'k>(
       &mut self,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
-      value: impl Into<dbutils::types::MaybeStructured<'_, V>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
+      value: impl Into<dbutils::types::MaybeStructured<'k, V>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       among::Among<K::Error, V::Error, crate::error::Error>,
@@ -190,9 +198,13 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the key was newly inserted.
     /// - Returns `Ok(Some(existing))` if the key already existed without modifying it.
     #[inline]
-    pub fn get_or_insert_with_value_builder<E>(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn get_or_insert_with_value_builder<'k, E>(
       &mut self,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
       value_builder: crate::ValueBuilder<
         impl for<'v> FnOnce(&mut dbutils::buffer::VacantBuffer<'v>) -> Result<usize, E>,
       >,
@@ -212,10 +224,14 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the key was newly inserted.
     /// - Returns `Ok(Some(existing))` if the key already existed without modifying it.
     #[inline]
-    pub fn get_or_insert_at_height_with_value_builder<E>(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn get_or_insert_at_height_with_value_builder<'k, E>(
       &mut self,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
       value_builder: crate::ValueBuilder<
         impl for<'v> FnOnce(&mut dbutils::buffer::VacantBuffer<'v>) -> Result<usize, E>,
       >,
@@ -365,9 +381,13 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the remove succeeded or the entry was already a tombstone.
     /// - Returns `Ok(Some(current))` if the entry was concurrently updated during the CAS.
     #[inline]
-    pub fn remove(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn remove<'k>(
       &mut self,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       either::Either<K::Error, crate::error::Error>,
@@ -384,10 +404,14 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the remove succeeded or the entry was already a tombstone.
     /// - Returns `Ok(Some(current))` if the entry was concurrently updated during the CAS.
     #[inline]
-    pub fn remove_at_height(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn remove_at_height<'k>(
       &mut self,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       either::Either<K::Error, crate::error::Error>,
@@ -415,9 +439,13 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the key did not exist or was already a tombstone.
     /// - Returns `Ok(Some(existing))` if an active entry already existed.
     #[inline]
-    pub fn get_or_remove(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn get_or_remove<'k>(
       &mut self,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       either::Either<K::Error, crate::error::Error>,
@@ -434,10 +462,14 @@ macro_rules! __writer_methods_generic_unique {
     /// - Returns `Ok(None)` if the key did not exist or was already a tombstone.
     /// - Returns `Ok(Some(existing))` if an active entry already existed.
     #[inline]
-    pub fn get_or_remove_at_height(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn get_or_remove_at_height<'k>(
       &mut self,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       either::Either<K::Error, crate::error::Error>,
@@ -545,11 +577,11 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if `(key, version)` was newly inserted.
     /// - Returns `Ok(Some(old))` if `(key, version)` already existed and its value was updated.
     #[inline]
-    pub fn insert(
+    pub fn insert<'k>(
       &mut self,
       version: crate::Version,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
-      value: impl Into<dbutils::types::MaybeStructured<'_, V>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
+      value: impl Into<dbutils::types::MaybeStructured<'k, V>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       among::Among<K::Error, V::Error, crate::error::Error>,
@@ -567,12 +599,12 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if `(key, version)` was newly inserted.
     /// - Returns `Ok(Some(old))` if `(key, version)` already existed and its value was updated.
     #[inline]
-    pub fn insert_at_height(
+    pub fn insert_at_height<'k>(
       &mut self,
       version: crate::Version,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
-      value: impl Into<dbutils::types::MaybeStructured<'_, V>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
+      value: impl Into<dbutils::types::MaybeStructured<'k, V>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       among::Among<K::Error, V::Error, crate::error::Error>,
@@ -601,10 +633,14 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if `(key, version)` was newly inserted.
     /// - Returns `Ok(Some(old))` if `(key, version)` already existed and its value was updated.
     #[inline]
-    pub fn insert_with_value_builder<E>(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn insert_with_value_builder<'k, E>(
       &mut self,
       version: crate::Version,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
       value_builder: crate::ValueBuilder<
         impl for<'v> FnOnce(&mut dbutils::buffer::VacantBuffer<'v>) -> Result<usize, E>,
       >,
@@ -625,11 +661,15 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if `(key, version)` was newly inserted.
     /// - Returns `Ok(Some(old))` if `(key, version)` already existed and its value was updated.
     #[inline]
-    pub fn insert_at_height_with_value_builder<E>(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn insert_at_height_with_value_builder<'k, E>(
       &mut self,
       version: crate::Version,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
       value_builder: crate::ValueBuilder<
         impl for<'v> FnOnce(&mut dbutils::buffer::VacantBuffer<'v>) -> Result<usize, E>,
       >,
@@ -660,11 +700,11 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if `(key, version)` was newly inserted.
     /// - Returns `Ok(Some(existing))` if `(key, version)` already existed without modifying it.
     #[inline]
-    pub fn get_or_insert(
+    pub fn get_or_insert<'k>(
       &mut self,
       version: crate::Version,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
-      value: impl Into<dbutils::types::MaybeStructured<'_, V>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
+      value: impl Into<dbutils::types::MaybeStructured<'k, V>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       among::Among<K::Error, V::Error, crate::error::Error>,
@@ -681,12 +721,12 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if `(key, version)` was newly inserted.
     /// - Returns `Ok(Some(existing))` if `(key, version)` already existed without modifying it.
     #[inline]
-    pub fn get_or_insert_at_height(
+    pub fn get_or_insert_at_height<'k>(
       &mut self,
       version: crate::Version,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
-      value: impl Into<dbutils::types::MaybeStructured<'_, V>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
+      value: impl Into<dbutils::types::MaybeStructured<'k, V>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       among::Among<K::Error, V::Error, crate::error::Error>,
@@ -715,10 +755,14 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if `(key, version)` was newly inserted.
     /// - Returns `Ok(Some(existing))` if `(key, version)` already existed without modifying it.
     #[inline]
-    pub fn get_or_insert_with_value_builder<E>(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn get_or_insert_with_value_builder<'k, E>(
       &mut self,
       version: crate::Version,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
       value_builder: crate::ValueBuilder<
         impl for<'v> FnOnce(&mut dbutils::buffer::VacantBuffer<'v>) -> Result<usize, E>,
       >,
@@ -739,11 +783,15 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if `(key, version)` was newly inserted.
     /// - Returns `Ok(Some(existing))` if `(key, version)` already existed without modifying it.
     #[inline]
-    pub fn get_or_insert_at_height_with_value_builder<E>(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn get_or_insert_at_height_with_value_builder<'k, E>(
       &mut self,
       version: crate::Version,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
       value_builder: crate::ValueBuilder<
         impl for<'v> FnOnce(&mut dbutils::buffer::VacantBuffer<'v>) -> Result<usize, E>,
       >,
@@ -898,10 +946,14 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if the remove succeeded or the entry was already a tombstone.
     /// - Returns `Ok(Some(current))` if the entry was concurrently updated during the CAS.
     #[inline]
-    pub fn compare_remove(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn compare_remove<'k>(
       &mut self,
       version: crate::Version,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
       success: core::sync::atomic::Ordering,
       failure: core::sync::atomic::Ordering,
     ) -> Result<
@@ -921,11 +973,15 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if the remove succeeded or the entry was already a tombstone.
     /// - Returns `Ok(Some(current))` if the entry was concurrently updated during the CAS.
     #[inline]
-    pub fn compare_remove_at_height(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn compare_remove_at_height<'k>(
       &mut self,
       version: crate::Version,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
       success: core::sync::atomic::Ordering,
       failure: core::sync::atomic::Ordering,
     ) -> Result<
@@ -955,10 +1011,14 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if `(key, version)` did not exist or was already a tombstone.
     /// - Returns `Ok(Some(existing))` if an active entry already existed.
     #[inline]
-    pub fn get_or_remove(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn get_or_remove<'k>(
       &mut self,
       version: crate::Version,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       either::Either<K::Error, crate::error::Error>,
@@ -976,11 +1036,15 @@ macro_rules! __writer_methods_generic_mvcc {
     /// - Returns `Ok(None)` if `(key, version)` did not exist or was already a tombstone.
     /// - Returns `Ok(Some(existing))` if an active entry already existed.
     #[inline]
-    pub fn get_or_remove_at_height(
+    #[allow(
+      single_use_lifetimes,
+      reason = "`'_` is not accepted inside argument-position `impl Trait`"
+    )]
+    pub fn get_or_remove_at_height<'k>(
       &mut self,
       version: crate::Version,
       height: crate::Height,
-      key: impl Into<dbutils::types::MaybeStructured<'_, K>>,
+      key: impl Into<dbutils::types::MaybeStructured<'k, K>>,
     ) -> Result<
       Option<Entry<$entry_lt, K, V, crate::generic::Active, C>>,
       either::Either<K::Error, crate::error::Error>,

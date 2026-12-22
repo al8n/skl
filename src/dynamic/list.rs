@@ -1339,7 +1339,7 @@ pub(crate) enum Key<'a, 'b, A: Allocator> {
   RemovePointer { arena: &'a A, offset: u32, len: u32 },
 }
 
-impl<'a, 'b, A: Allocator> Key<'a, 'b, A> {
+impl<A: Allocator> Key<'_, '_, A> {
   #[inline]
   fn as_slice(&self) -> &[u8] {
     match self {

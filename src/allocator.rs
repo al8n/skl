@@ -105,7 +105,7 @@ mod sealed {
     Builder { max_size: u32, fill: F },
   }
 
-  pub(crate) type NoBuilderFn<E> = for<'v> fn(&mut VacantBuffer<'v>) -> Result<usize, E>;
+  pub(crate) type NoBuilderFn<E> = fn(&mut VacantBuffer<'_>) -> Result<usize, E>;
 
   #[inline]
   pub(crate) const fn slice_key<E>(bytes: &[u8]) -> KeyInput<'_, NoBuilderFn<E>> {

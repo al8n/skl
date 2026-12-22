@@ -1455,6 +1455,20 @@ impl<'a, 'c, K: ?Sized + Type, A: Allocator> Key<'a, 'c, K, A> {
     }
   }
 
+  /// Returns the number of key bytes this key writes into the arena.
+  ///
+  /// Pre-encoded keys report the length of the slice actually copied, never
+  /// `Type::encoded_len`, so size validation always covers the stored bytes.
+  #[inline]
+  pub(crate) fn encoded_len(&self) -> usize {
+    match self {
+      Self::Structured(k) | Self::RemoveStructured(k) => K::encoded_len(k),
+      Self::Occupied(raw) | Self::Remove(raw) => raw.len(),
+      Self::Vacant(guard) | Self::RemoveVacant(guard) => guard.span().len as usize,
+      Self::Pointer { len, .. } | Self::RemovePointer { len, .. } => *len as usize,
+    }
+  }
+
   /// Returns a comparable key view at lifetime `'c` (`'a: 'c`).
   ///
   /// # Safety
@@ -1466,9 +1480,7 @@ impl<'a, 'c, K: ?Sized + Type, A: Allocator> Key<'a, 'c, K, A> {
     'a: 'c,
   {
     match self {
-      Self::Structured(k) | Self::RemoveStructured(k) => k
-        .as_encoded()
-        .map_or_else(|| Either::Right(*k), Either::Left),
+      Self::Structured(k) | Self::RemoveStructured(k) => Either::Right(*k),
       Self::Occupied(key) | Self::Remove(key) => Either::Left(*key),
       Self::Vacant(guard) | Self::RemoveVacant(guard) => {
         Either::Left(guard.as_bytes_arena_lifetime())

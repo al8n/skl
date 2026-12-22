@@ -43,53 +43,62 @@ where
     C: TypeRefComparator<'c, K>,
     S: AllocSource<A::Allocator>,
   {
-    let klen = match key {
-      Either::Left(k) => k.encoded_len(),
-      Either::Right(raw) => raw.len(),
-    };
-    self
-      .validate(height, klen, value.encoded_len())
-      .map_err(Among::Right)?;
+    let key: Key<'_, '_, K, A> = Key::from_either(false, key);
+    let klen = key.encoded_len();
 
     let res = match value.data() {
       Either::Left(v) => match v.as_encoded() {
-        Some(raw) => self.update_with_source(
+        Some(raw) => {
+          self
+            .validate(height, klen, raw.len())
+            .map_err(Among::Right)?;
+          self.update_with_source(
+            src,
+            version,
+            height.into(),
+            key,
+            Some(slice_value::<V::Error>(raw)),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            ins,
+            upsert,
+          )
+        }
+        None => {
+          let vlen = v.encoded_len();
+          self.validate(height, klen, vlen).map_err(Among::Right)?;
+          self.update_with_source(
+            src,
+            version,
+            height.into(),
+            key,
+            Some(ValueInput::Builder {
+              max_size: vlen as u32,
+              fill: |buf: &mut VacantBuffer<'a>| v.encode_to_buffer(buf),
+            }),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            ins,
+            upsert,
+          )
+        }
+      },
+      Either::Right(raw) => {
+        self
+          .validate(height, klen, raw.len())
+          .map_err(Among::Right)?;
+        self.update_with_source(
           src,
           version,
           height.into(),
-          Key::from_either(false, key),
+          key,
           Some(slice_value::<V::Error>(raw)),
           Ordering::Relaxed,
           Ordering::Relaxed,
           ins,
           upsert,
-        ),
-        None => self.update_with_source(
-          src,
-          version,
-          height.into(),
-          Key::from_either(false, key),
-          Some(ValueInput::Builder {
-            max_size: v.encoded_len() as u32,
-            fill: |buf: &mut VacantBuffer<'a>| v.encode_to_buffer(buf),
-          }),
-          Ordering::Relaxed,
-          Ordering::Relaxed,
-          ins,
-          upsert,
-        ),
-      },
-      Either::Right(raw) => self.update_with_source(
-        src,
-        version,
-        height.into(),
-        Key::from_either(false, key),
-        Some(slice_value::<V::Error>(raw)),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-        ins,
-        upsert,
-      ),
+        )
+      }
     };
 
     res.map(|old| {
@@ -120,12 +129,9 @@ where
     C: TypeRefComparator<'c, K>,
     S: AllocSource<A::Allocator>,
   {
-    let klen = match key {
-      Either::Left(k) => k.encoded_len(),
-      Either::Right(raw) => raw.len(),
-    };
+    let key: Key<'_, '_, K, A> = Key::from_either(false, key);
     self
-      .validate(height, klen, value_builder.size())
+      .validate(height, key.encoded_len(), value_builder.size())
       .map_err(Among::Right)?;
 
     let (val_size, vf) = value_builder.into_components();
@@ -135,7 +141,7 @@ where
         src,
         version,
         height.into(),
-        Key::from_either(false, key),
+        key,
         Some(ValueInput::Builder {
           max_size: val_size as u32,
           fill: vf,
@@ -232,18 +238,17 @@ where
     C: TypeRefComparator<'c, K>,
     S: AllocSource<A::Allocator>,
   {
-    let klen = match key {
-      Either::Left(k) => k.encoded_len(),
-      Either::Right(raw) => raw.len(),
-    };
-    self.validate(height, klen, 0).map_err(Either::Right)?;
+    let key: Key<'_, '_, K, A> = Key::from_either(true, key);
+    self
+      .validate(height, key.encoded_len(), 0)
+      .map_err(Either::Right)?;
 
     self
       .update_with_source(
         src,
         version,
         height.into(),
-        Key::from_either(true, key),
+        key,
         no_value::<V::Error>(),
         success,
         failure,
@@ -286,18 +291,17 @@ where
     C: TypeRefComparator<'c, K>,
     S: AllocSource<A::Allocator>,
   {
-    let klen = match key {
-      Either::Left(k) => k.encoded_len(),
-      Either::Right(raw) => raw.len(),
-    };
-    self.validate(height, klen, 0).map_err(Either::Right)?;
+    let key: Key<'_, '_, K, A> = Key::from_either(true, key);
+    self
+      .validate(height, key.encoded_len(), 0)
+      .map_err(Either::Right)?;
 
     self
       .update_with_source(
         src,
         version,
         height.into(),
-        Key::from_either(true, key),
+        key,
         no_value::<V::Error>(),
         Ordering::Relaxed,
         Ordering::Relaxed,

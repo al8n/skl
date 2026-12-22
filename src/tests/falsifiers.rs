@@ -813,6 +813,158 @@ fn rejects_remove_sentinel_and_u32_overflow_sizes() {
   }
 }
 
+#[cfg(any(not(miri), test_generic_sync_map))]
+#[test]
+fn validates_as_encoded_length_instead_of_encoded_len() {
+  use among::Among;
+  use dbutils::{
+    equivalentor::{Comparator, Equivalentor, TypeRefComparator, TypeRefEquivalentor},
+    types::Type,
+  };
+  use either::Either;
+  use std::{vec, vec::Vec};
+
+  /// A safe `Type` whose `encoded_len` under-reports the bytes exposed by `as_encoded`.
+  #[derive(Debug)]
+  struct ShortLen(Vec<u8>);
+
+  impl Type for ShortLen {
+    type Ref<'a> = &'a [u8];
+    type Error = Infallible;
+
+    fn encoded_len(&self) -> usize {
+      1
+    }
+
+    fn encode_to_buffer(&self, buf: &mut VacantBuffer<'_>) -> Result<usize, Self::Error> {
+      let n = self.0.len().min(1);
+      buf
+        .put_slice(&self.0[..n])
+        .expect("buffer holds encoded_len bytes");
+      Ok(n)
+    }
+
+    fn as_encoded(&self) -> Option<&[u8]> {
+      Some(&self.0)
+    }
+  }
+
+  #[derive(Debug, Clone, Copy, Default)]
+  struct ShortLenCmp;
+
+  impl Equivalentor<ShortLen> for ShortLenCmp {
+    fn equivalent(&self, a: &ShortLen, b: &ShortLen) -> bool {
+      a.0 == b.0
+    }
+  }
+
+  impl Comparator<ShortLen> for ShortLenCmp {
+    fn compare(&self, a: &ShortLen, b: &ShortLen) -> CmpOrdering {
+      a.0.cmp(&b.0)
+    }
+  }
+
+  impl<'a> TypeRefEquivalentor<'a, ShortLen> for ShortLenCmp {
+    fn equivalent_ref(&self, a: &ShortLen, b: &<ShortLen as Type>::Ref<'a>) -> bool {
+      a.0.as_slice() == *b
+    }
+
+    fn equivalent_refs(
+      &self,
+      a: &<ShortLen as Type>::Ref<'a>,
+      b: &<ShortLen as Type>::Ref<'a>,
+    ) -> bool {
+      a == b
+    }
+  }
+
+  impl<'a> TypeRefComparator<'a, ShortLen> for ShortLenCmp {
+    fn compare_ref(&self, a: &ShortLen, b: &<ShortLen as Type>::Ref<'a>) -> CmpOrdering {
+      a.0.as_slice().cmp(*b)
+    }
+
+    fn compare_refs(
+      &self,
+      a: &<ShortLen as Type>::Ref<'a>,
+      b: &<ShortLen as Type>::Ref<'a>,
+    ) -> CmpOrdering {
+      a.cmp(b)
+    }
+  }
+
+  let long = ShortLen(vec![b'k'; 64]);
+
+  // Key side: the 64 stored bytes must be checked against `max_key_size`, not the reported 1.
+  {
+    let map = GenericBuilder::with(ShortLenCmp)
+      .with_capacity(16 * 1024)
+      .with_max_key_size(KeySize::from(8u8))
+      .alloc::<GenUniqueSync<ShortLen, [u8], ShortLenCmp>>()
+      .unwrap();
+
+    assert!(matches!(
+      map.insert(&long, b"v".as_slice()),
+      Err(Among::Right(Error::KeyTooLarge { .. }))
+    ));
+    assert!(matches!(
+      map.get_or_insert_with_value_builder::<Infallible>(
+        &long,
+        ValueBuilder::new(1, |buf: &mut VacantBuffer<'_>| {
+          buf.put_slice(b"v").unwrap();
+          Ok(1)
+        }),
+      ),
+      Err(Among::Right(Error::KeyTooLarge { .. }))
+    ));
+    assert!(matches!(
+      map.remove(&long),
+      Err(Either::Right(Error::KeyTooLarge { .. }))
+    ));
+    assert!(matches!(
+      map.get_or_remove(&long),
+      Err(Either::Right(Error::KeyTooLarge { .. }))
+    ));
+
+    let mut w = map.writer().unwrap();
+    assert!(matches!(
+      w.insert(&long, b"v".as_slice()),
+      Err(Among::Right(Error::KeyTooLarge { .. }))
+    ));
+    assert!(matches!(
+      w.remove(&long),
+      Err(Either::Right(Error::KeyTooLarge { .. }))
+    ));
+    drop(w);
+    assert_eq!(map.len(), 0);
+  }
+
+  // Value side: the 64 stored bytes must be checked against `max_value_size`.
+  {
+    let map = GenericBuilder::<Ascend>::new()
+      .with_capacity(16 * 1024)
+      .with_max_value_size(8)
+      .alloc::<GenUniqueSync<[u8], ShortLen>>()
+      .unwrap();
+
+    assert!(matches!(
+      map.insert(b"k".as_slice(), &long),
+      Err(Among::Right(Error::ValueTooLarge { .. }))
+    ));
+    assert!(matches!(
+      map.get_or_insert(b"k".as_slice(), &long),
+      Err(Among::Right(Error::ValueTooLarge { .. }))
+    ));
+
+    let mut w = map.writer().unwrap();
+    assert!(matches!(
+      w.insert(b"k".as_slice(), &long),
+      Err(Among::Right(Error::ValueTooLarge { .. }))
+    ));
+    drop(w);
+    assert_eq!(map.len(), 0);
+  }
+}
+
 #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
 #[cfg_attr(miri, ignore)]
 #[test]
@@ -1155,14 +1307,14 @@ fn unwind_safety_builders_and_comparator_panics() {
     }
   }
 
-  impl dbutils::equivalentor::Equivalentor<[u8]> for PanicBytesCmp {
+  impl dbutils::equivalentor::BytesEquivalentor for PanicBytesCmp {
     fn equivalent(&self, a: &[u8], b: &[u8]) -> bool {
       self.check_panic();
       a == b
     }
   }
 
-  impl dbutils::equivalentor::Comparator<[u8]> for PanicBytesCmp {
+  impl dbutils::equivalentor::BytesComparator for PanicBytesCmp {
     fn compare(&self, a: &[u8], b: &[u8]) -> CmpOrdering {
       self.check_panic();
       a.cmp(b)

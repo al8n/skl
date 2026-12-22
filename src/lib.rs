@@ -151,31 +151,65 @@ struct FindResult<P> {
   curr: Option<P>,
 }
 
-/// Utility function to generate a random height for a new node.
-#[cfg(feature = "std")]
-pub fn random_height(max_height: Height) -> Height {
-  use rand::{rng, Rng};
-  let mut rng = rng();
-  let rnd: u32 = rng.random();
-  let mut h = 1;
-  let max_height = max_height.to_usize();
+#[inline]
+pub(crate) const fn splitmix64(mut x: u64) -> u64 {
+  x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+  x ^ (x >> 31)
+}
 
-  while h < max_height && rnd <= PROBABILITIES[h] {
-    h += 1;
+#[cfg(feature = "std")]
+#[inline]
+fn next_random_u32() -> u32 {
+  use core::{
+    cell::Cell,
+    sync::atomic::{AtomicU64, Ordering},
+  };
+
+  // Monotonic per-thread seed avoids OS syscalls and pointer-to-integer casts
+  // while assigning each thread an independent xorshift64* stream.
+  static SEED_SEQ: AtomicU64 = AtomicU64::new(1);
+
+  std::thread_local! {
+    static STATE: Cell<u64> = Cell::new({
+      let seq = SEED_SEQ.fetch_add(1, Ordering::Relaxed);
+      let mixed = splitmix64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+      if mixed == 0 {
+        0x9e37_79b9_7f4a_7c15
+      } else {
+        mixed
+      }
+    });
   }
-  Height::from_u8_unchecked(h as u8)
+
+  STATE.with(|cell| {
+    let mut x = cell.get();
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    cell.set(x);
+    (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32
+  })
+}
+
+#[cfg(not(feature = "std"))]
+#[inline]
+fn next_random_u32() -> u32 {
+  use core::sync::atomic::{AtomicU64, Ordering};
+
+  // Wait-free Weyl counter fed through SplitMix64 for allocation-free no_std height sampling.
+  static STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+
+  let s = STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+  (splitmix64(s) >> 32) as u32
 }
 
 /// Utility function to generate a random height for a new node.
-#[cfg(not(feature = "std"))]
+#[inline]
 pub fn random_height(max_height: Height) -> Height {
-  use rand::{rngs::OsRng, TryRngCore};
-
-  let max_height = max_height.to_usize();
-  let rnd: u32 = OsRng
-    .try_next_u32()
-    .expect("failed to generate random number through OsRng");
+  let rnd = next_random_u32();
   let mut h = 1;
+  let max_height = max_height.to_usize();
 
   while h < max_height && rnd <= PROBABILITIES[h] {
     h += 1;

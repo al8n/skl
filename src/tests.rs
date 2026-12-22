@@ -65,6 +65,68 @@ fn make_value(i: usize) -> std::vec::Vec<u8> {
   ::std::format!("v{:05}", i).into_bytes()
 }
 
+pub(crate) fn shuffle<T>(slice: &mut [T], mut state: u64) {
+  let len = slice.len();
+  for i in (1..len).rev() {
+    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let j = (crate::splitmix64(state) as usize) % (i + 1);
+    slice.swap(i, j);
+  }
+}
+
+#[test]
+fn random_height_bounds_and_distribution() {
+  use crate::{random_height, Height};
+
+  for _ in 0..128 {
+    assert_eq!(random_height(Height::MIN), 1);
+  }
+
+  let max_h = Height::new();
+  #[cfg(miri)]
+  const SAMPLES: usize = 256;
+  #[cfg(not(miri))]
+  const SAMPLES: usize = 10_000;
+
+  let mut sum = 0usize;
+  let mut saw_gt_one = false;
+  for _ in 0..SAMPLES {
+    let h = random_height(max_h).to_usize();
+    assert!((1..=max_h.to_usize()).contains(&h));
+    if h > 1 {
+      saw_gt_one = true;
+    }
+    sum += h;
+  }
+  assert!(saw_gt_one);
+  assert!(sum >= SAMPLES);
+
+  #[cfg(not(miri))]
+  {
+    // Geometric(1 - 1/e) expected height is 1 / (1 - 1/e) ~= 1.582.
+    let mean = sum as f64 / SAMPLES as f64;
+    assert!(
+      (1.3..=1.9).contains(&mean),
+      "unexpected random_height mean: {mean}"
+    );
+  }
+
+  #[cfg(feature = "std")]
+  {
+    let t1 = std::thread::spawn(|| {
+      (0..64)
+        .map(|_| random_height(max_h).to_u8())
+        .collect::<std::vec::Vec<_>>()
+    });
+    let t2 = std::thread::spawn(|| {
+      (0..64)
+        .map(|_| random_height(max_h).to_u8())
+        .collect::<std::vec::Vec<_>>()
+    });
+    assert_ne!(t1.join().unwrap(), t2.join().unwrap());
+  }
+}
+
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __unit_tests {

@@ -1101,8 +1101,6 @@ where
   use crate::dynamic::Builder;
 
   unsafe {
-    use rand::seq::SliceRandom;
-
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join(::std::format!("{prefix}_reopen2_skipmap"));
     {
@@ -1114,7 +1112,7 @@ where
         .map_mut::<M, _>(&p)
         .unwrap();
       let mut data = (0..1000).collect::<::std::vec::Vec<usize>>();
-      data.shuffle(&mut rand::rng());
+      shuffle(&mut data, 0x1111_0001);
       for i in &data {
         let i = *i;
         l.get_or_insert(key(i).as_slice(), new_value(i).as_slice())
@@ -1138,7 +1136,7 @@ where
       .unwrap();
     assert_eq!(1000, l.len());
     let mut data = (0..1000).collect::<::std::vec::Vec<usize>>();
-    data.shuffle(&mut rand::rng());
+    shuffle(&mut data, 0x1111_0002);
     for i in data {
       let k = key(i);
       let ent = l.get(k.as_slice()).unwrap();

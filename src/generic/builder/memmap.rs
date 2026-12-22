@@ -125,6 +125,10 @@ impl<C> Builder<C> {
       .with_maximum_alignment(max_align)
       .map_with_path_builder::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator, _, _>(path_builder)
       .and_then(|arena| {
+        if rarena_allocator::Allocator::magic_version(&arena) != CURRENT_VERSION {
+          return Err(Either::Right(bad_version()));
+        }
+
         T::construct(arena, options, true, cmp)
           .map_err(invalid_data)
           .and_then(|map| {
@@ -137,8 +141,6 @@ impl<C> Builder<C> {
 
             if Arena::magic_version(&map) != magic_version {
               Err(bad_magic_version())
-            } else if map.as_ref().version() != CURRENT_VERSION {
-              Err(bad_version())
             } else {
               Ok(map)
             }
@@ -211,6 +213,10 @@ impl<C> Builder<C> {
       .map_mut::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator, _>(path)
       .map_err(Either::Right)
       .and_then(|arena| {
+        if rarena_allocator::Allocator::magic_version(&arena) != CURRENT_VERSION {
+          return Err(Either::Right(bad_version()));
+        }
+
         T::construct(arena, options, exist, cmp)
           .map_err(invalid_data)
           .and_then(|map| {
@@ -224,8 +230,6 @@ impl<C> Builder<C> {
 
             if Arena::magic_version(&map) != magic_version {
               Err(bad_magic_version())
-            } else if map.as_ref().version() != CURRENT_VERSION {
-              Err(bad_version())
             } else {
               Ok(map)
             }

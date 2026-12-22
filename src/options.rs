@@ -4,7 +4,7 @@ use rarena_allocator::Options as ArenaOptions;
 use crate::types::{Height, KeySize};
 
 /// The memory format version.
-pub(crate) const CURRENT_VERSION: u16 = 0;
+pub(crate) const CURRENT_VERSION: u16 = 1;
 
 #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]

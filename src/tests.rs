@@ -291,6 +291,104 @@ fn meta_cache_line_layout() {
   assert_eq!(m.get(1, b"k".as_slice()).unwrap().raw_value(), b"v");
 }
 
+#[test]
+#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg_attr(miri, ignore)]
+fn rejects_legacy_v0_mmap_before_construct() {
+  use rarena_allocator::Allocator as _;
+
+  use crate::{
+    dynamic::{
+      multiple_version::sync::SkipMap as DynamicMvcc, unique::sync::SkipMap as DynamicUnique,
+      Builder as DynamicBuilder,
+    },
+    generic::{
+      multiple_version::sync::SkipMap as GenericMvcc, unique::sync::SkipMap as GenericUnique,
+      Ascend, Builder as GenericBuilder,
+    },
+  };
+
+  let dir = ::tempfile::tempdir().unwrap();
+  for cap in [512u32, 4096u32] {
+    let path = dir.path().join(::std::format!("legacy_v0_{cap}.skl"));
+    {
+      let arena = unsafe {
+        rarena_allocator::Options::new()
+          .with_capacity(cap)
+          .with_unify(true)
+          .with_magic_version(0)
+          .with_create_new(true)
+          .with_read(true)
+          .with_write(true)
+          .map_mut::<rarena_allocator::sync::Arena, _>(&path)
+          .unwrap()
+      };
+      arena.flush().unwrap();
+    }
+
+    let assert_version_rejected = |err: std::io::Error| {
+      assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+      let msg = err.to_string();
+      assert!(
+        msg.contains("expected version 1, but found version 0") || msg == "bad version",
+        "unexpected error for legacy v0 mmap (cap={cap}): {msg}"
+      );
+    };
+
+    unsafe {
+      assert_version_rejected(
+        DynamicBuilder::new()
+          .map::<DynamicUnique, _>(&path)
+          .unwrap_err(),
+      );
+      assert_version_rejected(
+        DynamicBuilder::new()
+          .with_read(true)
+          .with_write(true)
+          .map_mut::<DynamicUnique, _>(&path)
+          .unwrap_err(),
+      );
+      assert_version_rejected(
+        DynamicBuilder::new()
+          .map::<DynamicMvcc, _>(&path)
+          .unwrap_err(),
+      );
+      assert_version_rejected(
+        DynamicBuilder::new()
+          .with_read(true)
+          .with_write(true)
+          .map_mut::<DynamicMvcc, _>(&path)
+          .unwrap_err(),
+      );
+
+      assert_version_rejected(
+        GenericBuilder::<Ascend>::new()
+          .map::<GenericUnique<[u8], [u8]>, _>(&path)
+          .unwrap_err(),
+      );
+      assert_version_rejected(
+        GenericBuilder::<Ascend>::new()
+          .with_read(true)
+          .with_write(true)
+          .map_mut::<GenericUnique<[u8], [u8]>, _>(&path)
+          .unwrap_err(),
+      );
+      assert_version_rejected(
+        GenericBuilder::<Ascend>::new()
+          .map::<GenericMvcc<[u8], [u8]>, _>(&path)
+          .unwrap_err(),
+      );
+      assert_version_rejected(
+        GenericBuilder::<Ascend>::new()
+          .with_read(true)
+          .with_write(true)
+          .map_mut::<GenericMvcc<[u8], [u8]>, _>(&path)
+          .unwrap_err(),
+      );
+    }
+  }
+}
+
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __unit_tests {

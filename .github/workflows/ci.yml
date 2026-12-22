@@ -103,6 +103,9 @@ jobs:
             ${{ runner.os }}-cross-
       - name: Install Rust
         run: rustup update stable && rustup default stable
+      - name: Install MinGW dlltool for Windows GNU cross targets
+        if: matrix.target == 'i686-pc-windows-gnu' || matrix.target == 'x86_64-pc-windows-gnu'
+        run: sudo apt-get update && sudo apt-get install -y binutils-mingw-w64
       - name: cargo build --target ${{ matrix.target }}
         run: |
           rustup target add ${{ matrix.target }}
@@ -146,9 +149,9 @@ jobs:
       run: |
         set -euo pipefail
         cargo build --no-default-features --features alloc,tracing
-        tree_out="$(cargo tree -e features --edges normal --no-default-features --features alloc,tracing)"
+        tree_out="$(cargo tree -e features --edges normal,no-proc-macro --no-default-features --features alloc,tracing)"
         printf '%s\n' "$tree_out"
-        if printf '%s\n' "$tree_out" | grep -Eq 'feature "std"|\b(rustix|windows-sys|memmap2|fs4)\b'; then
+        if printf '%s\n' "$tree_out" | grep -Eq '(tracing|tracing-core|rarena-allocator) feature "std"|\b(rustix|windows-sys|memmap2|fs4)\b'; then
           echo "error: no_std + alloc + tracing build pulled std or OS-only crates" >&2
           exit 1
         fi

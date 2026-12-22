@@ -451,9 +451,6 @@ where
     }
 
     let offset = nd.prev_offset(&self.arena, height);
-    if offset == 0 {
-      return <A::Node as Node>::Pointer::NULL;
-    }
     <A::Node as Node>::Pointer::new(offset, unsafe {
       NonNull::new_unchecked(self.arena.raw_mut_ptr().add(offset as usize))
     })
@@ -477,9 +474,6 @@ where
     }
 
     let offset = nptr.next_offset(&self.arena, height);
-    if offset == 0 {
-      return <A::Node as Node>::Pointer::NULL;
-    }
     <A::Node as Node>::Pointer::new(offset, unsafe {
       NonNull::new_unchecked(self.arena.raw_mut_ptr().add(offset as usize))
     })
@@ -1114,9 +1108,9 @@ where
     // We always insert from the base level and up. After you add a node in base
     // level, we cannot create a node in the level above because it would have
     // discovered the node in the base level.
-    for i in 0..(height as usize) {
+    for (i, spl_slot) in ins.spl.iter_mut().enumerate().take(height as usize) {
       let (mut prev, mut next) = if i < valid_spl_height {
-        let spl = unsafe { ins.spl[i].assume_init() };
+        let spl = unsafe { spl_slot.assume_init() };
         unsafe {
           (
             self.node_from_offset(spl.prev),
@@ -1210,7 +1204,7 @@ where
                 Ordering::Relaxed,
               );
 
-              ins.spl[i].write(OffsetSplice {
+              spl_slot.write(OffsetSplice {
                 prev: unlinked_node.offset(),
                 next: next_offset,
               });

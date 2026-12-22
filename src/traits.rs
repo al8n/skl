@@ -112,11 +112,14 @@ pub trait List: Sized + From<Self::Constructable> {
         .allocate_header(opts.magic_version())
         .map(|(header_offset, meta)| (Some(header_offset as u32), meta))?
     } else {
-      unsafe {
-        (None, NonNull::new_unchecked(Box::into_raw(Box::new(
-          <<<Self::Constructable as Constructable>::Allocator as AllocatorSealed>::Meta as Meta>::new(opts.magic_version()),
-        ))))
-      }
+      (
+        None,
+        Box::into_non_null(Box::new(
+          <<<Self::Constructable as Constructable>::Allocator as AllocatorSealed>::Meta as Meta>::new(
+            opts.magic_version(),
+          ),
+        )),
+      )
     };
 
     let head = arena.allocate_full_node(max_height)?;
@@ -179,11 +182,14 @@ pub trait List: Sized + From<Self::Constructable> {
         .allocate_header(opts.magic_version())
         .map(|(header_offset, meta)| (Some(header_offset as u32), meta))?
     } else {
-      unsafe {
-        (None, NonNull::new_unchecked(Box::into_raw(Box::new(
-          <<<L::Constructable as Constructable>::Allocator as AllocatorSealed>::Meta as Meta>::new(opts.magic_version()),
-        ))))
-      }
+      (
+        None,
+        Box::into_non_null(Box::new(
+          <<<L::Constructable as Constructable>::Allocator as AllocatorSealed>::Meta as Meta>::new(
+            opts.magic_version(),
+          ),
+        )),
+      )
     };
 
     let head = arena.allocate_full_node(max_height)?;

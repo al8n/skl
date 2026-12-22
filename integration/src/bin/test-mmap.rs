@@ -31,7 +31,7 @@ fn main() {
         drop(l);
       });
     }
-    while l.refs() > 1 {
+    while skl::Arena::refs(&l) > 1 {
       core::hint::spin_loop();
     }
     for i in 0..N {
@@ -46,7 +46,7 @@ fn main() {
         drop(l);
       });
     }
-    while l.refs() > 1 {
+    while skl::Arena::refs(&l) > 1 {
       core::hint::spin_loop();
     }
   }
@@ -75,7 +75,7 @@ fn main() {
         );
       });
     }
-    while l.refs() > 1 {
+    while skl::Arena::refs(&l) > 1 {
       core::hint::spin_loop();
     }
   }

@@ -101,6 +101,153 @@ where
   pub(crate) fn meta(&self) -> &A::Meta {
     &self.meta
   }
+
+  #[cfg(all(test, feature = "std"))]
+  #[allow(dead_code)]
+  pub(crate) fn set_yield_now(&mut self, yes: bool) {
+    self.yield_now = yes;
+  }
+
+  #[cfg(test)]
+  #[allow(dead_code)]
+  pub(crate) fn debug_live_bytes(&self) -> u32 {
+    use std::collections::BTreeSet;
+
+    let allocated = self.arena.allocated() as u32;
+    let mut seen_keys = BTreeSet::new();
+    let mut live = 0u32;
+
+    unsafe {
+      let mut curr = self.get_next(self.head, 0);
+      while !curr.is_null() && curr.offset() != self.tail.offset() {
+        let (klen, h) = crate::decode_key_size_and_height(curr.key_size_and_height());
+        live += <A::Node as Node>::size(h) as u32;
+        if klen > 0 && seen_keys.insert(curr.key_offset()) {
+          live += klen;
+        }
+        let vp = curr.get_value_pointer::<A>();
+        if vp.value_len == 0 {
+          assert!(
+            vp.value_offset <= allocated,
+            "empty value offset {} exceeds allocated {}",
+            vp.value_offset,
+            allocated
+          );
+        } else if vp.value_len != crate::REMOVE {
+          live += vp.value_len;
+        }
+        curr = self.get_next(curr, 0);
+      }
+    }
+    live
+  }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl<C, A, R> SkipList<C, A, R>
+where
+  A: Allocator,
+  C: BytesComparator,
+  R: RefCounter,
+{
+  pub(crate) fn debug_key_offset(&self, version: Version, key: &[u8]) -> Option<u32> {
+    unsafe {
+      let mut curr = self.get_next(self.head, 0);
+      while !curr.is_null() && curr.offset() != self.tail.offset() {
+        let k = curr.get_key(&self.arena);
+        if self.cmp.compare(k, key) == cmp::Ordering::Equal && curr.version() == version {
+          return Some(curr.key_offset());
+        }
+        curr = self.get_next(curr, 0);
+      }
+    }
+    None
+  }
+
+  pub(crate) fn debug_assert_tower_invariants(&self, unique: bool) {
+    use std::vec::Vec;
+
+    let max_h = self.meta().height() as usize;
+    let mut level0_offsets = Vec::new();
+    unsafe {
+      let mut prev = self.head;
+      let mut curr = self.get_next(self.head, 0);
+      while !curr.is_null() && curr.offset() != self.tail.offset() {
+        assert_eq!(
+          self.get_prev(curr, 0).offset(),
+          prev.offset(),
+          "level 0 prev link mismatch"
+        );
+        if prev.offset() != self.head.offset() {
+          let pk = prev.get_key(&self.arena);
+          let ck = curr.get_key(&self.arena);
+          let ord = self.cmp.compare(pk, ck);
+          if unique {
+            assert_eq!(ord, cmp::Ordering::Less, "duplicate or unsorted unique key");
+          } else {
+            assert!(
+              ord == cmp::Ordering::Less
+                || (ord == cmp::Ordering::Equal && prev.version() > curr.version()),
+              "unsorted or duplicate MVCC entry at level 0"
+            );
+          }
+        }
+        level0_offsets.push(curr.offset());
+        prev = curr;
+        curr = self.get_next(curr, 0);
+      }
+      assert_eq!(
+        curr.offset(),
+        self.tail.offset(),
+        "level 0 did not terminate at tail"
+      );
+      assert_eq!(
+        self.get_prev(self.tail, 0).offset(),
+        prev.offset(),
+        "tail level 0 prev link mismatch"
+      );
+
+      for lvl in 1..max_h {
+        let mut prev_l = self.head;
+        let mut curr_l = self.get_next(self.head, lvl);
+        let mut l0_pos = 0usize;
+        while !curr_l.is_null() && curr_l.offset() != self.tail.offset() {
+          assert_eq!(
+            self.get_prev(curr_l, lvl).offset(),
+            prev_l.offset(),
+            "level {lvl} prev link mismatch"
+          );
+          let target = curr_l.offset();
+          let mut matched = false;
+          while l0_pos < level0_offsets.len() {
+            if level0_offsets[l0_pos] == target {
+              l0_pos += 1;
+              matched = true;
+              break;
+            }
+            l0_pos += 1;
+          }
+          assert!(
+            matched,
+            "level {lvl} node {target} is not a strictly-ordered subsequence of level 0"
+          );
+          prev_l = curr_l;
+          curr_l = self.get_next(curr_l, lvl);
+        }
+        assert_eq!(
+          curr_l.offset(),
+          self.tail.offset(),
+          "level {lvl} did not terminate at tail"
+        );
+        assert_eq!(
+          self.get_prev(self.tail, lvl).offset(),
+          prev_l.offset(),
+          "tail level {lvl} prev link mismatch"
+        );
+      }
+    }
+  }
 }
 
 impl<C, A, R> Constructable for SkipList<C, A, R>

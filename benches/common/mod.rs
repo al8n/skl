@@ -19,8 +19,8 @@ use skl::{
     unique::{sync::SkipMap as GenericSkipMap, Map as GenericMap},
     Ascend, Builder as GenericBuilder,
   },
-  options::CompressionPolicy,
-  Height,
+  options::{CompressionPolicy, Freelist},
+  Height, KeyBuilder, VacantBuffer, ValueBuilder,
 };
 
 pub const KEY_LEN: usize = 16;
@@ -321,6 +321,33 @@ pub fn run_skl_generic_insert(
   black_box(checksum)
 }
 
+pub fn run_skl_generic_writer_insert(
+  keys: &[[u8; KEY_LEN]],
+  values: &[[u8; VAL_LEN]],
+  policy: CompressionPolicy,
+) -> u64 {
+  let map = GenericBuilder::<Ascend>::new()
+    .with_capacity(arena_capacity_for(keys.len()))
+    .with_compression_policy(policy)
+    .alloc::<GenericSkipMap<[u8], [u8]>>()
+    .expect("allocate generic SkipMap");
+  let mut writer = map.writer().expect("create generic writer");
+  for (k, v) in keys.iter().zip(values.iter()) {
+    writer
+      .insert(k.as_slice(), v.as_slice())
+      .expect("writer insert into generic SkipMap");
+  }
+  writer.flush();
+  let first = map.get(keys[0].as_slice()).expect("first key must exist");
+  let last = map
+    .get(keys[keys.len() - 1].as_slice())
+    .expect("last key must exist");
+  let checksum = (map.len() as u64)
+    ^ fold_bytes(first.raw_value()).rotate_left(11)
+    ^ fold_bytes(last.raw_value()).rotate_left(23);
+  black_box(checksum)
+}
+
 pub fn run_skl_generic_prefix_insert(
   keys: &[Vec<u8>],
   values: &[[u8; VAL_LEN]],
@@ -370,6 +397,98 @@ pub fn run_skl_dynamic_insert(
   let checksum = (map.len() as u64)
     ^ fold_bytes(first.value()).rotate_left(11)
     ^ fold_bytes(last.value()).rotate_left(23);
+  black_box(checksum)
+}
+
+pub fn run_skl_dynamic_writer_insert(
+  keys: &[[u8; KEY_LEN]],
+  values: &[[u8; VAL_LEN]],
+  policy: CompressionPolicy,
+) -> u64 {
+  let map = DynamicBuilder::new()
+    .with_capacity(arena_capacity_for(keys.len()))
+    .with_compression_policy(policy)
+    .alloc::<DynamicSkipMap>()
+    .expect("allocate dynamic SkipMap");
+  let mut writer = map.writer().expect("create dynamic writer");
+  for (k, v) in keys.iter().zip(values.iter()) {
+    writer
+      .insert(k.as_slice(), v.as_slice())
+      .expect("writer insert into dynamic SkipMap");
+  }
+  writer.flush();
+  let first = map.get(keys[0].as_slice()).expect("first key must exist");
+  let last = map
+    .get(keys[keys.len() - 1].as_slice())
+    .expect("last key must exist");
+  let checksum = (map.len() as u64)
+    ^ fold_bytes(first.value()).rotate_left(11)
+    ^ fold_bytes(last.value()).rotate_left(23);
+  black_box(checksum)
+}
+
+/// Exercises `Freelist::Optimistic` 224-bin recycling through repeated 32-byte vacant-key
+/// `get_or_insert_with_builders` conflicts, `Writer::flush` chunk returns, and value overwrites.
+pub fn run_skl_freelist_overwrite_churn(keys: &[[u8; KEY_LEN]], values: &[[u8; VAL_LEN]]) -> u64 {
+  const CHURN_KEY_LEN: usize = KEY_LEN * 2;
+  let map = GenericBuilder::<Ascend>::new()
+    .with_capacity(arena_capacity_for(keys.len() * 3))
+    .with_freelist(Freelist::Optimistic)
+    .alloc::<GenericSkipMap<[u8], [u8]>>()
+    .expect("allocate freelist churn SkipMap");
+  let mut writer = map.writer().expect("create churn writer");
+  let mut key32 = [0u8; CHURN_KEY_LEN];
+  for (k, v) in keys.iter().zip(values.iter()) {
+    key32[..KEY_LEN].copy_from_slice(k);
+    key32[KEY_LEN..].copy_from_slice(k);
+    writer
+      .insert(key32.as_slice(), v.as_slice())
+      .expect("seed churn key");
+  }
+  writer.flush();
+
+  let mut hits = 0u64;
+  for round in 0..2u64 {
+    for (idx, k) in keys.iter().enumerate() {
+      key32[..KEY_LEN].copy_from_slice(k);
+      key32[KEY_LEN..].copy_from_slice(k);
+      let kb = KeyBuilder::new(CHURN_KEY_LEN, |buf: &mut VacantBuffer<'_>| {
+        buf.put_slice(&key32).expect("key fits");
+        Ok(CHURN_KEY_LEN)
+      });
+      let vb = ValueBuilder::new(VAL_LEN, |buf: &mut VacantBuffer<'_>| {
+        buf.put_slice(&values[idx]).expect("value fits");
+        Ok(VAL_LEN)
+      });
+      if map
+        .get_or_insert_with_builders::<core::convert::Infallible, core::convert::Infallible>(kb, vb)
+        .expect("churn get_or_insert_with_builders")
+        .is_some()
+      {
+        hits += 1;
+      }
+
+      let updated = value_for(idx as u64, round + 2);
+      writer
+        .insert(key32.as_slice(), updated.as_slice())
+        .expect("churn overwrite");
+    }
+    writer.flush();
+  }
+
+  let mut first_k = [0u8; CHURN_KEY_LEN];
+  first_k[..KEY_LEN].copy_from_slice(&keys[0]);
+  first_k[KEY_LEN..].copy_from_slice(&keys[0]);
+  let mut last_k = [0u8; CHURN_KEY_LEN];
+  last_k[..KEY_LEN].copy_from_slice(&keys[keys.len() - 1]);
+  last_k[KEY_LEN..].copy_from_slice(&keys[keys.len() - 1]);
+
+  let first = map.get(first_k.as_slice()).expect("first key must exist");
+  let last = map.get(last_k.as_slice()).expect("last key must exist");
+  let checksum = (map.len() as u64)
+    ^ hits.rotate_left(7)
+    ^ fold_bytes(first.raw_value()).rotate_left(11)
+    ^ fold_bytes(last.raw_value()).rotate_left(23);
   black_box(checksum)
 }
 
@@ -563,6 +682,177 @@ pub fn run_skl_concurrent_rw_mix(
   let expected_len = pre_keys.len() + total_writes;
   assert_eq!(map.len(), expected_len);
   let checksum = (map.len() as u64).rotate_left(13) ^ read_acc.load(Ordering::Relaxed);
+  black_box(checksum)
+}
+
+/// Multi-threaded 2-writer + 2-reader concurrent mix using per-thread `SubBump`-backed `WriterOwned`.
+pub fn run_skl_writer_concurrent_rw_mix(
+  pre_keys: &[[u8; KEY_LEN]],
+  pre_vals: &[[u8; VAL_LEN]],
+  writer_keys: &[Vec<[u8; KEY_LEN]>],
+  writer_vals: &[Vec<[u8; VAL_LEN]>],
+  reader_queries: &[Vec<usize>],
+) -> u64 {
+  let total_writes: usize = writer_keys.iter().map(Vec::len).sum();
+  let map = GenericBuilder::<Ascend>::new()
+    .with_capacity(arena_capacity_for(pre_keys.len() + total_writes))
+    .alloc::<GenericSkipMap<[u8], [u8]>>()
+    .expect("allocate concurrent SkipMap");
+
+  let mut rng = SplitMix64::new(SEED_DEFAULT ^ 0x434f_4e43_0000_0001);
+  for (k, v) in pre_keys.iter().zip(pre_vals.iter()) {
+    let h = deterministic_height(&mut rng, 20);
+    map
+      .insert_at_height(h, k.as_slice(), v.as_slice())
+      .expect("preload concurrent SkipMap");
+  }
+
+  let threads = writer_keys.len() + reader_queries.len();
+  let barrier = Barrier::new(threads);
+  let read_acc = AtomicU64::new(0);
+
+  thread::scope(|s| {
+    for (wk, wv) in writer_keys.iter().zip(writer_vals.iter()) {
+      let mut w = map.writer_owned().expect("create writer_owned");
+      let b = &barrier;
+      s.spawn(move || {
+        b.wait();
+        for (k, v) in wk.iter().zip(wv.iter()) {
+          w.insert(k.as_slice(), v.as_slice())
+            .expect("concurrent writer insert");
+        }
+        w.flush();
+      });
+    }
+
+    for rq in reader_queries {
+      let m = map.clone();
+      let b = &barrier;
+      let acc_ref = &read_acc;
+      s.spawn(move || {
+        b.wait();
+        let mut local = 0u64;
+        for &idx in rq {
+          let ent = m
+            .get(pre_keys[idx].as_slice())
+            .expect("preloaded key must remain readable");
+          local = local.wrapping_add(fold_bytes(ent.raw_value()));
+        }
+        acc_ref.fetch_add(local, Ordering::Relaxed);
+      });
+    }
+  });
+
+  let expected_len = pre_keys.len() + total_writes;
+  assert_eq!(map.len(), expected_len);
+  let checksum = (map.len() as u64).rotate_left(13) ^ read_acc.load(Ordering::Relaxed);
+  black_box(checksum)
+}
+
+pub struct ConcurrentWriteScalingData {
+  pub writer_keys: Vec<Vec<[u8; KEY_LEN]>>,
+  pub writer_vals: Vec<Vec<[u8; VAL_LEN]>>,
+  pub first_key: [u8; KEY_LEN],
+  pub last_key: [u8; KEY_LEN],
+}
+
+impl ConcurrentWriteScalingData {
+  pub fn generate(writers: usize, writes_per_writer: usize) -> Self {
+    let mut writer_keys = Vec::with_capacity(writers);
+    let mut writer_vals = Vec::with_capacity(writers);
+    for w in 0..writers {
+      let mut wk = Vec::with_capacity(writes_per_writer);
+      let mut wv = Vec::with_capacity(writes_per_writer);
+      let base = w * writes_per_writer;
+      for i in 0..writes_per_writer {
+        let idx = (base + i) as u64;
+        wk.push(rand_key(idx));
+        wv.push(value_for(idx, 1));
+      }
+      writer_keys.push(wk);
+      writer_vals.push(wv);
+    }
+    let first_key = writer_keys[0][0];
+    let last_key = writer_keys[writers - 1][writes_per_writer - 1];
+    Self {
+      writer_keys,
+      writer_vals,
+      first_key,
+      last_key,
+    }
+  }
+}
+
+/// Multi-threaded 4-writer scaling workload using direct `SkipMap::insert`.
+pub fn run_skl_concurrent_write_scaling(data: &ConcurrentWriteScalingData) -> u64 {
+  let total_writes: usize = data.writer_keys.iter().map(Vec::len).sum();
+  let map = GenericBuilder::<Ascend>::new()
+    .with_capacity(arena_capacity_for(total_writes))
+    .alloc::<GenericSkipMap<[u8], [u8]>>()
+    .expect("allocate scaling SkipMap");
+  let barrier = Barrier::new(data.writer_keys.len());
+
+  thread::scope(|s| {
+    for (wk, wv) in data.writer_keys.iter().zip(data.writer_vals.iter()) {
+      let m = map.clone();
+      let b = &barrier;
+      s.spawn(move || {
+        b.wait();
+        for (k, v) in wk.iter().zip(wv.iter()) {
+          m.insert(k.as_slice(), v.as_slice())
+            .expect("concurrent scaling insert");
+        }
+      });
+    }
+  });
+
+  assert_eq!(map.len(), total_writes);
+  let first = map
+    .get(data.first_key.as_slice())
+    .expect("first scaling key must exist");
+  let last = map
+    .get(data.last_key.as_slice())
+    .expect("last scaling key must exist");
+  let checksum = (map.len() as u64)
+    ^ fold_bytes(first.raw_value()).rotate_left(11)
+    ^ fold_bytes(last.raw_value()).rotate_left(23);
+  black_box(checksum)
+}
+
+/// Multi-threaded 4-writer scaling workload using per-thread `SubBump`-backed `WriterOwned`.
+pub fn run_skl_writer_concurrent_write_scaling(data: &ConcurrentWriteScalingData) -> u64 {
+  let total_writes: usize = data.writer_keys.iter().map(Vec::len).sum();
+  let map = GenericBuilder::<Ascend>::new()
+    .with_capacity(arena_capacity_for(total_writes))
+    .alloc::<GenericSkipMap<[u8], [u8]>>()
+    .expect("allocate scaling SkipMap");
+  let barrier = Barrier::new(data.writer_keys.len());
+
+  thread::scope(|s| {
+    for (wk, wv) in data.writer_keys.iter().zip(data.writer_vals.iter()) {
+      let mut w = map.writer_owned().expect("create scaling writer_owned");
+      let b = &barrier;
+      s.spawn(move || {
+        b.wait();
+        for (k, v) in wk.iter().zip(wv.iter()) {
+          w.insert(k.as_slice(), v.as_slice())
+            .expect("concurrent scaling writer insert");
+        }
+        w.flush();
+      });
+    }
+  });
+
+  assert_eq!(map.len(), total_writes);
+  let first = map
+    .get(data.first_key.as_slice())
+    .expect("first scaling key must exist");
+  let last = map
+    .get(data.last_key.as_slice())
+    .expect("last scaling key must exist");
+  let checksum = (map.len() as u64)
+    ^ fold_bytes(first.raw_value()).rotate_left(11)
+    ^ fold_bytes(last.raw_value()).rotate_left(23);
   black_box(checksum)
 }
 

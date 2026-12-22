@@ -141,6 +141,17 @@ jobs:
         key: ${{ runner.os }}-coverage-dotcargo
     - name: Run test
       run: cargo hack build --feature-powerset --exclude-no-default-features --exclude-features tracing
+    - name: Verify no_std + alloc + tracing pulls zero std
+      if: matrix.os == 'ubuntu-latest'
+      run: |
+        set -euo pipefail
+        cargo build --no-default-features --features alloc,tracing
+        tree_out="$(cargo tree -e features --edges normal --no-default-features --features alloc,tracing)"
+        printf '%s\n' "$tree_out"
+        if printf '%s\n' "$tree_out" | grep -Eq 'feature "std"|\b(rustix|windows-sys|memmap2|fs4)\b'; then
+          echo "error: no_std + alloc + tracing build pulled std or OS-only crates" >&2
+          exit 1
+        fi
 
   test:
     name: test
@@ -260,6 +271,7 @@ jobs:
           - generic_sync_map_concurrent
           - generic_sync_multiple_version_concurrent
           - generic_sync_map_concurrent_with_optimistic_freelist
+          - generic_sync_multiple_version_concurrent_with_optimistic_freelist
           - generic_sync_map_concurrent_with_pessimistic_freelist
           - generic_sync_multiple_version_concurrent_with_pessimistic_freelist
           - dynamic_unsync_map
@@ -269,6 +281,7 @@ jobs:
           - dynamic_sync_map_concurrent
           - dynamic_sync_multiple_version_concurrent
           - dynamic_sync_map_concurrent_with_optimistic_freelist
+          - dynamic_sync_multiple_version_concurrent_with_optimistic_freelist
           - dynamic_sync_map_concurrent_with_pessimistic_freelist
           - dynamic_sync_multiple_version_concurrent_with_pessimistic_freelist
         # Exclude invalid combinations
@@ -321,6 +334,7 @@ jobs:
           - generic_sync_map_concurrent
           - generic_sync_multiple_version_concurrent
           - generic_sync_map_concurrent_with_optimistic_freelist
+          - generic_sync_multiple_version_concurrent_with_optimistic_freelist
           - generic_sync_map_concurrent_with_pessimistic_freelist
           - generic_sync_multiple_version_concurrent_with_pessimistic_freelist
           - dynamic_unsync_map
@@ -330,6 +344,7 @@ jobs:
           - dynamic_sync_map_concurrent
           - dynamic_sync_multiple_version_concurrent
           - dynamic_sync_map_concurrent_with_optimistic_freelist
+          - dynamic_sync_multiple_version_concurrent_with_optimistic_freelist
           - dynamic_sync_map_concurrent_with_pessimistic_freelist
           - dynamic_sync_multiple_version_concurrent_with_pessimistic_freelist
         # Exclude invalid combinations

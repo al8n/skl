@@ -322,17 +322,23 @@ def list_rows(binary: str, side: str) -> list[str]:
     return rows
 
 
-def filter_rows(rows: list[str], pattern: str | None) -> list[str]:
+def filter_row_sets(
+    common: list[str], only_head: list[str], pattern: str | None
+) -> tuple[list[str], list[str]]:
     if not pattern:
-        return rows
+        return common, only_head
     try:
         rx = re.compile(pattern)
     except re.error as err:
-        die(f"invalid `--filter` regex `{pattern}`: {err}")
-    matched = [r for r in rows if rx.search(r)]
-    if not matched:
-        die(f"`--filter {pattern}` matched zero icount rows (available: {', '.join(rows)})")
-    return matched
+        raise ValueError(f"invalid `--filter` regex `{pattern}`: {err}") from err
+    common_matched = [r for r in common if rx.search(r)]
+    only_head_matched = [r for r in only_head if rx.search(r)]
+    if not common_matched and not only_head_matched:
+        available = ", ".join(common + only_head)
+        raise ValueError(
+            f"`--filter {pattern}` matched zero icount rows (available: {available})"
+        )
+    return common_matched, only_head_matched
 
 
 def run_callgrind_row(
@@ -592,26 +598,54 @@ def run_ab_icount(
         common = [r for r in head_rows if r in base_set]
         only_base = [r for r in base_rows if r not in head_set]
         only_head = [r for r in head_rows if r not in base_set]
-        if not common:
-            die(f"base and head listed no common rows: {base_rows} vs {head_rows}")
+        if not common and not only_head:
+            die(f"base and head listed no runnable rows: {base_rows} vs {head_rows}")
 
-        common = filter_rows(common, row_filter)
-        results: dict[str, dict[str, dict[str, float]]] = {"base": {}, "head": {}}
-        for idx, row in enumerate(common):
-            for side, binary in (("base", base_bin), ("head", head_bin)):
-                results[side][row] = run_callgrind_row(
-                    side, binary, row, idx, base_n, cg_dir
+        try:
+            common_filtered, only_head_filtered = filter_row_sets(
+                common, only_head, row_filter
+            )
+        except ValueError as err:
+            die(str(err))
+
+        sections: list[str] = []
+        if common_filtered:
+            results: dict[str, dict[str, dict[str, float]]] = {"base": {}, "head": {}}
+            for idx, row in enumerate(common_filtered):
+                for side, binary in (("base", base_bin), ("head", head_bin)):
+                    results[side][row] = run_callgrind_row(
+                        side, binary, row, idx, base_n, cg_dir
+                    )
+            sections.append(
+                format_ab_table(
+                    common_filtered,
+                    results,
+                    base_n,
+                    base_rev_short,
+                    head_rev_short,
+                    only_base=only_base,
+                    only_head=only_head,
                 )
+            )
 
-        return format_ab_table(
-            common,
-            results,
-            base_n,
-            base_rev_short,
-            head_rev_short,
-            only_base=only_base,
-            only_head=only_head,
-        )
+        if only_head_filtered:
+            head_only_results: dict[str, dict[str, float]] = {}
+            offset = len(common_filtered)
+            for idx, row in enumerate(only_head_filtered):
+                head_only_results[row] = run_callgrind_row(
+                    "head", head_bin, row, offset + idx, base_n, cg_dir
+                )
+            sections.append(
+                format_head_only_table(
+                    only_head_filtered,
+                    head_only_results,
+                    base_n,
+                    base_rev_short,
+                    head_rev_short,
+                )
+            )
+
+        return "\n".join(sections)
     finally:
         if created_worktree and base_tree and os.path.exists(base_tree):
             subprocess.run(
@@ -674,6 +708,33 @@ def selftest() -> int:
             and "| `rand_insert` | 7,500.0 | 300.0 | 60.0 | 1,600.0 | 75.0 |" in head_table,
             head_table,
         )
+
+        # Joint filtering across `common` and `only_head`.
+        c_only, h_only = filter_row_sets(
+            ["seq_insert", "rand_insert"],
+            ["writer_seq_insert", "freelist_overwrite_churn"],
+            "writer_",
+        )
+        expect(
+            "filter matching only head-only rows succeeds without failing on empty common",
+            c_only == [] and h_only == ["writer_seq_insert"],
+            f"got common={c_only}, only_head={h_only}",
+        )
+        c_both, h_both = filter_row_sets(
+            ["seq_insert", "rand_insert"],
+            ["writer_seq_insert", "freelist_overwrite_churn"],
+            "seq_insert",
+        )
+        expect(
+            "filter matching both common and head-only rows preserves both sets",
+            c_both == ["seq_insert"] and h_both == ["writer_seq_insert"],
+            f"got common={c_both}, only_head={h_both}",
+        )
+        try:
+            filter_row_sets(["seq_insert"], ["writer_seq_insert"], "does_not_exist")
+            expect("filter matching zero rows fails", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("filter matching zero rows fails", "matched zero icount rows" in str(err), str(err))
 
         # Missing `totals:` line must fail.
         missing_totals = os.path.join(root, "missing_totals.out")

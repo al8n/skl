@@ -130,19 +130,24 @@ def render_contender_table(head_medians: dict[str, float]) -> list[str]:
         if "crossbeam_skiplist" not in entries and "rwlock_btreemap" not in entries:
             continue
         skl_ns = entries["skl"]
+        writer_ns = entries.get("skl_writer")
         dyn_ns = entries.get("skl_dynamic")
+        dyn_writer_ns = entries.get("skl_dynamic_writer")
         mvcc_ns = entries.get("skl_mvcc")
         cb_ns = entries.get("crossbeam_skiplist")
         bt_ns = entries.get("rwlock_btreemap")
         vs_cb = f"{skl_ns / cb_ns:.3f}x" if cb_ns else "—"
+        writer_vs_cb = f"{writer_ns / cb_ns:.3f}x" if (writer_ns and cb_ns) else "—"
         vs_bt = f"{skl_ns / bt_ns:.3f}x" if bt_ns else "—"
         contender_rows.append(
             f"| `{group}` | {duration(skl_ns)} | "
+            f"{duration(writer_ns) if writer_ns else '—'} | "
             f"{duration(dyn_ns) if dyn_ns else '—'} | "
+            f"{duration(dyn_writer_ns) if dyn_writer_ns else '—'} | "
             f"{duration(mvcc_ns) if mvcc_ns else '—'} | "
             f"{duration(cb_ns) if cb_ns else '—'} | "
             f"{duration(bt_ns) if bt_ns else '—'} | "
-            f"{vs_cb} | {vs_bt} |"
+            f"{vs_cb} | {writer_vs_cb} | {vs_bt} |"
         )
 
     if not contender_rows:
@@ -152,8 +157,8 @@ def render_contender_table(head_medians: dict[str, float]) -> list[str]:
         "",
         "### Contender comparison (head medians, ratio < 1.000x means `skl` is faster)",
         "",
-        "| workload | skl | skl_dynamic | skl_mvcc | crossbeam_skiplist | rwlock_btreemap | skl / crossbeam | skl / btree |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| workload | skl | skl_writer | skl_dynamic | skl_dynamic_writer | skl_mvcc | crossbeam_skiplist | rwlock_btreemap | skl / crossbeam | skl_writer / crossbeam | skl / btree |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         *contender_rows,
     ]
 
@@ -168,14 +173,21 @@ def report_ab(
     if not common:
         die("the two sides measured no benchmark in common, so there is nothing to compare")
 
+    only_base = sorted(set(base) - set(head))
+    only_head = sorted(set(head) - set(base))
+
+    # Populate head medians across both `common` and `only_head` so contender tables
+    # render new head benchmarks (e.g. `skl_writer`, `concurrent_write_scaling`).
+    head_medians: dict[str, float] = {
+        name: statistics.median(vals) for name, vals in head.items()
+    }
+
     rows = []
-    head_medians: dict[str, float] = {}
     for name in common:
         base_vals = base[name]
         head_vals = head[name]
         base_med = statistics.median(base_vals)
-        head_med = statistics.median(head_vals)
-        head_medians[name] = head_med
+        head_med = head_medians[name]
         ratio = head_med / base_med
         round_ratios = [h / b for b, h in zip(base_vals, head_vals)]
         rows.append((ratio, name, base_med, head_med, round_ratios))
@@ -211,8 +223,8 @@ def report_ab(
         )
     lines.append("- informational: shared-runner medians with no pass/fail threshold")
     for label, ids in (
-        ("only the base measured", sorted(set(base) - set(head))),
-        ("only the head measured", sorted(set(head) - set(base))),
+        ("only the base measured", only_base),
+        ("only the head measured", only_head),
     ):
         if ids:
             names = ", ".join(f"`{name}`" for name in ids)
@@ -240,6 +252,21 @@ def report_ab(
             lines.append(
                 f"| `{name}` | {duration(base_ns)} | {duration(head_ns)} | "
                 f"{ratio:.3f} | {ratio - 1:+.1%} |"
+            )
+
+    if only_head:
+        lines += [
+            "",
+            "### Head-only benchmarks (not present in base)",
+            "",
+            "| benchmark | head median | min | max |",
+            "|---|---:|---:|---:|",
+        ]
+        for name in only_head:
+            vals = head[name]
+            lines.append(
+                f"| `{name}` | {duration(head_medians[name])} | "
+                f"{duration(min(vals))} | {duration(max(vals))} |"
             )
 
     lines.extend(render_contender_table(head_medians))
@@ -453,7 +480,7 @@ def selftest() -> int:
 
     roots: list[str] = []
     try:
-        # 1. Two-round ABBA paired run with contender comparison.
+        # 1. Two-round ABBA paired run with contender comparison and head-only writer rows.
         root = make_tree(
             [
                 ("base_r1", "rand_insert/skl", "rand_insert/skl", 100.0),
@@ -465,13 +492,23 @@ def selftest() -> int:
                 ("base_r2", "rand_insert/rwlock_btreemap", "rand_insert/rwlock_btreemap", 200.0),
                 ("base_r2", "g/gone", "g/gone", 50.0),
                 ("head_r1", "rand_insert/skl", "rand_insert/skl", 82.0),
+                ("head_r1", "rand_insert/skl_writer", "rand_insert/skl_writer", 56.0),
+                ("head_r1", "rand_insert/skl_dynamic_writer", "rand_insert/skl_dynamic_writer", 60.0),
                 ("head_r1", "rand_insert/crossbeam_skiplist", "rand_insert/crossbeam_skiplist", 112.0),
                 ("head_r1", "rand_insert/rwlock_btreemap", "rand_insert/rwlock_btreemap", 200.0),
+                ("head_r1", "concurrent_write_scaling/skl", "concurrent_write_scaling/skl", 400.0),
+                ("head_r1", "concurrent_write_scaling/skl_writer", "concurrent_write_scaling/skl_writer", 200.0),
+                ("head_r1", "concurrent_write_scaling/crossbeam_skiplist", "concurrent_write_scaling/crossbeam_skiplist", 250.0),
                 ("head_r1", "g/new", "g/new", 70.0),
                 ("head_r2", "rand_insert/skl", "rand_insert/skl", 78.0),
+                ("head_r2", "rand_insert/skl_writer", "rand_insert/skl_writer", 54.0),
+                ("head_r2", "rand_insert/skl_dynamic_writer", "rand_insert/skl_dynamic_writer", 62.0),
                 ("head_r2", "rand_insert/crossbeam_skiplist", "rand_insert/crossbeam_skiplist", 108.0),
                 ("head_r2", "rand_insert/rwlock_btreemap", "rand_insert/rwlock_btreemap", 200.0),
-                ("head_r2", "g/new", "g/new", 70.0),
+                ("head_r2", "concurrent_write_scaling/skl", "concurrent_write_scaling/skl", 400.0),
+                ("head_r2", "concurrent_write_scaling/skl_writer", "concurrent_write_scaling/skl_writer", 200.0),
+                ("head_r2", "concurrent_write_scaling/crossbeam_skiplist", "concurrent_write_scaling/crossbeam_skiplist", 250.0),
+                ("head_r2", "g/new", "g/new", 74.0),
             ]
         )
         roots.append(root)
@@ -501,7 +538,22 @@ def selftest() -> int:
             out,
         )
         expect("skl summary line reports -20.0%", "`skl` rows (1): geometric mean head/base 0.800 (-20.0%)" in out, out)
-        expect("contender comparison table rendered", "### Contender comparison" in out and "0.400x" in out, out)
+        expect(
+            "head-only companion table renders medians and min/max",
+            "### Head-only benchmarks (not present in base)" in out
+            and "| `g/new` | 72 ns | 70 ns | 74 ns |" in out
+            and "| `rand_insert/skl_writer` | 55 ns | 54 ns | 56 ns |" in out,
+            out,
+        )
+        expect(
+            "contender comparison table includes head-only writer columns and scaling group",
+            "### Contender comparison" in out
+            and "0.400x" in out
+            and "0.500x" in out
+            and "| `concurrent_write_scaling` | 400 ns | 200 ns |" in out
+            and "0.800x" in out,
+            out,
+        )
         expect("unpaired rows are named", "`g/gone`" in out and "`g/new`" in out, out)
         expect("AB BA schedule noted", "`AB BA`" in out, out)
 

@@ -4,9 +4,9 @@ use std::{env, hint::black_box, process};
 
 use common::{
   build_generic_unique_fixture, build_mvcc_fixture, build_prefix_keys, run_skl_dynamic_insert,
-  run_skl_generic_get_hit, run_skl_generic_get_miss, run_skl_generic_insert,
-  run_skl_generic_prefix_insert, run_skl_generic_range_scan, run_skl_mvcc_get_hit,
-  run_skl_mvcc_insert, WorkloadData,
+  run_skl_freelist_overwrite_churn, run_skl_generic_get_hit, run_skl_generic_get_miss,
+  run_skl_generic_insert, run_skl_generic_prefix_insert, run_skl_generic_range_scan,
+  run_skl_generic_writer_insert, run_skl_mvcc_get_hit, run_skl_mvcc_insert, WorkloadData,
 };
 use skl::options::CompressionPolicy;
 
@@ -26,6 +26,9 @@ const ROWS: &[&str] = &[
   "get_miss",
   "range_scan",
   "mvcc_get_hit",
+  "writer_seq_insert",
+  "writer_rand_insert",
+  "freelist_overwrite_churn",
 ];
 
 fn run_row(row: &str, iterations: usize) -> u64 {
@@ -128,6 +131,41 @@ fn run_row(row: &str, iterations: usize) -> u64 {
       }
       black_box(acc)
     }
+    "writer_seq_insert" => {
+      let data = WorkloadData::generate(INSERT_N, 1, 1, 1);
+      let mut acc = 0u64;
+      for _ in 0..iterations {
+        acc = acc.wrapping_add(run_skl_generic_writer_insert(
+          &data.seq_keys,
+          &data.values,
+          CompressionPolicy::None,
+        ));
+      }
+      black_box(acc)
+    }
+    "writer_rand_insert" => {
+      let data = WorkloadData::generate(INSERT_N, 1, 1, 1);
+      let mut acc = 0u64;
+      for _ in 0..iterations {
+        acc = acc.wrapping_add(run_skl_generic_writer_insert(
+          &data.rand_keys,
+          &data.values,
+          CompressionPolicy::None,
+        ));
+      }
+      black_box(acc)
+    }
+    "freelist_overwrite_churn" => {
+      let data = WorkloadData::generate(INSERT_N, 1, 1, 1);
+      let mut acc = 0u64;
+      for _ in 0..iterations {
+        acc = acc.wrapping_add(run_skl_freelist_overwrite_churn(
+          &data.rand_keys,
+          &data.values,
+        ));
+      }
+      black_box(acc)
+    }
     other => {
       eprintln!("unknown icount row: `{other}`");
       process::exit(2);
@@ -142,6 +180,16 @@ fn verify_all() {
     assert_eq!(a, b, "row `{row}` checksum must be deterministic");
     assert_ne!(a, 0, "row `{row}` checksum must be non-zero");
   }
+  assert_eq!(
+    run_row("writer_seq_insert", 1),
+    run_row("seq_insert", 1),
+    "writer_seq_insert must match seq_insert checksum"
+  );
+  assert_eq!(
+    run_row("writer_rand_insert", 1),
+    run_row("rand_insert", 1),
+    "writer_rand_insert must match rand_insert checksum"
+  );
   println!("icount verify ok: {} rows deterministic", ROWS.len());
 }
 

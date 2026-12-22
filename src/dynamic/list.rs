@@ -235,14 +235,16 @@ where
     };
 
     // Try to increase self.height via CAS.
+    // Head/tail towers are pre-allocated to `max_height` before the list is shared;
+    // Release pairs with Acquire loads in `meta.height()` and failure only retries with the scalar.
     let meta = self.meta();
     let mut list_height = meta.height();
     while height as u8 > list_height {
       match meta.compare_exchange_height_weak(
         list_height,
         height as u8,
-        Ordering::SeqCst,
-        Ordering::Acquire,
+        Ordering::Release,
+        Ordering::Relaxed,
       ) {
         // Successfully increased skiplist.height.
         Ok(_) => break,
@@ -945,27 +947,29 @@ where
             // the "publication safety" pattern.
             let prev_next_offset = prev.next_offset(&self.arena, i);
             if prev_next_offset == next_offset {
-              // Ok, case #1 is true, so help the other thread along by
-              // updating the next node's prev link.
-
+              // Case #1 holds: help update `next.prev_offset` to `prev_offset`.
+              // Release carries forward happens-before from `prev`'s publication
+              // (Acquire-loaded above) to backward traversals reading `next.prev_offset`.
               let _ = next.cas_prev_offset(
                 &self.arena,
                 i,
                 next_prev_offset,
                 prev_offset,
-                Ordering::SeqCst,
-                Ordering::Acquire,
+                Ordering::Release,
+                Ordering::Relaxed,
               );
             }
           }
 
+          // Release publishes `unlinked_node`'s key, value, metadata, and level-`i`
+          // tower links to forward traversals Acquire-loading `prev.next_offset`.
           match prev.cas_next_offset(
             &self.arena,
             i,
             next.offset(),
             unlinked_node.offset(),
-            Ordering::SeqCst,
-            Ordering::Acquire,
+            Ordering::Release,
+            Ordering::Relaxed,
           ) {
             Ok(_) => {
               // Managed to insert nd between prev and next, so update the next
@@ -978,13 +982,15 @@ where
                 std::thread::yield_now();
               }
 
+              // Release publishes `unlinked_node` to backward traversals Acquire-loading
+              // `next.prev_offset` and orders this link after `prev.cas_next_offset`.
               let _ = next.cas_prev_offset(
                 &self.arena,
                 i,
                 prev_offset,
                 unlinked_node.offset(),
-                Ordering::SeqCst,
-                Ordering::Acquire,
+                Ordering::Release,
+                Ordering::Relaxed,
               );
 
               break;

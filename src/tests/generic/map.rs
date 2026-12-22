@@ -465,6 +465,115 @@ where
     test_generic_sync_map_concurrent_with_pessimistic_freelist
   )
 ))]
+pub(crate) fn concurrent_rw_range_stress<M>(l: M)
+where
+  M: Map<[u8], [u8]> + Clone + Send + 'static,
+  <M::Allocator as Sealed>::Node: WithoutVersion,
+{
+  use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Barrier,
+  };
+
+  #[cfg(not(miri))]
+  const PER_WRITER: usize = 128;
+  #[cfg(miri)]
+  const PER_WRITER: usize = 16;
+
+  const WRITERS: usize = 2;
+  const READERS: usize = 2;
+  const TOTAL: usize = WRITERS * PER_WRITER;
+
+  let barrier = Arc::new(Barrier::new(WRITERS + READERS));
+  let done = Arc::new(AtomicBool::new(false));
+  let mut writers = std::vec::Vec::with_capacity(WRITERS);
+  let mut readers = std::vec::Vec::with_capacity(READERS);
+
+  for w in 0..WRITERS {
+    let map = l.clone();
+    let b = Arc::clone(&barrier);
+    writers.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 0..PER_WRITER {
+        let idx = w * PER_WRITER + i;
+        let k = key(idx);
+        let v = new_value(idx);
+        map.insert(k.as_slice(), v.as_slice()).unwrap();
+      }
+    }));
+  }
+
+  for r in 0..READERS {
+    let map = l.clone();
+    let b = Arc::clone(&barrier);
+    let d = Arc::clone(&done);
+    readers.push(std::thread::spawn(move || {
+      b.wait();
+      let mut pass = 0usize;
+      while !d.load(Ordering::Acquire) || pass == 0 {
+        let idx = (pass * 7 + r) % TOTAL;
+        let k = key(idx);
+        if let Some(ent) = map.get(k.as_slice()) {
+          assert_eq!(ent.value(), new_value(idx).as_slice());
+        }
+
+        let mut prev_fwd: Option<std::vec::Vec<u8>> = None;
+        for ent in map.iter() {
+          let raw = ent.raw_key();
+          if let Some(prev) = &prev_fwd {
+            assert!(prev.as_slice() < raw);
+          }
+          prev_fwd = Some(raw.to_vec());
+        }
+
+        let mut prev_rev: Option<std::vec::Vec<u8>> = None;
+        for ent in map.iter().rev() {
+          let raw = ent.raw_key();
+          if let Some(prev) = &prev_rev {
+            assert!(prev.as_slice() > raw);
+          }
+          prev_rev = Some(raw.to_vec());
+        }
+
+        pass += 1;
+        #[cfg(miri)]
+        if pass >= 4 {
+          break;
+        }
+      }
+    }));
+  }
+
+  for h in writers {
+    h.join().unwrap();
+  }
+  done.store(true, Ordering::Release);
+  for h in readers {
+    h.join().unwrap();
+  }
+
+  assert_eq!(l.len(), TOTAL);
+  assert_eq!(l.iter().count(), TOTAL);
+  assert_eq!(l.iter().rev().count(), TOTAL);
+  for i in 0..TOTAL {
+    let k = key(i);
+    assert_eq!(
+      l.get(k.as_slice()).unwrap().value(),
+      new_value(i).as_slice()
+    );
+  }
+}
+
+#[cfg(all(
+  feature = "std",
+  any(
+    all(test, not(miri)),
+    all_skl_tests,
+    test_generic_sync_map_concurrent,
+    test_generic_sync_map_concurrent_with_optimistic_freelist,
+    test_generic_sync_map_concurrent_with_pessimistic_freelist
+  )
+))]
 pub(crate) fn concurrent_basic2<M>(l: M)
 where
   M: Map<[u8], [u8]> + Clone + Send + 'static,
@@ -1652,6 +1761,8 @@ macro_rules! __generic_map_tests {
       concurrent_one_key,
       #[cfg(feature = "std")]
       concurrent_one_key2,
+      #[cfg(feature = "std")]
+      concurrent_rw_range_stress,
     });
 
     #[test]

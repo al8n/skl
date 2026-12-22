@@ -129,3 +129,10 @@
 - Add `flush` API
 
 ## UNRELEASED
+
+- **Breaking**: Remove `CompressionPolicy::High`, the `experimental` feature, and the `memchr` dependency; `CompressionPolicy::Fast` now performs zero-scan exact-equal MVCC key reuse only instead of hot-path prefix/substring scanning.
+- **Breaking**: Cache-line-pad `Meta` and `VersionedMeta` (128-byte alignment, isolating read-mostly `height`/`minimum_version` from write-hot `len`/`maximum_version`) to eliminate false sharing under concurrent reads and writes; on-disk mmap layouts created with earlier versions are not layout-compatible.
+- Replace `rand::rng()` ChaCha12 CSPRNG in `random_height` with a fast `no_std`-compatible PRNG (`xorshift64*` thread-local under `std`, lock-free `AtomicU64` + `SplitMix64` under `no_std`) and drop `rand`/`getrandom` dependencies.
+- Relax audited `Ordering::SeqCst` atomics in node tower linking, height updates, and MVCC version-bound updates to `Ordering::Release`/`Ordering::Relaxed` paired with `Ordering::Acquire` readers.
+- Guard retry-path key-pointer reuse to level 0 and preserve the node's allocated height.
+- Add portable deterministic cross-arch ABBA and Valgrind Callgrind (`Ir`/`D1mr`/`DLmr`) benchmark suite and CI workflow.

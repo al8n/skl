@@ -96,17 +96,19 @@ impl crate::allocator::Meta for VersionedMeta {
   }
 
   fn update_maximum_version(&self, version: Version) {
-    let mut current = self.write.maximum_version.load(Ordering::Acquire);
+    let mut current = self.write.maximum_version.load(Ordering::Relaxed);
     loop {
       if version <= current {
         return;
       }
 
+      // Release publishes the linked node to readers calling `maximum_version()`
+      // with Acquire; CAS failure only refreshes the scalar bound.
       match self.write.maximum_version.compare_exchange_weak(
         current,
         version,
-        Ordering::SeqCst,
-        Ordering::Acquire,
+        Ordering::Release,
+        Ordering::Relaxed,
       ) {
         Ok(_) => break,
         Err(v) => current = v,
@@ -115,17 +117,19 @@ impl crate::allocator::Meta for VersionedMeta {
   }
 
   fn update_minimum_version(&self, version: Version) {
-    let mut current = self.read.minimum_version.load(Ordering::Acquire);
+    let mut current = self.read.minimum_version.load(Ordering::Relaxed);
     loop {
       if version >= current {
         return;
       }
 
+      // Release publishes the linked node to readers calling `minimum_version()`
+      // with Acquire; CAS failure only refreshes the scalar bound.
       match self.read.minimum_version.compare_exchange_weak(
         current,
         version,
-        Ordering::SeqCst,
-        Ordering::Acquire,
+        Ordering::Release,
+        Ordering::Relaxed,
       ) {
         Ok(_) => break,
         Err(v) => current = v,

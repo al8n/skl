@@ -37,7 +37,7 @@ mod sealed {
   use super::*;
 
   /// Allocation source unifying direct `&Arena` access with per-writer `SubBump` handles.
-  pub(crate) trait AllocSource<A: ArenaAllocator> {
+  pub trait AllocSource<A: ArenaAllocator> {
     fn alloc_contiguous(
       &mut self,
       layout: &ContiguousLayout,
@@ -93,14 +93,14 @@ mod sealed {
 
   /// Two-lane key encoder: pre-encoded byte slices copy directly into uninitialized arena
   /// storage without zero-filling, while builder closures receive a zeroed `VacantBuffer`.
-  pub(crate) enum KeyInput<'a, F> {
+  pub enum KeyInput<'a, F> {
     Slice(&'a [u8]),
     Builder { max_size: u32, fill: F },
   }
 
   /// Two-lane value encoder: pre-encoded byte slices copy directly into uninitialized arena
   /// storage without zero-filling, while builder closures receive a zeroed `VacantBuffer`.
-  pub(crate) enum ValueInput<'a, F> {
+  pub enum ValueInput<'a, F> {
     Slice(&'a [u8]),
     Builder { max_size: u32, fill: F },
   }
@@ -203,7 +203,7 @@ mod sealed {
   /// Guarantees zero leaked bytes if a comparator panics during `find_splice`, if `find_splice`
   /// finds an existing key, or if node allocation or a value builder fails or unwinds.
   #[derive(Debug)]
-  pub(crate) struct VacantKeyGuard<'a, A: Sealed> {
+  pub struct VacantKeyGuard<'a, A: Sealed> {
     arena: &'a A,
     span: VacantKeySpan,
     armed: bool,

@@ -126,7 +126,7 @@ impl<C: BytesComparator> Builder<C> {
       .with_maximum_alignment(max_align)
       .map_with_path_builder::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator, _, _>(path_builder)
       .and_then(|arena| {
-        if rarena_allocator::Allocator::magic_version(&arena) != CURRENT_VERSION {
+        if rarena_allocator::offset::Allocator::magic_version(&arena) != CURRENT_VERSION {
           return Err(Either::Right(bad_version()));
         }
 
@@ -203,7 +203,7 @@ impl<C: BytesComparator> Builder<C> {
     let Self { options, cmp } = self;
     let magic_version = options.magic_version();
     let path = path_builder().map_err(Either::Left)?;
-    let exist = path.exists();
+    let existed_before_open = !options.create_new() && !options.truncate() && path.exists();
 
     #[allow(clippy::bind_instead_of_map)]
     options
@@ -213,11 +213,15 @@ impl<C: BytesComparator> Builder<C> {
       .map_mut::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator, _>(path)
       .map_err(Either::Right)
       .and_then(|arena| {
-        if rarena_allocator::Allocator::magic_version(&arena) != CURRENT_VERSION {
+        if rarena_allocator::offset::Allocator::magic_version(&arena) != CURRENT_VERSION {
           return Err(Either::Right(bad_version()));
         }
 
-        T::construct(arena, options, exist, cmp)
+        let reopen = existed_before_open
+          || rarena_allocator::offset::Allocator::allocated(&arena)
+            > rarena_allocator::offset::Allocator::data_offset(&arena);
+
+        T::construct(arena, options, reopen, cmp)
           .map_err(invalid_data)
           .and_then(|map| {
             let flags = map.meta().flags();

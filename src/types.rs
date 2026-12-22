@@ -48,32 +48,9 @@ impl Header {
 }
 
 pub(crate) mod internal {
-  use core::{ops::Deref, ptr::NonNull, sync::atomic::Ordering};
+  use core::{ptr::NonNull, sync::atomic::Ordering};
 
   use crate::ref_counter::RefCounter;
-
-  /// Pads and aligns a value to 128 bytes to isolate read-mostly and
-  /// writer-contended fields across cache lines, covering both 64-byte
-  /// spatial-prefetcher pairs (x86_64) and 128-byte lines (ARM64/POWER).
-  #[derive(Debug)]
-  #[repr(C, align(128))]
-  pub(crate) struct CachePadded<T>(T);
-
-  impl<T> CachePadded<T> {
-    #[inline]
-    pub(crate) const fn new(value: T) -> Self {
-      Self(value)
-    }
-  }
-
-  impl<T> Deref for CachePadded<T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-      &self.0
-    }
-  }
 
   /// A pointer to a value in the `SkipMap`.
   #[derive(Debug)]

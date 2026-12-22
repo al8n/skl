@@ -1,8 +1,8 @@
-pub use rarena_allocator::unsync::Arena;
+pub use rarena_allocator::offset::unsync::Arena;
 
 use core::{cell::UnsafeCell, ptr::NonNull};
 
-use crate::internal::{CachePadded, Flags};
+use crate::internal::Flags;
 
 use super::{
   allocator::{Link as ContainerLink, *},
@@ -14,7 +14,7 @@ use super::{
 pub type RefCounter = std::rc::Rc<core::cell::Cell<usize>>;
 
 #[derive(Debug)]
-#[repr(C)]
+#[repr(C, align(128))]
 struct VersionedMetaRead {
   /// The minimum MVCC version of the skiplist.
   minimum_version: UnsafeCell<u64>,
@@ -22,39 +22,44 @@ struct VersionedMetaRead {
   /// Current height. 1 <= height <= 31.
   height: UnsafeCell<u8>,
   flags: Flags,
+  _pad: [u8; 116],
 }
 
 #[derive(Debug)]
-#[repr(C)]
+#[repr(C, align(128))]
 struct VersionedMetaWrite {
   /// The maximum MVCC version of the skiplist.
   maximum_version: UnsafeCell<u64>,
   len: UnsafeCell<u32>,
+  _pad: [u8; 116],
 }
 
 /// Versioned header of the skipmap.
 #[derive(Debug)]
 #[repr(C)]
 pub struct VersionedMeta {
-  // Mirrors `sync::VersionedMeta` layout so file-backed arenas remain interchangeable.
-  read: CachePadded<VersionedMetaRead>,
-  write: CachePadded<VersionedMetaWrite>,
+  // Mirrors `sync::VersionedMeta` layout with explicit zeroed padding so file-backed
+  // arenas remain interchangeable without writing uninitialized struct padding.
+  read: VersionedMetaRead,
+  write: VersionedMetaWrite,
 }
 
 impl crate::allocator::Meta for VersionedMeta {
   #[inline]
   fn new(version: u16) -> Self {
     Self {
-      read: CachePadded::new(VersionedMetaRead {
+      read: VersionedMetaRead {
         minimum_version: UnsafeCell::new(0),
         magic_version: version,
         height: UnsafeCell::new(1),
         flags: Flags::MULTIPLE_VERSION,
-      }),
-      write: CachePadded::new(VersionedMetaWrite {
+        _pad: [0; 116],
+      },
+      write: VersionedMetaWrite {
         maximum_version: UnsafeCell::new(0),
         len: UnsafeCell::new(0),
-      }),
+        _pad: [0; 116],
+      },
     }
   }
 
@@ -134,33 +139,45 @@ impl crate::allocator::Meta for VersionedMeta {
 }
 
 #[derive(Debug)]
-#[repr(C)]
+#[repr(C, align(128))]
 struct MetaRead {
   magic_version: u16,
   /// Current height. 1 <= height <= 31.
   height: UnsafeCell<u8>,
   flags: Flags,
+  _pad: [u8; 124],
+}
+
+#[derive(Debug)]
+#[repr(C, align(128))]
+struct MetaWrite {
+  len: UnsafeCell<u32>,
+  _pad: [u8; 124],
 }
 
 /// Meta of the skipmap.
 #[derive(Debug)]
 #[repr(C)]
 pub struct Meta {
-  // Mirrors `sync::Meta` layout so file-backed arenas remain interchangeable.
-  read: CachePadded<MetaRead>,
-  len: CachePadded<UnsafeCell<u32>>,
+  // Mirrors `sync::Meta` layout with explicit zeroed padding so file-backed arenas remain interchangeable.
+  read: MetaRead,
+  write: MetaWrite,
 }
 
 impl crate::allocator::Meta for Meta {
   #[inline]
   fn new(version: u16) -> Self {
     Self {
-      read: CachePadded::new(MetaRead {
+      read: MetaRead {
         magic_version: version,
         height: UnsafeCell::new(1),
         flags: Flags::empty(),
-      }),
-      len: CachePadded::new(UnsafeCell::new(0)),
+        _pad: [0; 124],
+      },
+      write: MetaWrite {
+        len: UnsafeCell::new(0),
+        _pad: [0; 124],
+      },
     }
   }
 
@@ -191,13 +208,13 @@ impl crate::allocator::Meta for Meta {
 
   #[inline]
   fn len(&self) -> u32 {
-    unsafe { *self.len.get() }
+    unsafe { *self.write.len.get() }
   }
 
   #[inline]
   fn increase_len(&self) {
     unsafe {
-      *self.len.get() += 1;
+      *self.write.len.get() += 1;
     }
   }
 
@@ -521,3 +538,48 @@ pub mod multiple_version;
 
 /// A skipmap implementation without version support. See [`SkipMap`](map::SkipMap) for more information.
 pub mod map;
+
+const _: () = {
+  use core::mem::{align_of, offset_of, size_of};
+
+  assert!(size_of::<MetaRead>() == 128);
+  assert!(align_of::<MetaRead>() == 128);
+  assert!(offset_of!(MetaRead, magic_version) == 0);
+  assert!(offset_of!(MetaRead, height) == 2);
+  assert!(offset_of!(MetaRead, flags) == 3);
+  assert!(offset_of!(MetaRead, _pad) == 4);
+
+  assert!(size_of::<MetaWrite>() == 128);
+  assert!(align_of::<MetaWrite>() == 128);
+  assert!(offset_of!(MetaWrite, len) == 0);
+  assert!(offset_of!(MetaWrite, _pad) == 4);
+
+  assert!(size_of::<Meta>() == 256);
+  assert!(align_of::<Meta>() == 128);
+  assert!(offset_of!(Meta, read) == 0);
+  assert!(offset_of!(Meta, write) == 128);
+
+  assert!(size_of::<VersionedMetaRead>() == 128);
+  assert!(align_of::<VersionedMetaRead>() == 128);
+  assert!(offset_of!(VersionedMetaRead, minimum_version) == 0);
+  assert!(offset_of!(VersionedMetaRead, magic_version) == 8);
+  assert!(offset_of!(VersionedMetaRead, height) == 10);
+  assert!(offset_of!(VersionedMetaRead, flags) == 11);
+  assert!(offset_of!(VersionedMetaRead, _pad) == 12);
+
+  assert!(size_of::<VersionedMetaWrite>() == 128);
+  assert!(align_of::<VersionedMetaWrite>() == 128);
+  assert!(offset_of!(VersionedMetaWrite, maximum_version) == 0);
+  assert!(offset_of!(VersionedMetaWrite, len) == 8);
+  assert!(offset_of!(VersionedMetaWrite, _pad) == 12);
+
+  assert!(size_of::<VersionedMeta>() == 256);
+  assert!(align_of::<VersionedMeta>() == 128);
+  assert!(offset_of!(VersionedMeta, read) == 0);
+  assert!(offset_of!(VersionedMeta, write) == 128);
+
+  assert!(size_of::<Link>() == 8);
+  assert!(align_of::<Link>() == 4);
+  assert!(size_of::<UnsyncValuePointer>() == 8);
+  assert!(align_of::<UnsyncValuePointer>() == 8);
+};

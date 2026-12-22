@@ -4,7 +4,7 @@ use super::{super::Options, Ascend};
 use crate::{
   allocator::Sealed,
   error::Error,
-  options::{CompressionPolicy, Freelist},
+  options::{CompressionPolicy, Freelist, RecoveryMode},
   traits::Constructable,
   types::{Height, KeySize},
   Arena,

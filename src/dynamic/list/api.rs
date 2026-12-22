@@ -5,7 +5,7 @@ use core::{
 };
 
 use dbutils::{buffer::VacantBuffer, equivalentor::BytesComparator};
-use rarena_allocator::Allocator as _;
+use rarena_allocator::offset::Allocator as _;
 
 use crate::{
   allocator::{Allocator, Meta, Node, NodePointer},

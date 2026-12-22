@@ -1,8 +1,8 @@
 [package]
 name = "skl"
-version = "0.22.18"
+version = "0.23.0"
 edition = "2021"
-rust-version = "1.81.0"
+rust-version = "1.100.0"
 repository = "https://github.com/al8n/skl"
 description = "A lock-free thread-safe concurrent ARENA based (heap backend or memory map backend) skiplist implementation which helps develop MVCC memtable for LSM-Tree."
 documentation = "https://docs.rs/skl"
@@ -52,7 +52,7 @@ required-features = ["memmap"]
 default = ["std"]
 alloc = ["rarena-allocator/alloc", "dbutils/alloc"]
 memmap = ["rarena-allocator/memmap", "std"]
-std = ["either/default", "dbutils/default", "rarena-allocator/std", "among/default"]
+std = ["either/default", "dbutils/default", "rarena-allocator/std", "among/default", "tracing?/std"]
 tracing = ["dep:tracing", "rarena-allocator/tracing"]
 
 [dependencies]
@@ -60,16 +60,14 @@ among = { version = "0.1", default-features = false, features = ["either"] }
 arbitrary-int = { version = "1", default-features = false }
 bitflags = "2"
 dbutils = { version = "0.14", default-features = false }
-# dbutils = { version = "0.12", path = "../layer0/dbutils", default-features = false }
 
 either = { version = "1", default-features = false }
 
-# rarena-allocator = { version = "0.5", default-features = false, path = "../arena/rarena-allocator" }
-rarena-allocator = { version = "0.5", default-features = false }
+rarena-allocator = { git = "https://github.com/al8n/rarena.git", rev = "193425037f7cda0dd29e811ee20d5db24dd91090", default-features = false, features = ["offset"] }
 viewit = "0.1.5"
 paste = "1"
 
-tracing = { version = "0.1", optional = true }
+tracing = { version = "0.1", default-features = false, optional = true }
 
 [dev-dependencies]
 criterion = "0.5"
@@ -99,6 +97,7 @@ rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(all_skl_tests)',
+  'cfg(skl_msan_neg)',
   'cfg(test_generic_unsync_versioned)',
   'cfg(test_generic_unsync_map)',
   'cfg(test_generic_sync_versioned)',

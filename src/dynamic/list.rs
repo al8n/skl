@@ -3,7 +3,7 @@ use core::{cmp, ptr::NonNull, sync::atomic::Ordering};
 use among::Among;
 use dbutils::{buffer::VacantBuffer, equivalentor::BytesComparator};
 use either::Either;
-use rarena_allocator::Allocator as _;
+use rarena_allocator::offset::Allocator as _;
 
 use crate::{
   allocator::{Allocator, Deallocator, Meta, Node, NodePointer, Pointer, ValuePointer},

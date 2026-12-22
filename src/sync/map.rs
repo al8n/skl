@@ -26,3 +26,10 @@ node!(
     }
   }
 );
+
+const _: () = {
+  use core::mem::{align_of, size_of};
+
+  assert!(size_of::<RawNode>() == 16);
+  assert!(align_of::<RawNode>() == 8);
+};

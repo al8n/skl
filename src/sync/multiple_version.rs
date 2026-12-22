@@ -33,3 +33,11 @@ node!(
 
 /// Concurrent safe allocator for multiple versioned nodes.
 pub type Allocator = GenericAllocator<VersionedMeta, VersionedNode, Arena>;
+
+const _: () = {
+  use core::mem::{align_of, offset_of, size_of};
+
+  assert!(size_of::<VersionedNode>() == 24);
+  assert!(align_of::<VersionedNode>() == 8);
+  assert!(offset_of!(VersionedNode, version) == 16);
+};

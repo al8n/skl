@@ -43,6 +43,7 @@ pub use types::*;
 #[cfg(any(
   all(test, not(miri)),
   all_skl_tests,
+  skl_msan_neg,
   test_generic_unsync_map,
   test_generic_unsync_versioned,
   test_generic_sync_map,
@@ -68,7 +69,7 @@ mod tests;
 
 pub use among;
 pub use either;
-pub use rarena_allocator::Allocator;
+pub use rarena_allocator::offset::{Allocator, OffsetStats, ReadOnlyView, SubBumpStats};
 
 const MAX_HEIGHT: usize = 1 << 5;
 const MIN_VERSION: Version = Version::MIN;

@@ -1,6 +1,6 @@
 use dbutils::buffer::VacantBuffer;
 use either::Either;
-use rarena_allocator::{Allocator as ArenaAllocator, Buffer, BytesRefMut};
+use rarena_allocator::offset::{Allocator as ArenaAllocator, Buffer, BytesRefMut};
 
 use super::{
   decode_key_size_and_height, encode_key_size_and_height,
@@ -461,39 +461,60 @@ mod sealed {
     ) -> Result<u8, u8>;
   }
 
+  #[inline]
+  const fn align_offset_for_base(base_addr: usize, offset: usize, align: usize) -> Option<usize> {
+    debug_assert!(align.is_power_of_two());
+    if align <= 1 {
+      return Some(offset);
+    }
+    let padding = base_addr.wrapping_add(offset).wrapping_neg() & (align - 1);
+    offset.checked_add(padding)
+  }
+
   impl<T: Allocator> AllocatorExt for T {}
 
   pub trait AllocatorExt: Allocator {
     /// Returns the header of the arena.
     #[inline]
-    fn calculate_header(&self, max_height: u8) -> Result<Header, Error> {
+    fn calculate_header(&self, max_height: u8, reopen: bool) -> Result<Header, Error> {
+      let base_addr = self.raw_ptr().addr();
       let offset = self.data_offset();
 
-      let meta_end = {
-        let alignment = mem::align_of::<Self::Meta>();
-        let meta_offset = (offset + alignment - 1) & !(alignment - 1);
-        meta_offset + mem::size_of::<Self::Meta>()
-      };
+      let meta_offset = align_offset_for_base(base_addr, offset, mem::align_of::<Self::Meta>())
+        .ok_or(Error::ArenaTooSmall)?;
+      let meta_end = meta_offset
+        .checked_add(mem::size_of::<Self::Meta>())
+        .ok_or(Error::ArenaTooSmall)?;
 
-      let alignment = mem::align_of::<Self::Node>();
-      let head_offset = (meta_end + alignment - 1) & !(alignment - 1);
+      let node_align = mem::align_of::<Self::Node>();
+      let full_node_size = <Self::Node as Node>::size(max_height);
+
+      let head_offset =
+        align_offset_for_base(base_addr, meta_end, node_align).ok_or(Error::ArenaTooSmall)?;
       let head_end = head_offset
-        + mem::size_of::<Self::Node>()
-        + mem::size_of::<<Self::Node as Node>::Link>() * max_height as usize;
+        .checked_add(full_node_size)
+        .ok_or(Error::ArenaTooSmall)?;
 
-      let tail_offset = (head_end + alignment - 1) & !(alignment - 1);
+      let tail_offset =
+        align_offset_for_base(base_addr, head_end, node_align).ok_or(Error::ArenaTooSmall)?;
       let tail_end = tail_offset
-        + mem::size_of::<Self::Node>()
-        + mem::size_of::<<Self::Node as Node>::Link>() * max_height as usize;
-      if tail_end > self.capacity() {
+        .checked_add(full_node_size)
+        .ok_or(Error::ArenaTooSmall)?;
+
+      let limit = if reopen {
+        self.allocated()
+      } else {
+        self.capacity()
+      };
+      if tail_end > limit {
         return Err(Error::ArenaTooSmall);
       }
 
-      Ok(Header::new(
-        offset as u32,
-        head_offset as u32,
-        tail_offset as u32,
-      ))
+      let meta_offset = u32::try_from(meta_offset).map_err(|_| Error::ArenaTooSmall)?;
+      let head_offset = u32::try_from(head_offset).map_err(|_| Error::ArenaTooSmall)?;
+      let tail_offset = u32::try_from(tail_offset).map_err(|_| Error::ArenaTooSmall)?;
+
+      Ok(Header::new(meta_offset, head_offset, tail_offset))
     }
 
     #[inline]
@@ -569,11 +590,6 @@ mod sealed {
     }
 
     fn new(arena: Self::Allocator, opts: Options) -> Self;
-
-    #[inline]
-    fn align_offset<T>(offset: u32) -> u32 {
-      rarena_allocator::align_offset::<T>(offset)
-    }
 
     fn fetch_vacant_key<'a, E>(
       &'a self,
@@ -676,10 +692,18 @@ mod sealed {
       // Safety: meta does not need to be dropped, and it is recoverable.
       unsafe {
         let mut meta = self.alloc::<Self::Meta>()?;
-        meta.detach();
-
+        let buf_off = meta.buffer_offset();
+        let ptr_off = meta.offset();
+        if ptr_off > buf_off {
+          // Zero alignment padding between the allocation start and the aligned `Meta` slot
+          // so every byte in `[data_offset .. tail_end)` is initialized on disk and under MSan/Miri.
+          ptr::write_bytes(self.raw_mut_ptr().add(buf_off), 0, ptr_off - buf_off);
+        }
         meta.write(Self::Meta::new(magic_version));
-        Ok((meta.offset(), meta.as_mut_ptr()))
+        meta.detach();
+        drop(meta);
+        let ptr = NonNull::new_unchecked(self.raw_mut_ptr().add(ptr_off).cast::<Self::Meta>());
+        Ok((ptr_off, ptr))
       }
     }
 

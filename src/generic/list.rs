@@ -7,7 +7,7 @@ use dbutils::{
   types::{LazyRef, MaybeStructured, Type},
 };
 use either::Either;
-use rarena_allocator::Allocator as _;
+use rarena_allocator::offset::Allocator as _;
 
 use crate::{
   allocator::{Allocator, Deallocator, Meta, Node, NodePointer, Pointer, ValuePointer},

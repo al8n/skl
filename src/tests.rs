@@ -295,7 +295,10 @@ fn meta_cache_line_layout() {
 #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
 #[cfg_attr(miri, ignore)]
 fn rejects_legacy_v0_mmap_before_construct() {
-  use rarena_allocator::Allocator as _;
+  use rarena_allocator::offset::{
+    sync::Arena as OffsetSyncArena, Allocator as _, FormatVersion, Freelist as OffsetFreelist,
+    Options as OffsetOptions,
+  };
 
   use crate::{
     dynamic::{
@@ -316,7 +319,8 @@ fn rejects_legacy_v0_mmap_before_construct() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     let msg = err.to_string();
     assert!(
-      msg.contains("expected version 1, but found version 0") || msg == "bad version",
+      (msg.contains("expected version 1") && msg.contains("found version 0"))
+        || msg == "bad version",
       "unexpected error for legacy v0 mmap (cap={cap}): {msg}"
     );
   }
@@ -326,15 +330,16 @@ fn rejects_legacy_v0_mmap_before_construct() {
     let path = dir.path().join(::std::format!("legacy_v0_{cap}.skl"));
     {
       let arena = unsafe {
-        rarena_allocator::Options::new()
+        OffsetOptions::new()
+          .with_format_version(FormatVersion::V0)
           .with_capacity(cap)
           .with_unify(true)
-          .with_freelist(rarena_allocator::Freelist::None)
+          .with_freelist(OffsetFreelist::None)
           .with_magic_version(0)
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
-          .map_mut::<rarena_allocator::sync::Arena, _>(&path)
+          .map_mut::<OffsetSyncArena, _>(&path)
           .unwrap()
       };
       arena.flush().unwrap();

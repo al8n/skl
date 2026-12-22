@@ -1,5 +1,5 @@
-pub use rarena_allocator::Freelist;
-use rarena_allocator::Options as ArenaOptions;
+use rarena_allocator::offset::{FormatVersion, LegacyV0Policy, Options as ArenaOptions};
+pub use rarena_allocator::offset::{Freelist, RecoveryMode};
 
 use crate::types::{Height, KeySize};
 
@@ -33,6 +33,7 @@ pub struct Options {
   capacity: Option<u32>,
   unify: bool,
   freelist: Freelist,
+  recovery_mode: RecoveryMode,
   policy: CompressionPolicy,
   reserved: u32,
   lock_meta: bool,
@@ -78,6 +79,7 @@ impl Options {
       unify: false,
       magic_version: 0,
       freelist: Freelist::None,
+      recovery_mode: RecoveryMode::Strict,
       policy: CompressionPolicy::None,
       reserved: 0,
       lock_meta: false,
@@ -173,7 +175,7 @@ impl Options {
 
   /// Set the [`Freelist`] kind of the [`Arena`](crate::traits::Arena).
   ///
-  /// The default value is [`Freelist::Optimistic`].
+  /// The default value is [`Freelist::None`].
   ///
   /// ## Example
   ///
@@ -185,6 +187,23 @@ impl Options {
   #[inline]
   pub const fn with_freelist(mut self, freelist: Freelist) -> Self {
     self.freelist = freelist;
+    self
+  }
+
+  /// Set the [`RecoveryMode`] used when reopening a file-backed [`Arena`](crate::traits::Arena).
+  ///
+  /// The default value is [`RecoveryMode::Strict`].
+  ///
+  /// ## Example
+  ///
+  /// ```
+  /// use skl::{Options, options::RecoveryMode};
+  ///
+  /// let opts = Options::new().with_recovery_mode(RecoveryMode::DiscardCorruptFreelist);
+  /// ```
+  #[inline]
+  pub const fn with_recovery_mode(mut self, mode: RecoveryMode) -> Self {
+    self.recovery_mode = mode;
     self
   }
 
@@ -458,7 +477,7 @@ impl Options {
 
   /// Get the [`Freelist`] kind of the [`Arena`](crate::traits::Arena).
   ///
-  /// The default value is [`Freelist::Optimistic`].
+  /// The default value is [`Freelist::None`].
   ///
   /// ## Example
   ///
@@ -472,6 +491,24 @@ impl Options {
   #[inline]
   pub const fn freelist(&self) -> Freelist {
     self.freelist
+  }
+
+  /// Get the [`RecoveryMode`] used when reopening a file-backed [`Arena`](crate::traits::Arena).
+  ///
+  /// The default value is [`RecoveryMode::Strict`].
+  ///
+  /// ## Example
+  ///
+  /// ```rust
+  /// use skl::{Options, options::RecoveryMode};
+  ///
+  /// let opts = Options::new().with_recovery_mode(RecoveryMode::DiscardCorruptFreelist);
+  ///
+  /// assert_eq!(opts.recovery_mode(), RecoveryMode::DiscardCorruptFreelist);
+  /// ```
+  #[inline]
+  pub const fn recovery_mode(&self) -> RecoveryMode {
+    self.recovery_mode
   }
 
   /// Get the compression policy of the keys in [`Arena`](crate::traits::Arena).
@@ -498,6 +535,10 @@ impl Options {
   #[inline]
   pub(super) const fn to_arena_options(&self) -> ArenaOptions {
     let opts = ArenaOptions::new()
+      .with_format_version(FormatVersion::V1)
+      .with_legacy_v0_policy(LegacyV0Policy::Reject)
+      .with_recovery_mode(self.recovery_mode())
+      .with_zeroed(false)
       .with_magic_version(CURRENT_VERSION)
       .with_reserved(self.reserved())
       .with_unify(self.unify())
@@ -597,7 +638,7 @@ macro_rules! __builder_opts {
 
     /// Set the [`Freelist`] kind of the [`Arena`](crate::traits::Arena).
     ///
-    /// The default value is [`Freelist::Optimistic`].
+    /// The default value is [`Freelist::None`].
     ///
     /// ## Example
     ///
@@ -609,6 +650,23 @@ macro_rules! __builder_opts {
     #[inline]
     pub const fn with_freelist(mut self, freelist: Freelist) -> Self {
       self.options.freelist = freelist;
+      self
+    }
+
+    /// Set the [`RecoveryMode`] used when reopening a file-backed [`Arena`](crate::traits::Arena).
+    ///
+    /// The default value is [`RecoveryMode::Strict`].
+    ///
+    /// ## Example
+    ///
+    /// ```
+    #[doc = concat!("use skl::{", stringify!($mod), "::", stringify!($name), ", options::RecoveryMode};")]
+    ///
+    #[doc = concat!("let opts: ", stringify!($name), " = ", stringify!($name), "::new().with_recovery_mode(RecoveryMode::DiscardCorruptFreelist);")]
+    /// ```
+    #[inline]
+    pub const fn with_recovery_mode(mut self, mode: RecoveryMode) -> Self {
+      self.options.recovery_mode = mode;
       self
     }
 
@@ -882,7 +940,7 @@ macro_rules! __builder_opts {
 
     /// Get the [`Freelist`] kind of the [`Arena`](crate::traits::Arena).
     ///
-    /// The default value is [`Freelist::Optimistic`].
+    /// The default value is [`Freelist::None`].
     ///
     /// ## Example
     ///
@@ -896,6 +954,24 @@ macro_rules! __builder_opts {
     #[inline]
     pub const fn freelist(&self) -> Freelist {
       self.options.freelist
+    }
+
+    /// Get the [`RecoveryMode`] used when reopening a file-backed [`Arena`](crate::traits::Arena).
+    ///
+    /// The default value is [`RecoveryMode::Strict`].
+    ///
+    /// ## Example
+    ///
+    /// ```rust
+    #[doc = concat!("use skl::{", stringify!($mod), "::", stringify!($name), ", options::RecoveryMode};")]
+    ///
+    #[doc = concat!("let opts: ", stringify!($name), " = ", stringify!($name), "::new().with_recovery_mode(RecoveryMode::DiscardCorruptFreelist);")]
+    ///
+    /// assert_eq!(opts.recovery_mode(), RecoveryMode::DiscardCorruptFreelist);
+    /// ```
+    #[inline]
+    pub const fn recovery_mode(&self) -> RecoveryMode {
+      self.options.recovery_mode
     }
 
     /// Get the compression policy of the keys in [`Arena`](crate::traits::Arena).

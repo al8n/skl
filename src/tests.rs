@@ -329,6 +329,7 @@ fn rejects_legacy_v0_mmap_before_construct() {
         rarena_allocator::Options::new()
           .with_capacity(cap)
           .with_unify(true)
+          .with_freelist(rarena_allocator::Freelist::None)
           .with_magic_version(0)
           .with_create_new(true)
           .with_read(true)

@@ -10,7 +10,7 @@ use common::{
 };
 use skl::options::CompressionPolicy;
 
-const INSERT_N: usize = 256;
+const INSERT_N: usize = 512;
 const READ_MAP_N: usize = 4_096;
 const READ_QUERY_N: usize = 256;
 const RANGE_WINDOWS_N: usize = 16;

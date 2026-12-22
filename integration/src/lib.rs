@@ -5,7 +5,7 @@ pub fn key(i: usize) -> Vec<u8> {
 
 /// Only used for testing
 pub fn big_value(i: usize) -> Vec<u8> {
-  format!("{:01048576}", i).into_bytes()
+  format!("{i:0>width$}", width = 1_048_576).into_bytes()
 }
 
 /// Only used for testing

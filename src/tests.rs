@@ -49,7 +49,7 @@ pub fn int_key(i: usize) -> std::vec::Vec<u8> {
 /// Only used for testing
 #[cfg(all(feature = "std", not(miri)))]
 pub fn big_value(i: usize) -> std::vec::Vec<u8> {
-  ::std::format!("{:01048576}", i).into_bytes()
+  ::std::format!("{i:0>width$}", width = 1_048_576).into_bytes()
 }
 
 /// Only used for testing
@@ -113,12 +113,12 @@ fn random_height_bounds_and_distribution() {
 
   #[cfg(feature = "std")]
   {
-    let t1 = std::thread::spawn(|| {
+    let t1 = std::thread::spawn(move || {
       (0..64)
         .map(|_| random_height(max_h).to_u8())
         .collect::<std::vec::Vec<_>>()
     });
-    let t2 = std::thread::spawn(|| {
+    let t2 = std::thread::spawn(move || {
       (0..64)
         .map(|_| random_height(max_h).to_u8())
         .collect::<std::vec::Vec<_>>()

@@ -897,9 +897,9 @@ where
     // We always insert from the base level and up. After you add a node in base
     // level, we cannot create a node in the level above because it would have
     // discovered the node in the base level.
-    for i in 0..(height as usize) {
-      let mut prev = ins.spl[i].prev;
-      let mut next = ins.spl[i].next;
+    for (i, spl) in ins.spl.iter().enumerate().take(height as usize) {
+      let mut prev = spl.prev;
+      let mut next = spl.next;
 
       if prev.is_null() {
         // New node increased the height of the skiplist, so assume that the

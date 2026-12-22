@@ -265,7 +265,7 @@ jobs:
             --base-rev "$AB_BASE_REV" \
             --head-tree "$PWD" \
             --work-dir "$RUNNER_TEMP/icount" \
-            --base-n 10 \
+            --base-n 16 \
             | tee "$icount_table"
           if ! grep -q '^|' "$icount_table"; then
             echo "::error::ci/ab_icount.py produced an empty table"

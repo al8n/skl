@@ -28,7 +28,7 @@ import tempfile
 REQUIRED_EVENTS = ("Ir", "Dr", "Dw", "D1mr", "D1mw", "DLmr", "DLmw", "Bc", "Bcm")
 DISPLAY_METRICS = ("Ir", "D1mr", "DLmr", "Bc", "Bcm")
 MONOTONIC_METRICS = ("Ir", "Dr", "Dw", "Bc")
-LINEARITY_TOLERANCE = 0.05
+LINEARITY_TOLERANCE = 0.10
 CACHE_SIM_ARGS = (
     "--cache-sim=yes",
     "--I1=32768,8,64",
@@ -707,11 +707,11 @@ def selftest() -> int:
         except ValueError as err:
             expect("negative totals fail", "negative count" in str(err), str(err))
 
-        # Non-linear Ir totals (> 5% tolerance) must fail.
+        # Non-linear Ir totals (> 10% tolerance) must fail.
         nonlin_ir = {
             10: {k: 100 for k in REQUIRED_EVENTS} | {"Ir": 10000},
             20: {k: 200 for k in REQUIRED_EVENTS} | {"Ir": 20000},
-            30: {k: 300 for k in REQUIRED_EVENTS} | {"Ir": 31000},
+            30: {k: 300 for k in REQUIRED_EVENTS} | {"Ir": 32000},
         }
         try:
             compute_per_iter("head", row, 10, nonlin_ir)

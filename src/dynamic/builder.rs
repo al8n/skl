@@ -195,11 +195,14 @@ impl<C: BytesComparator> Builder<C> {
   {
     let node_align =
       mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Node>();
+    let meta_align =
+      mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Meta>();
+    let max_align = node_align.max(meta_align);
 
     let Self { options, cmp } = self;
     options
       .to_arena_options()
-      .with_maximum_alignment(node_align)
+      .with_maximum_alignment(max_align)
       .alloc::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator>()
       .map_err(Into::into)
       .and_then(|arena| T::construct(arena, options, false, cmp))

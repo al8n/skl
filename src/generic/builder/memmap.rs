@@ -45,11 +45,14 @@ impl<C> Builder<C> {
   {
     let node_align =
       mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Node>();
+    let meta_align =
+      mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Meta>();
+    let max_align = node_align.max(meta_align);
     let Self { options, cmp, .. } = self;
 
     options
       .to_arena_options()
-      .with_maximum_alignment(node_align)
+      .with_maximum_alignment(max_align)
       .map_anon::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator>()
       .map_err(Into::into)
       .and_then(|arena| T::construct(arena, options, false, cmp).map_err(invalid_data))
@@ -103,6 +106,9 @@ impl<C> Builder<C> {
 
     let node_align =
       mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Node>();
+    let meta_align =
+      mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Meta>();
+    let max_align = node_align.max(meta_align);
 
     let Self { options, cmp, .. } = self;
     let magic_version = options.magic_version();
@@ -117,7 +123,7 @@ impl<C> Builder<C> {
       .with_write(false)
       .with_truncate(false)
       .with_append(false)
-      .with_maximum_alignment(node_align)
+      .with_maximum_alignment(max_align)
       .map_with_path_builder::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator, _, _>(path_builder)
       .and_then(|arena| {
         T::construct(arena, options, true, cmp)
@@ -190,6 +196,9 @@ impl<C> Builder<C> {
 
     let node_align =
       mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Node>();
+    let meta_align =
+      mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Meta>();
+    let max_align = node_align.max(meta_align);
     let Self { options, cmp, .. } = self;
     let magic_version = options.magic_version();
     let path = path_builder().map_err(Either::Left)?;
@@ -198,7 +207,7 @@ impl<C> Builder<C> {
     #[allow(clippy::bind_instead_of_map)]
     options
       .to_arena_options()
-      .with_maximum_alignment(node_align)
+      .with_maximum_alignment(max_align)
       .with_unify(true)
       .map_mut::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator, _>(path)
       .map_err(Either::Right)

@@ -3,7 +3,7 @@ pub use rarena_allocator::sync::Arena;
 use core::ptr::NonNull;
 use std::sync::Arc;
 
-use crate::internal::Flags;
+use crate::internal::{CachePadded, Flags};
 
 use super::{
   allocator::{Link as ContainerLink, *},
@@ -14,77 +14,95 @@ use super::{
 /// The reference counter type used in the `SkipMap`.
 pub type RefCounter = Arc<AtomicUsize>;
 
+#[derive(Debug)]
+#[repr(C)]
+struct VersionedMetaRead {
+  /// The minimum MVCC version of the skiplist.
+  minimum_version: AtomicU64,
+  magic_version: u16,
+  /// Current height. 1 <= height <= 31.
+  height: AtomicU8,
+  flags: Flags,
+}
+
+#[derive(Debug)]
+#[repr(C)]
+struct VersionedMetaWrite {
+  /// The maximum MVCC version of the skiplist.
+  maximum_version: AtomicU64,
+  len: AtomicU32,
+}
+
 /// Versioned header of the skiplist.
 #[derive(Debug)]
 #[repr(C)]
 pub struct VersionedMeta {
-  /// The maximum MVCC version of the skiplist. CAS.
-  maximum_version: AtomicU64,
-  /// The minimum MVCC version of the skiplist. CAS.
-  minimum_version: AtomicU64,
-  len: AtomicU32,
-  magic_version: u16,
-  /// Current height. 1 <= height <= 31. CAS.
-  height: AtomicU8,
-  flags: Flags,
+  // Read-mostly fields (`height`, `minimum_version`) sit on their own cache line
+  // so concurrent writers updating `len`/`maximum_version` do not invalidate readers.
+  read: CachePadded<VersionedMetaRead>,
+  write: CachePadded<VersionedMetaWrite>,
 }
 
 impl crate::allocator::Meta for VersionedMeta {
   #[inline]
   fn new(version: u16) -> Self {
     Self {
-      maximum_version: AtomicU64::new(0),
-      minimum_version: AtomicU64::new(0),
-      magic_version: version,
-      height: AtomicU8::new(1),
-      len: AtomicU32::new(0),
-      flags: Flags::MULTIPLE_VERSION,
+      read: CachePadded::new(VersionedMetaRead {
+        minimum_version: AtomicU64::new(0),
+        magic_version: version,
+        height: AtomicU8::new(1),
+        flags: Flags::MULTIPLE_VERSION,
+      }),
+      write: CachePadded::new(VersionedMetaWrite {
+        maximum_version: AtomicU64::new(0),
+        len: AtomicU32::new(0),
+      }),
     }
   }
 
   #[inline]
   fn magic_version(&self) -> u16 {
-    self.magic_version
+    self.read.magic_version
   }
 
   #[inline]
   fn maximum_version(&self) -> u64 {
-    self.maximum_version.load(Ordering::Acquire)
+    self.write.maximum_version.load(Ordering::Acquire)
   }
 
   #[inline]
   fn minimum_version(&self) -> u64 {
-    self.minimum_version.load(Ordering::Acquire)
+    self.read.minimum_version.load(Ordering::Acquire)
   }
 
   #[inline]
   fn height(&self) -> u8 {
-    self.height.load(Ordering::Acquire)
+    self.read.height.load(Ordering::Acquire)
   }
 
   #[inline]
   fn flags(&self) -> Flags {
-    self.flags
+    self.read.flags
   }
 
   #[inline]
   fn len(&self) -> u32 {
-    self.len.load(Ordering::Acquire)
+    self.write.len.load(Ordering::Acquire)
   }
 
   #[inline]
   fn increase_len(&self) {
-    self.len.fetch_add(1, Ordering::Release);
+    self.write.len.fetch_add(1, Ordering::Release);
   }
 
   fn update_maximum_version(&self, version: Version) {
-    let mut current = self.maximum_version.load(Ordering::Acquire);
+    let mut current = self.write.maximum_version.load(Ordering::Acquire);
     loop {
       if version <= current {
         return;
       }
 
-      match self.maximum_version.compare_exchange_weak(
+      match self.write.maximum_version.compare_exchange_weak(
         current,
         version,
         Ordering::SeqCst,
@@ -97,13 +115,13 @@ impl crate::allocator::Meta for VersionedMeta {
   }
 
   fn update_minimum_version(&self, version: Version) {
-    let mut current = self.minimum_version.load(Ordering::Acquire);
+    let mut current = self.read.minimum_version.load(Ordering::Acquire);
     loop {
       if version >= current {
         return;
       }
 
-      match self.minimum_version.compare_exchange_weak(
+      match self.read.minimum_version.compare_exchange_weak(
         current,
         version,
         Ordering::SeqCst,
@@ -124,36 +142,46 @@ impl crate::allocator::Meta for VersionedMeta {
     failure: Ordering,
   ) -> Result<u8, u8> {
     self
+      .read
       .height
       .compare_exchange_weak(current, new, success, failure)
   }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+struct MetaRead {
+  magic_version: u16,
+  /// Current height. 1 <= height <= 31.
+  height: AtomicU8,
+  flags: Flags,
 }
 
 /// Meta of the skipmap.
 #[derive(Debug)]
 #[repr(C)]
 pub struct Meta {
-  len: AtomicU32,
-  magic_version: u16,
-  /// Current height. 1 <= height <= 31. CAS.
-  height: AtomicU8,
-  flags: Flags,
+  // Isolate read-mostly `height` from writer-contended `len`.
+  read: CachePadded<MetaRead>,
+  len: CachePadded<AtomicU32>,
 }
 
 impl crate::allocator::Meta for Meta {
   #[inline]
   fn new(version: u16) -> Self {
     Self {
-      magic_version: version,
-      height: AtomicU8::new(1),
-      len: AtomicU32::new(0),
-      flags: Flags::empty(),
+      read: CachePadded::new(MetaRead {
+        magic_version: version,
+        height: AtomicU8::new(1),
+        flags: Flags::empty(),
+      }),
+      len: CachePadded::new(AtomicU32::new(0)),
     }
   }
 
   #[inline]
   fn magic_version(&self) -> u16 {
-    self.magic_version
+    self.read.magic_version
   }
 
   #[inline]
@@ -168,12 +196,12 @@ impl crate::allocator::Meta for Meta {
 
   #[inline]
   fn height(&self) -> u8 {
-    self.height.load(Ordering::Acquire)
+    self.read.height.load(Ordering::Acquire)
   }
 
   #[inline]
   fn flags(&self) -> Flags {
-    self.flags
+    self.read.flags
   }
 
   #[inline]
@@ -199,6 +227,7 @@ impl crate::allocator::Meta for Meta {
     failure: Ordering,
   ) -> Result<u8, u8> {
     self
+      .read
       .height
       .compare_exchange_weak(current, new, success, failure)
   }

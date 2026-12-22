@@ -234,6 +234,53 @@ fn fast_compression_reuses_exact_mvcc_key_without_prefix_scan() {
   assert_eq!(dyn_fast.get(1, prefix_key).unwrap().value(), b"vp");
 }
 
+#[test]
+fn meta_cache_line_layout() {
+  use core::mem::{align_of, size_of};
+
+  use crate::{
+    generic::{
+      multiple_version::{sync::SkipMap as MvccSkipMap, Map as MvccMap},
+      unique::{sync::SkipMap as UniqueSkipMap, Map as UniqueMap},
+      Ascend, Builder,
+    },
+    sync, unsync,
+  };
+
+  assert_eq!(align_of::<sync::VersionedMeta>(), 128);
+  assert_eq!(size_of::<sync::VersionedMeta>(), 256);
+  assert_eq!(align_of::<sync::Meta>(), 128);
+  assert_eq!(size_of::<sync::Meta>(), 256);
+
+  assert_eq!(
+    align_of::<sync::VersionedMeta>(),
+    align_of::<unsync::VersionedMeta>()
+  );
+  assert_eq!(
+    size_of::<sync::VersionedMeta>(),
+    size_of::<unsync::VersionedMeta>()
+  );
+  assert_eq!(align_of::<sync::Meta>(), align_of::<unsync::Meta>());
+  assert_eq!(size_of::<sync::Meta>(), size_of::<unsync::Meta>());
+
+  // Verify 128-byte aligned unified arenas fit cleanly in a 1024-byte capacity.
+  let u = Builder::<Ascend>::new()
+    .with_capacity(1024)
+    .with_unify(true)
+    .alloc::<UniqueSkipMap<[u8], [u8]>>()
+    .unwrap();
+  u.insert(b"k".as_slice(), b"v".as_slice()).unwrap();
+  assert_eq!(u.get(b"k".as_slice()).unwrap().value(), b"v");
+
+  let m = Builder::<Ascend>::new()
+    .with_capacity(1024)
+    .with_unify(true)
+    .alloc::<MvccSkipMap<[u8], [u8]>>()
+    .unwrap();
+  m.insert(1, b"k".as_slice(), b"v".as_slice()).unwrap();
+  assert_eq!(m.get(1, b"k".as_slice()).unwrap().value(), b"v");
+}
+
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __unit_tests {

@@ -121,8 +121,12 @@ where
     loop {
       match step(&mut self.cursor) {
         Ok(()) => return Ok(()),
-        Err(Stop::Need(need)) => (self.read)(need).map_err(Stop::Error)?,
         Err(Stop::Error(error)) => return Err(Stop::Error(error)),
+        Err(Stop::Need(need)) => {
+          if let Err(error) = (self.read)(need) {
+            return Err(Stop::Error(error));
+          }
+        }
       }
     }
   }

@@ -30,7 +30,7 @@ pub fn write<C: Checksum, E: From<Invalid>>(
   let before = out.written().len();
   value(out.reborrow())?;
 
-  let len = |len| u32::try_from(len).map_err(|_| Invalid::new("it is longer than 4 GiB"));
+  let len = |len: usize| u32::try_from(len).map_err(|_| Invalid::new("it is longer than 4 GiB"));
   let key_len = len(key.bytes().len())?;
   let value_len = len(out.written().len() - before)?;
   let (sum, body) = out.written().split_at_mut(size_of::<C::Sum>());

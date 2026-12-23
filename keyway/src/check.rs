@@ -326,7 +326,6 @@ mod tests {
     assert_eq!(ordered::<[u8; 2]>(&[b"ab", b"aa", b"b\0"]), Ok(()));
     let bytes: [&[u8]; 3] = [b"ab", b"a", b""];
     assert_eq!(ordered::<Vec<u8>>(&bytes), Ok(()));
-    assert_eq!(ordered::<bool>(&[true, false]), Ok(()));
     assert_eq!(stored::<()>(&[()]), Ok(()));
   }
 
@@ -356,7 +355,6 @@ mod tests {
   fn foreign_bytes_are_refused() {
     assert!(u32::decode(b"abc").is_err() && u32::decode(b"abcde").is_err());
     assert!(str::decode(b"\xff").is_err());
-    assert!(bool::decode(&[2]).is_err());
     assert!(<()>::decode(b"a").is_err());
     assert!(<[u8; 3]>::decode(b"ab").is_err());
   }

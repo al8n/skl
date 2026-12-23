@@ -163,7 +163,7 @@ fn a_cursor_that_has_to_wait_keeps_its_place() {
   let mut random = Random(2);
   let mut merge = store.merge();
   // Where it stands: 0 in front of the first, `i + 1` on row `i`, one more behind the last.
-  let mut at = 0;
+  let mut at = 0_usize;
   let (mut waited, mut gave_up) = (0, 0);
   for _ in 0..20_000 {
     let call = random.below(8);
@@ -247,7 +247,7 @@ fn one_thread_serves_many_readers() {
     })
     .collect();
   let mut ring: Vec<(usize, BlockId)> = Vec::new();
-  let mut most = 0;
+  let mut most = 0_usize;
 
   while !readers.iter().all(|reader| reader.done) {
     for (number, reader) in readers.iter_mut().enumerate() {

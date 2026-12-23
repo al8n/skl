@@ -297,30 +297,6 @@ impl Stored for () {
   }
 }
 
-impl Stored for bool {
-  type View<'a> = bool;
-  const ORDERED: bool = true;
-
-  #[inline]
-  fn size(_: &bool) -> usize {
-    1
-  }
-
-  #[inline]
-  fn encode(view: &bool, mut out: Out<'_>) -> Result<(), Invalid> {
-    out.put(&[u8::from(*view)])
-  }
-
-  #[inline]
-  fn decode(bytes: &[u8]) -> Result<bool, Invalid> {
-    match bytes {
-      [0] => Ok(false),
-      [1] => Ok(true),
-      _ => Err(Invalid::new("no 0 and no 1")),
-    }
-  }
-}
-
 /// Numbers are written with the highest byte first, after something has been done to their bits, so
 /// that the bytes stand in the order of the numbers.
 macro_rules! numbers {
@@ -362,45 +338,15 @@ numbers! {
   i32: |view| view.cast_unsigned() ^ (1 << 31), |bits: u32| (bits ^ (1 << 31)).cast_signed();
   i64: |view| view.cast_unsigned() ^ (1 << 63), |bits: u64| (bits ^ (1 << 63)).cast_signed();
   i128: |view| view.cast_unsigned() ^ (1 << 127), |bits: u128| (bits ^ (1 << 127)).cast_signed();
-  // The order of `total_cmp`: of two negative numbers the one with the larger bits comes first.
-  f32: |view| turn_f32(view.to_bits()), |bits: u32| f32::from_bits(turn_back_f32(bits));
-  f64: |view| turn_f64(view.to_bits()), |bits: u64| f64::from_bits(turn_back_f64(bits));
-}
-
-#[inline]
-const fn turn_f32(bits: u32) -> u32 {
-  if bits >> 31 == 1 {
-    !bits
-  } else {
-    bits | (1 << 31)
-  }
-}
-
-#[inline]
-const fn turn_back_f32(bits: u32) -> u32 {
-  if bits >> 31 == 1 {
-    bits & !(1 << 31)
-  } else {
-    !bits
-  }
-}
-
-#[inline]
-const fn turn_f64(bits: u64) -> u64 {
-  if bits >> 63 == 1 {
-    !bits
-  } else {
-    bits | (1 << 63)
-  }
-}
-
-#[inline]
-const fn turn_back_f64(bits: u64) -> u64 {
-  if bits >> 63 == 1 {
-    bits & !(1 << 63)
-  } else {
-    !bits
-  }
+  // The order of `total_cmp`: of a negative number all bits are turned, of another one the sign.
+  f32: |view| {
+    let bits = view.to_bits();
+    bits ^ ((bits.cast_signed() >> 31).cast_unsigned() | (1 << 31))
+  }, |bits: u32| f32::from_bits(bits ^ (((!bits).cast_signed() >> 31).cast_unsigned() | (1 << 31)));
+  f64: |view| {
+    let bits = view.to_bits();
+    bits ^ ((bits.cast_signed() >> 63).cast_unsigned() | (1 << 63))
+  }, |bits: u64| f64::from_bits(bits ^ (((!bits).cast_signed() >> 63).cast_unsigned() | (1 << 63)));
 }
 
 /// `String` and `Vec<u8>` are other names for `str` and `[u8]`.

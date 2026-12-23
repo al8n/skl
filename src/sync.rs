@@ -1,6 +1,5 @@
 pub use rarena_allocator::offset::sync::Arena;
 
-use core::ptr::NonNull;
 use std::sync::Arc;
 
 use crate::internal::Flags;
@@ -51,7 +50,8 @@ impl crate::allocator::Meta for VersionedMeta {
   fn new(version: u16) -> Self {
     Self {
       read: VersionedMetaRead {
-        minimum_version: AtomicU64::new(0),
+        // No version yet. The first insert lowers it.
+        minimum_version: AtomicU64::new(Version::MAX),
         magic_version: version,
         height: AtomicU8::new(1),
         flags: Flags::MULTIPLE_VERSION,
@@ -297,10 +297,28 @@ impl ValuePointer for AtomicValuePointer {
     let old = self.0.load(Ordering::Acquire);
     let (offset, _) = decode_value_pointer(old);
     let new = encode_value_pointer(offset, Self::REMOVE);
+    // A failure returns the value that another thread has just written, and the caller reads it.
+    let failure = match failure {
+      Ordering::Relaxed => Ordering::Acquire,
+      stronger => stronger,
+    };
     self
       .0
       .compare_exchange(old, new, success, failure)
       .map(decode_value_pointer)
+      .map_err(decode_value_pointer)
+  }
+
+  #[inline]
+  fn replace(&self, old: (u32, u32), offset: u32, len: u32) -> Result<(), (u32, u32)> {
+    let old = encode_value_pointer(old.0, old.1);
+    let new = encode_value_pointer(offset, len);
+    // `Release` shows the bytes of the value to those who acquire it. A failure returns the value of
+    // another thread, and the caller reads it.
+    self
+      .0
+      .compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire)
+      .map(|_| ())
       .map_err(decode_value_pointer)
   }
 }
@@ -323,6 +341,16 @@ impl ContainerLink for Link {
   }
 
   #[inline]
+  fn next_offset(&self) -> u32 {
+    self.next_offset.load(Ordering::Acquire)
+  }
+
+  #[inline]
+  fn prev_offset(&self) -> u32 {
+    self.prev_offset.load(Ordering::Acquire)
+  }
+
+  #[inline]
   fn store_next_offset(&self, offset: u32, ordering: Ordering) {
     self.next_offset.store(offset, ordering);
   }
@@ -331,180 +359,32 @@ impl ContainerLink for Link {
   fn store_prev_offset(&self, offset: u32, ordering: Ordering) {
     self.prev_offset.store(offset, ordering);
   }
-}
 
-macro_rules! node_pointer {
-  ($node: ident {
-    $($version_field:ident = $default_version:ident;)?
+  #[inline]
+  fn cas_next_offset(
+    &self,
+    current: u32,
+    new: u32,
+    success: Ordering,
+    failure: Ordering,
+  ) -> Result<u32, u32> {
+    self
+      .next_offset
+      .compare_exchange(current, new, success, failure)
+  }
 
-    {
-      fn version(&self) -> Version {
-        $($default_version_getter:ident)?
-        $({ $getter_this:ident.$version_getter:ident })?
-      }
-    }
-  }) => {
-    #[doc(hidden)]
-    #[derive(Debug)]
-    pub struct NodePointer {
-      offset: u32,
-      value_ptr: NonNull<<<Self as $crate::allocator::NodePointer>::Node as Node>::ValuePointer>,
-      key_offset_ptr: NonNull<u32>,
-      key_size_and_height_ptr: NonNull<u32>,
-      $($version_field: Version,)?
-    }
-
-    impl Clone for NodePointer {
-      fn clone(&self) -> Self {
-        *self
-      }
-    }
-
-    impl Copy for NodePointer {}
-
-    impl $crate::allocator::NodePointer for NodePointer {
-      const NULL: Self = Self {
-        offset: 0,
-        value_ptr: NonNull::dangling(),
-        key_offset_ptr: NonNull::dangling(),
-        key_size_and_height_ptr: NonNull::dangling(),
-        $($version_field: $default_version,)?
-      };
-
-      type Node = $node;
-
-      #[inline]
-      fn is_null(&self) -> bool {
-        self.offset == 0
-      }
-
-      #[inline]
-      fn offset(&self) -> u32 {
-        self.offset
-      }
-
-      /// ## Safety
-      ///
-      /// - The caller must ensure that the node is allocated by the arena.
-      /// - The caller must ensure that the offset is less than the capacity of the arena and larger than 0.
-      unsafe fn next_offset<A: $crate::allocator::Allocator>(&self, arena: &A, idx: usize) -> u32 {
-        self.tower(arena, idx).next_offset.load(Ordering::Acquire)
-      }
-
-      /// ## Safety
-      ///
-      /// - The caller must ensure that the node is allocated by the arena.
-      /// - The caller must ensure that the offset is less than the capacity of the arena and larger than 0.
-      unsafe fn prev_offset<A: $crate::allocator::Allocator>(&self, arena: &A, idx: usize) -> u32 {
-        self.tower(arena, idx).prev_offset.load(Ordering::Acquire)
-      }
-
-      /// ## Safety
-      ///
-      /// - The caller must ensure that the node is allocated by the arena.
-      /// - The caller must ensure that the offset is less than the capacity of the arena and larger than 0.
-      unsafe fn cas_prev_offset<A: $crate::allocator::Allocator>(
-        &self,
-        arena: &A,
-        idx: usize,
-        current: u32,
-        new: u32,
-        success: Ordering,
-        failure: Ordering,
-      ) -> Result<u32, u32> {
-        self
-          .tower(arena, idx)
-          .prev_offset
-          .compare_exchange(current, new, success, failure)
-      }
-
-      /// ## Safety
-      ///
-      /// - The caller must ensure that the node is allocated by the arena.
-      /// - The caller must ensure that the offset is less than the capacity of the arena and larger than 0.
-      unsafe fn cas_next_offset<A: $crate::allocator::Allocator>(
-        &self,
-        arena: &A,
-        idx: usize,
-        current: u32,
-        new: u32,
-        success: Ordering,
-        failure: Ordering,
-      ) -> Result<u32, u32> {
-        self
-          .tower(arena, idx)
-          .next_offset
-          .compare_exchange(current, new, success, failure)
-      }
-
-      #[inline]
-      fn new(
-        offset: u32,
-        ptr: NonNull<u8>,
-      ) -> Self {
-        unsafe {
-          Self {
-            offset,
-            value_ptr: ptr.cast(),
-            key_offset_ptr: ptr.add(core::mem::size_of::<<Self::Node as Node>::ValuePointer>()).cast(),
-            key_size_and_height_ptr: ptr.add(core::mem::size_of::<<Self::Node as Node>::ValuePointer>() + 4).cast(),
-            $($version_field: {
-              let ptr = ptr.add(core::mem::size_of::<<Self::Node as Node>::ValuePointer>() + 8).cast::<Version>();
-              core::ptr::read(ptr.as_ptr())
-            },)?
-          }
-        }
-      }
-
-      #[inline]
-      fn value_pointer(&self) -> &<Self::Node as Node>::ValuePointer {
-        // SAFETY: the pointer is valid, and the value pointer is at the beginning of the node.
-        unsafe {
-          &*self.value_ptr.as_ptr()
-        }
-      }
-
-      #[inline]
-      fn version(&self) -> Version {
-        $($default_version_getter)?
-        $(self.$version_getter)?
-      }
-
-      #[inline]
-      fn set_key_size_and_height(&self, key_size_and_height: u32) {
-        // SAFETY: the pointer is valid, and the key size and height is offset 12 to the beginning of the node.
-        unsafe {
-          let ptr = self.key_size_and_height_ptr.as_ptr();
-          *ptr = key_size_and_height;
-        }
-      }
-
-      #[inline]
-      fn set_key_offset(&self, key_offset: u32) {
-        // SAFETY: the pointer is valid, and the key size and height is offset 8 to the beginning of the node.
-        unsafe {
-          let ptr = self.key_offset_ptr.as_ptr();
-          *ptr = key_offset;
-        }
-      }
-
-      #[inline]
-      fn key_size_and_height(&self) -> u32 {
-        // SAFETY: the pointer is valid, and the key size and height is offset 8 to the beginning of the node.
-        unsafe {
-          core::ptr::read(self.key_size_and_height_ptr.as_ptr())
-        }
-      }
-
-      #[inline]
-      fn key_offset(&self) -> u32 {
-        // SAFETY: the pointer is valid, and the key size and height is offset 8 to the beginning of the node.
-        unsafe {
-          core::ptr::read(self.key_offset_ptr.as_ptr())
-        }
-      }
-    }
-  };
+  #[inline]
+  fn cas_prev_offset(
+    &self,
+    current: u32,
+    new: u32,
+    success: Ordering,
+    failure: Ordering,
+  ) -> Result<u32, u32> {
+    self
+      .prev_offset
+      .compare_exchange(current, new, success, failure)
+  }
 }
 
 /// A skipmap implementation with version support. See [`SkipMap`](multiple_version::SkipMap) for more information.

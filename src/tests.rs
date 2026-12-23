@@ -20,6 +20,9 @@ pub mod generic;
 #[cfg(test)]
 mod falsifiers;
 
+#[cfg(test)]
+mod walks;
+
 #[cfg(any(
   all(test, not(miri)),
   all_skl_tests,

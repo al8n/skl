@@ -10,19 +10,8 @@ node!(
       type Link = Link;
 
       type ValuePointer = AtomicValuePointer;
-      type Pointer = NodePointer;
 
       impl WithVersion for VersionedNode {}
-
-      node_pointer!(VersionedNode {
-        version = MIN_VERSION;
-
-        {
-          fn version(&self) -> Version {
-            { self.version }
-          }
-        }
-      });
     }
   }
 );

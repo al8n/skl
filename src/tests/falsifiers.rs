@@ -1023,50 +1023,80 @@ fn rejects_legacy_v0_bare_v1_and_corrupt_mmaps() {
     }
   }
 
-  // (d) Bare FormatVersion::V1 file (allocated == 56 < tail_end), including map_mut with with_create(true).
-  {
-    let path = dir.path().join("bare_v1.skl");
-    {
-      let arena = unsafe {
-        OffsetOptions::new()
-          .with_format_version(FormatVersion::V1)
-          .with_capacity(4096)
-          .with_unify(true)
-          .with_freelist(OffsetFreelist::None)
-          .with_magic_version(1)
-          .with_create_new(true)
-          .with_read(true)
-          .with_write(true)
-          .map_mut::<OffsetSyncArena, _>(&path)
-          .unwrap()
-      };
-      assert_eq!(arena.allocated(), arena.data_offset());
-      arena.flush().unwrap();
-    }
+  // (d) An arena without a map, or a file of zeros: a loss of power can leave either behind while a
+  // map is created. Only `with_create` may put a map there.
+  for bare in [true, false] {
+    let path = dir.path().join(std::format!("cut_off_{bare}.skl"));
+    let cut_off = || {
+      if bare {
+        let arena = unsafe {
+          OffsetOptions::new()
+            .with_format_version(FormatVersion::V1)
+            .with_capacity(4096)
+            .with_unify(true)
+            .with_freelist(OffsetFreelist::None)
+            .with_magic_version(1)
+            .with_create(true)
+            .with_truncate(true)
+            .with_read(true)
+            .with_write(true)
+            .map_mut::<OffsetSyncArena, _>(&path)
+            .unwrap()
+        };
+        assert_eq!(arena.allocated(), arena.data_offset());
+        arena.flush().unwrap();
+      } else {
+        std::fs::write(&path, [0u8; 4096]).unwrap();
+      }
+    };
+
+    cut_off();
     unsafe {
       let err_ro = GenericBuilder::<Ascend>::new()
         .map::<GenUniqueSync<[u8], [u8]>, _>(&path)
         .err()
-        .expect("bare v1 must fail closed on map");
+        .expect("a file without a map must fail closed on map");
       assert_eq!(err_ro.kind(), ErrorKind::InvalidData);
 
       let err_rw = GenericBuilder::<Ascend>::new()
         .with_read(true)
         .with_write(true)
-        .with_create(true)
         .map_mut::<GenUniqueSync<[u8], [u8]>, _>(&path)
         .err()
-        .expect("bare v1 must fail closed on map_mut with with_create(true)");
+        .expect("a file without a map must fail closed on map_mut");
       assert_eq!(err_rw.kind(), ErrorKind::InvalidData);
 
-      let err_dyn = DynamicBuilder::new()
+      let map = GenericBuilder::<Ascend>::new()
+        .with_capacity(4096)
+        .with_read(true)
+        .with_write(true)
+        .with_create(true)
+        .map_mut::<GenUniqueSync<[u8], [u8]>, _>(&path)
+        .expect("with_create must finish the creation");
+      map.insert(b"k".as_slice(), b"v".as_slice()).unwrap();
+      drop(map);
+
+      // The second time, the map is there.
+      let map = GenericBuilder::<Ascend>::new()
+        .with_capacity(4096)
+        .with_read(true)
+        .with_write(true)
+        .with_create(true)
+        .map_mut::<GenUniqueSync<[u8], [u8]>, _>(&path)
+        .unwrap();
+      assert_eq!(map.get(b"k".as_slice()).unwrap().raw_value(), b"v");
+      drop(map);
+
+      cut_off();
+      let map = DynamicBuilder::new()
+        .with_capacity(4096)
         .with_read(true)
         .with_write(true)
         .with_create(true)
         .map_mut::<DynUniqueSync, _>(&path)
-        .err()
-        .expect("bare v1 must fail closed on dynamic map_mut with with_create(true)");
-      assert_eq!(err_dyn.kind(), ErrorKind::InvalidData);
+        .expect("with_create must finish the creation");
+      map.insert(b"k".as_slice(), b"v".as_slice()).unwrap();
+      assert_eq!(map.len(), 1);
     }
   }
 
@@ -1779,7 +1809,8 @@ fn writer_finger_validation_and_multi_level_tower_invariants() {
           gw.get_or_insert_at_height(h, key.as_slice(), val.as_slice())
             .unwrap();
           dw.get_or_insert_at_height(h, &key, &val).unwrap();
-          oracle.entry(key.to_vec()).or_insert(Some(val));
+          // It gives a removed entry its value, too.
+          oracle.entry(key.to_vec()).or_default().get_or_insert(val);
         }
         2 => {
           gw.remove_at_height(h, key.as_slice()).unwrap();

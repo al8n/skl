@@ -12,9 +12,9 @@ use rarena_allocator::offset::Allocator as _;
 use crate::{
   allocator::{Allocator, Meta, Node, NodePointer},
   generic::{Active, MaybeTombstone},
-  random_height, ty_ref,
-  types::Height,
-  Header, Version,
+  random_height,
+  types::{internal::ValuePointer, Height},
+  Header, Version, REMOVE,
 };
 
 use super::{iterator, EntryRef, RefCounter, SkipList};
@@ -97,7 +97,7 @@ where
     self.meta().maximum_version()
   }
 
-  /// Returns the minimum version of all entries in the map.
+  /// Returns the minimum version of all entries in the map, [`Version::MAX`](u64::MAX) if it has none.
   #[inline]
   pub fn minimum_version(&self) -> u64 {
     self.meta().minimum_version()
@@ -234,38 +234,8 @@ where
     Q: ?Sized,
     C: TypeRefQueryComparator<'a, K, Q>,
   {
-    unsafe {
-      let (n, eq) = self.find_near(version, key, false, true); // findLessOrEqual.
-
-      let node = n?;
-      let raw_node_key = node.get_key(&self.arena);
-      let (value, pointer) = node.get_value_with_pointer(&self.arena);
-      if eq {
-        return value.map(|_| {
-          EntryRef::from_node_with_pointer(version, node, self, pointer, Some(raw_node_key), None)
-        });
-      }
-
-      let node_key = ty_ref::<K>(raw_node_key);
-      if !self.cmp.query_equivalent_ref(&node_key, key) {
-        return None;
-      }
-
-      if node.version() > version {
-        return None;
-      }
-
-      value.map(|_| {
-        EntryRef::from_node_with_pointer(
-          version,
-          node,
-          self,
-          pointer,
-          Some(raw_node_key),
-          Some(node_key),
-        )
-      })
-    }
+    let (node, value) = self.find(version, key)?;
+    (value.value_len != REMOVE).then(|| EntryRef::new(version, node, self, value, None))
   }
 
   /// Returns the value associated with the given key, if it exists.
@@ -280,40 +250,42 @@ where
     Q: ?Sized,
     C: TypeRefQueryComparator<'a, K, Q>,
   {
+    let (node, value) = self.find(version, key)?;
+    Some(EntryRef::new(version, node, self, value, None))
+  }
+
+  /// Finds the newest version of `key` that is visible at `version`, and where its value lies.
+  ///
+  /// The comparator can call keys equivalent that it puts in an order. Then it is the first visible
+  /// entry, from the place of `key` on, that is equivalent to it.
+  #[inline]
+  fn find<'a, Q>(
+    &'a self,
+    version: Version,
+    key: &Q,
+  ) -> Option<(<A::Node as Node>::Pointer, ValuePointer)>
+  where
+    Q: ?Sized,
+    C: TypeRefQueryComparator<'a, K, Q>,
+  {
+    // SAFETY: The comparator of the list decides, as it did when the nodes were linked. A node that
+    // is not the tail has a key and a next node.
     unsafe {
-      let (n, eq) = self.find_near(version, key, false, true); // findLessOrEqual.
-
-      let node = n?;
-      let raw_node_key = node.get_key(&self.arena);
-      let (_, pointer) = node.get_value_with_pointer(&self.arena);
-      if eq {
-        return Some(EntryRef::from_node_with_pointer(
-          version,
-          node,
-          self,
-          pointer,
-          Some(raw_node_key),
-          None,
-        ));
+      let (mut node, same_key) = self.find_ge(version, key);
+      if !same_key {
+        loop {
+          if node.offset() == self.tail.offset()
+            || !self.cmp.query_equivalent_ref(&self.key_of(node), key)
+          {
+            return None;
+          }
+          if node.version() <= version {
+            break;
+          }
+          node = self.get_next(node, 0);
+        }
       }
-
-      let node_key = ty_ref::<K>(raw_node_key);
-      if !self.cmp.query_equivalent_ref(&node_key, key) {
-        return None;
-      }
-
-      if node.version() > version {
-        return None;
-      }
-
-      Some(EntryRef::from_node_with_pointer(
-        version,
-        node,
-        self,
-        pointer,
-        Some(raw_node_key),
-        Some(node_key),
-      ))
+      Some((node, node.get_value_pointer()))
     }
   }
 
@@ -376,14 +348,13 @@ where
   /// Returns a new iterator, this iterator will yield the latest version of all entries in the map less or equal to the given version.
   #[inline]
   pub fn iter(&self, version: Version) -> iterator::Iter<'_, K, V, Active, C, A, RC> {
-    iterator::Iter::new(version, self, false)
+    iterator::Iter::new(version, self)
   }
 
   /// Returns a new iterator, this iterator will yield all versions for all entries in the map less or equal to the given version.
   #[inline]
-  pub fn iter_all(&self, version: Version) -> iterator::Iter<'_, K, V, MaybeTombstone, C, A, RC>
-where {
-    iterator::Iter::new(version, self, true)
+  pub fn iter_all(&self, version: Version) -> iterator::Iter<'_, K, V, MaybeTombstone, C, A, RC> {
+    iterator::Iter::new(version, self)
   }
 
   /// Returns a iterator that within the range, this iterator will yield the latest version of all entries in the range less or equal to the given version.
@@ -397,7 +368,7 @@ where {
     Q: ?Sized,
     R: RangeBounds<Q>,
   {
-    iterator::Range::new(version, self, range, false)
+    iterator::Range::new(version, self, range)
   }
 
   /// Returns a iterator that within the range, this iterator will yield all versions for all entries in the range less or equal to the given version.
@@ -411,6 +382,6 @@ where {
     Q: ?Sized,
     R: RangeBounds<Q>,
   {
-    iterator::Range::new(version, self, range, true)
+    iterator::Range::new(version, self, range)
   }
 }

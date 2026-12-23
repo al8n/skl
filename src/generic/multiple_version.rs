@@ -302,7 +302,7 @@ where
     self.as_ref().maximum_version()
   }
 
-  /// Returns the minimum version of all entries in the map.
+  /// Returns the minimum version of all entries in the map, [`Version::MAX`](u64::MAX) if it has none.
   #[inline]
   fn minimum_version(&self) -> Version {
     self.as_ref().minimum_version()

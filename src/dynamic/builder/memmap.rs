@@ -206,7 +206,7 @@ impl<C: BytesComparator> Builder<C> {
     let Self { options, cmp } = self;
     let magic_version = options.magic_version();
     let path = path_builder().map_err(Either::Left)?;
-    let existed_before_open = !options.create_new() && !options.truncate() && path.exists();
+    let creates = options.create() || options.create_new() || options.truncate();
 
     #[allow(clippy::bind_instead_of_map)]
     options
@@ -220,9 +220,10 @@ impl<C: BytesComparator> Builder<C> {
           return Err(Either::Right(bad_version()));
         }
 
-        let reopen = existed_before_open
-          || rarena_allocator::offset::Allocator::allocated(&arena)
-            > rarena_allocator::offset::Allocator::data_offset(&arena);
+        // An arena that holds nothing is new, or its creation was cut off before it held a map.
+        let empty = rarena_allocator::offset::Allocator::allocated(&arena)
+          <= rarena_allocator::offset::Allocator::data_offset(&arena);
+        let reopen = !(empty && creates);
 
         T::construct(arena, options, reopen, cmp)
           .map_err(invalid_data)

@@ -368,16 +368,18 @@ mod sealed {
       reused: Pointer,
       height: u8,
     ) {
+      let size_and_height = encode_key_size_and_height(reused.size, height);
       if let Some(k) = self.separate_key.take() {
-        unlinked_node.set_key_offset(reused.offset);
-        unlinked_node.set_key_size_and_height(encode_key_size_and_height(reused.size, height));
         // SAFETY: `unlinked_node` is unpublished and `k` is privately owned.
         unsafe {
+          unlinked_node.set_key(reused.offset, size_and_height);
           arena.dealloc(k.memory_offset, k.memory_size);
         }
       } else if let Some(k_off) = self.tail_inline_key_offset.take() {
-        unlinked_node.set_key_offset(reused.offset);
-        unlinked_node.set_key_size_and_height(encode_key_size_and_height(reused.size, height));
+        // SAFETY: `unlinked_node` is unpublished.
+        unsafe {
+          unlinked_node.set_key(reused.offset, size_and_height);
+        }
         let mem_off = self.contig.memory_offset;
         let mem_end = mem_off + self.contig.memory_size;
         let tail_len = mem_end - k_off;
@@ -481,18 +483,38 @@ mod sealed {
       failure: Ordering,
     ) -> Result<(u32, u32), (u32, u32)>;
 
-    #[inline]
-    fn tombstone(&self) -> bool {
-      self.load().1 == Self::REMOVE
-    }
+    /// Puts a value in the place of `old`. Fails with what is there instead.
+    fn replace(&self, old: (u32, u32), offset: u32, size: u32) -> Result<(), (u32, u32)>;
   }
 
+  /// The links of a node on one level. Loads acquire what the store of the offset released: the
+  /// node that it leads to.
   pub trait Link {
     fn new(next_offset: u32, prev_offset: u32) -> Self;
+
+    fn next_offset(&self) -> u32;
+
+    fn prev_offset(&self) -> u32;
 
     fn store_next_offset(&self, offset: u32, ordering: Ordering);
 
     fn store_prev_offset(&self, offset: u32, ordering: Ordering);
+
+    fn cas_next_offset(
+      &self,
+      current: u32,
+      new: u32,
+      success: Ordering,
+      failure: Ordering,
+    ) -> Result<u32, u32>;
+
+    fn cas_prev_offset(
+      &self,
+      current: u32,
+      new: u32,
+      success: Ordering,
+      failure: Ordering,
+    ) -> Result<u32, u32>;
   }
 
   #[doc(hidden)]
@@ -518,188 +540,217 @@ mod sealed {
 
     fn flags() -> Flags;
 
+    fn value_pointer(&self) -> &Self::ValuePointer;
+
+    fn key_offset(&self) -> u32;
+
+    fn key_size_and_height(&self) -> u32;
+
+    fn version(&self) -> Version;
+
+    /// Lets the node refer to other key bytes. Only a node that no link leads to can change its key.
+    fn set_key(&mut self, key_offset: u32, key_size_and_height: u32);
+
     #[inline]
     fn size(max_height: u8) -> usize {
       mem::size_of::<Self>() + (max_height as usize) * mem::size_of::<Self::Link>()
     }
   }
 
+  /// Points to a node: its offset, which is what the links hold, and its address.
+  ///
+  /// Whoever makes one vouches for the node: it was written before, and the arena outlives every
+  /// use of the pointer. The methods build on that. `unsafe` are those that need more.
   pub trait NodePointer: Copy + core::fmt::Debug {
     type Node: Node;
 
-    const NULL: Self;
-
-    fn new(offset: u32, ptr: NonNull<u8>) -> Self;
-
-    #[inline]
-    fn is_null(&self) -> bool {
-      self.offset() == 0
-    }
+    /// # Safety
+    /// `ptr` is the address of `offset` in an arena, derived from the arena's own pointer, and a
+    /// node was written there.
+    unsafe fn new(offset: u32, ptr: NonNull<u8>) -> Self;
 
     fn offset(&self) -> u32;
 
+    fn as_ptr(&self) -> NonNull<Self::Node>;
+
     #[inline]
-    unsafe fn tower<A: Sealed>(&self, arena: &A, idx: usize) -> &<Self::Node as Node>::Link {
-      let tower_ptr_offset = self.offset() as usize
-        + mem::size_of::<Self::Node>()
-        + idx * mem::size_of::<<Self::Node as Node>::Link>();
-      let tower_ptr = arena.get_pointer(tower_ptr_offset);
-      &*tower_ptr.cast()
+    fn node(&self) -> &Self::Node {
+      // SAFETY: The node was written, and none of its fields but the atomic value changes any more
+      // once a link leads to it.
+      unsafe { self.as_ptr().as_ref() }
+    }
+
+    /// # Safety
+    /// The tower of the node is higher than `level`.
+    #[inline]
+    unsafe fn link(&self, level: usize) -> &<Self::Node as Node>::Link {
+      // The tower begins where the node ends: the alignment of a link divides that of a node.
+      self
+        .as_ptr()
+        .add(1)
+        .cast::<<Self::Node as Node>::Link>()
+        .add(level)
+        .as_ref()
     }
 
     #[inline]
-    unsafe fn write_tower<A: Sealed>(
-      &self,
-      arena: &A,
-      idx: usize,
-      prev_offset: u32,
-      next_offset: u32,
-    ) {
-      // Tower slots are pre-initialized to `Link::new(0, 0)` before publication, so link
-      // updates go strictly through interior-mutable `&Link` stores.
-      let link = self.tower(arena, idx);
-      link.store_prev_offset(prev_offset, Ordering::Relaxed);
-      link.store_next_offset(next_offset, Ordering::Relaxed);
-    }
-
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
-    /// - The caller must ensure that the offset is less than the capacity of the arena and larger than 0.
-    unsafe fn next_offset<A: Sealed>(&self, arena: &A, idx: usize) -> u32;
-
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
-    /// - The caller must ensure that the offset is less than the capacity of the arena and larger than 0.
-    unsafe fn prev_offset<A: Sealed>(&self, arena: &A, idx: usize) -> u32;
-
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
-    /// - The caller must ensure that the offset is less than the capacity of the arena and larger than 0.
-    unsafe fn cas_prev_offset<A: Sealed>(
-      &self,
-      arena: &A,
-      idx: usize,
-      current: u32,
-      new: u32,
-      success: Ordering,
-      failure: Ordering,
-    ) -> Result<u32, u32>;
-
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
-    /// - The caller must ensure that the offset is less than the capacity of the arena and larger than 0.
-    unsafe fn cas_next_offset<A: Sealed>(
-      &self,
-      arena: &A,
-      idx: usize,
-      current: u32,
-      new: u32,
-      success: Ordering,
-      failure: Ordering,
-    ) -> Result<u32, u32>;
-
-    fn value_pointer(&self) -> &<Self::Node as Node>::ValuePointer;
-
-    #[inline]
-    fn update_value<A: Allocator>(&self, arena: &A, offset: u32, value_size: u32) {
-      let (_, old_len) = NodePointer::value_pointer(self).swap(offset, value_size);
-      if old_len != <Self::Node as Node>::ValuePointer::REMOVE && old_len != 0 {
-        arena.increase_discarded(old_len);
-      }
+    fn version(&self) -> Version {
+      self.node().version()
     }
 
     #[inline]
-    fn clear_value<A: super::Allocator>(
-      &self,
-      arena: &A,
-      success: Ordering,
-      failure: Ordering,
-    ) -> Result<(), (u32, u32)> {
-      NodePointer::value_pointer(self)
-        .compare_remove(success, failure)
-        .map(|(_, old_len)| {
-          if old_len != REMOVE && old_len != 0 {
-            arena.increase_discarded(old_len);
-          }
-        })
+    fn key_offset(&self) -> u32 {
+      self.node().key_offset()
     }
 
     #[inline]
-    fn tombstone(&self) -> bool {
-      self.value_pointer().tombstone()
+    fn key_size_and_height(&self) -> u32 {
+      self.node().key_size_and_height()
     }
-
-    fn set_key_size_and_height(&self, key_size_and_height: u32);
-
-    fn set_key_offset(&self, key_offset: u32);
-
-    fn key_size_and_height(&self) -> u32;
-
-    fn key_offset(&self) -> u32;
-
-    fn version(&self) -> Version;
 
     #[inline]
     fn key_size(&self) -> u32 {
       decode_key_size_and_height(self.key_size_and_height()).0
     }
 
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
+    /// # Safety
+    /// No link leads to the node yet.
     #[inline]
-    unsafe fn get_key<'a, 'b: 'a, A: Allocator>(&'a self, arena: &'b A) -> &'b [u8] {
+    unsafe fn set_key(&self, key_offset: u32, key_size_and_height: u32) {
+      self
+        .as_ptr()
+        .as_mut()
+        .set_key(key_offset, key_size_and_height);
+    }
+
+    /// # Safety
+    /// The node lies in `arena`.
+    #[inline]
+    unsafe fn get_key<'a, A: Allocator>(&self, arena: &'a A) -> &'a [u8] {
       arena.get_bytes(self.key_offset() as usize, self.key_size() as usize)
     }
 
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
+    /// Where the value lies now. The bytes that it names can be read: the load acquires them.
     #[inline]
-    unsafe fn get_value_by_value_offset<'a, 'b: 'a, A: Allocator>(
-      &'a self,
-      arena: &'b A,
-      offset: u32,
-      len: u32,
-    ) -> Option<&'b [u8]> {
-      if len == <<Self::Node as Node>::ValuePointer as ValuePointer>::REMOVE {
-        return None;
-      }
-
-      Some(arena.get_bytes(offset as usize, len as usize))
-    }
-
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
-    #[inline]
-    unsafe fn get_value_with_pointer<'a, 'b: 'a, A: Allocator>(
-      &'a self,
-      arena: &'b A,
-    ) -> (Option<&'b [u8]>, ValuePointerType) {
-      let (offset, len) = self.value_pointer().load();
-      if len == <<Self::Node as Node>::ValuePointer as ValuePointer>::REMOVE {
-        return (None, ValuePointerType::new(offset, len));
-      }
-
-      (
-        Some(arena.get_bytes(offset as usize, len as usize)),
-        ValuePointerType::new(offset, len),
-      )
-    }
-
-    /// ## Safety
-    ///
-    /// - The caller must ensure that the node is allocated by the arena.
-    #[inline]
-    unsafe fn get_value_pointer<A: Allocator>(&self) -> ValuePointerType {
-      let (offset, len) = self.value_pointer().load();
+    fn get_value_pointer(&self) -> ValuePointerType {
+      let (offset, len) = self.node().value_pointer().load();
       ValuePointerType::new(offset, len)
     }
+
+    /// Lets the node refer to another value, and returns the one that it had.
+    #[inline]
+    fn update_value<A: Allocator>(
+      &self,
+      arena: &A,
+      offset: u32,
+      value_size: u32,
+    ) -> ValuePointerType {
+      let (old_offset, old_len) = self.node().value_pointer().swap(offset, value_size);
+      if old_len != REMOVE && old_len != 0 {
+        arena.increase_discarded(old_len);
+      }
+      ValuePointerType::new(old_offset, old_len)
+    }
+
+    /// Gives a removed entry a value. `removed` is what it had when it was found. Fails with the value
+    /// that another thread has given it meanwhile.
+    #[inline]
+    fn insert_value(
+      &self,
+      removed: ValuePointerType,
+      offset: u32,
+      value_size: u32,
+    ) -> Result<(), ValuePointerType> {
+      self
+        .node()
+        .value_pointer()
+        .replace(
+          (removed.value_offset, removed.value_len),
+          offset,
+          value_size,
+        )
+        .map_err(|(offset, len)| ValuePointerType::new(offset, len))
+    }
+
+    /// Marks the entry as removed. Fails with the value that another thread has given it meanwhile.
+    #[inline]
+    fn clear_value<A: Allocator>(
+      &self,
+      arena: &A,
+      success: Ordering,
+      failure: Ordering,
+    ) -> Result<(), ValuePointerType> {
+      match self.node().value_pointer().compare_remove(success, failure) {
+        Ok((_, old_len)) => {
+          if old_len != REMOVE && old_len != 0 {
+            arena.increase_discarded(old_len);
+          }
+          Ok(())
+        }
+        Err((offset, len)) => Err(ValuePointerType::new(offset, len)),
+      }
+    }
+  }
+
+  /// The [`NodePointer`] of every kind of node.
+  pub struct NodePtr<N> {
+    offset: u32,
+    ptr: NonNull<N>,
+  }
+
+  impl<N> Clone for NodePtr<N> {
+    #[inline]
+    fn clone(&self) -> Self {
+      *self
+    }
+  }
+
+  impl<N> Copy for NodePtr<N> {}
+
+  impl<N> core::fmt::Debug for NodePtr<N> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.debug_struct("NodePtr")
+        .field("offset", &self.offset)
+        .field("ptr", &self.ptr)
+        .finish()
+    }
+  }
+
+  impl<N: Node> NodePointer for NodePtr<N> {
+    type Node = N;
+
+    #[inline]
+    unsafe fn new(offset: u32, ptr: NonNull<u8>) -> Self {
+      Self {
+        offset,
+        ptr: ptr.cast(),
+      }
+    }
+
+    #[inline]
+    fn offset(&self) -> u32 {
+      self.offset
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> NonNull<N> {
+      self.ptr
+    }
+  }
+
+  /// Returns the bytes of the value at `pointer`, `None` for a removed entry.
+  ///
+  /// # Safety
+  /// `pointer` was loaded from a node in `arena`.
+  #[inline]
+  pub(crate) unsafe fn value_bytes<A: Allocator>(
+    arena: &A,
+    pointer: ValuePointerType,
+  ) -> Option<&[u8]> {
+    if pointer.value_len == REMOVE {
+      return None;
+    }
+    Some(arena.get_bytes(pointer.value_offset as usize, pointer.value_len as usize))
   }
 
   pub trait Meta: core::fmt::Debug {
@@ -853,6 +904,16 @@ mod sealed {
     }
 
     fn new(arena: Self::Allocator, opts: Options) -> Self;
+
+    /// Points to the node at `offset`.
+    ///
+    /// # Safety
+    /// A node was written at `offset`.
+    #[inline]
+    unsafe fn node_at(&self, offset: u32) -> <Self::Node as Node>::Pointer {
+      let ptr = self.arena().raw_mut_ptr().add(offset as usize);
+      NodePointer::new(offset, NonNull::new_unchecked(ptr))
+    }
 
     #[inline]
     unsafe fn encode_key_part<'a, E, F>(
@@ -1117,14 +1178,8 @@ mod sealed {
         let published = res
           .commit_trim_last(actual_val_len)
           .map_err(|e| Among::Right(e.into()))?;
-        let ptr = unsafe {
-          NonNull::new_unchecked(
-            self
-              .arena()
-              .raw_mut_ptr()
-              .add(published.base_offset() as usize),
-          )
-        };
+        // SAFETY: The node was written before the reservation was committed.
+        let node = unsafe { self.node_at(published.base_offset()) };
         let deallocator = Deallocator {
           contig: OwnedSpan {
             memory_offset: published.memory_offset(),
@@ -1136,7 +1191,7 @@ mod sealed {
           inline_value: (actual_val_len > 0).then_some((val_part_offset, actual_val_len)),
         };
 
-        Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
+        Ok((node, deallocator))
       } else if key_cap > 0 {
         let (layout, _) = layout
           .push_bytes(key_cap)
@@ -1178,14 +1233,8 @@ mod sealed {
         let published = res
           .commit_trim_last(actual_key_len)
           .map_err(|e| Among::Right(e.into()))?;
-        let ptr = unsafe {
-          NonNull::new_unchecked(
-            self
-              .arena()
-              .raw_mut_ptr()
-              .add(published.base_offset() as usize),
-          )
-        };
+        // SAFETY: The node was written before the reservation was committed.
+        let node = unsafe { self.node_at(published.base_offset()) };
         let deallocator = Deallocator {
           contig: OwnedSpan {
             memory_offset: published.memory_offset(),
@@ -1197,7 +1246,7 @@ mod sealed {
           inline_value: None,
         };
 
-        Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
+        Ok((node, deallocator))
       } else {
         let mut res = src
           .alloc_contiguous(&layout)
@@ -1226,14 +1275,8 @@ mod sealed {
           ));
 
         let published = res.commit();
-        let ptr = unsafe {
-          NonNull::new_unchecked(
-            self
-              .arena()
-              .raw_mut_ptr()
-              .add(published.base_offset() as usize),
-          )
-        };
+        // SAFETY: The node was written before the reservation was committed.
+        let node = unsafe { self.node_at(published.base_offset()) };
         let deallocator = Deallocator {
           contig: OwnedSpan {
             memory_offset: published.memory_offset(),
@@ -1245,7 +1288,7 @@ mod sealed {
           inline_value: None,
         };
 
-        Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
+        Ok((node, deallocator))
       }
     }
 
@@ -1349,14 +1392,8 @@ mod sealed {
       let separate_key = vacant_key
         .as_mut()
         .and_then(VacantKeyGuard::disarm_into_separate_key);
-      let ptr = unsafe {
-        NonNull::new_unchecked(
-          self
-            .arena()
-            .raw_mut_ptr()
-            .add(published.base_offset() as usize),
-        )
-      };
+      // SAFETY: The node was written before the reservation was committed.
+      let node = unsafe { self.node_at(published.base_offset()) };
       let deallocator = Deallocator {
         contig: OwnedSpan {
           memory_offset: published.memory_offset(),
@@ -1368,7 +1405,7 @@ mod sealed {
         inline_value: (actual_val_len > 0).then_some((val_part_offset, actual_val_len)),
       };
 
-      Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
+      Ok((node, deallocator))
     }
 
     /// Allocates `[Node | Tower | Key]` (or `[Node | Tower]` when `key_cap == 0`) for a tombstone
@@ -1468,14 +1505,8 @@ mod sealed {
         (res.commit(), 0, None)
       };
 
-      let ptr = unsafe {
-        NonNull::new_unchecked(
-          self
-            .arena()
-            .raw_mut_ptr()
-            .add(published.base_offset() as usize),
-        )
-      };
+      // SAFETY: The node was written before the reservation was committed.
+      let node = unsafe { self.node_at(published.base_offset()) };
       let deallocator = Deallocator {
         contig: OwnedSpan {
           memory_offset: published.memory_offset(),
@@ -1487,7 +1518,7 @@ mod sealed {
         inline_value: None,
       };
 
-      Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
+      Ok((node, deallocator))
     }
 
     /// Allocates `[Node | Tower]` for a tombstone referencing an external key (`Key::RemovePointer`
@@ -1530,14 +1561,8 @@ mod sealed {
       let separate_key = vacant_key
         .as_mut()
         .and_then(VacantKeyGuard::disarm_into_separate_key);
-      let ptr = unsafe {
-        NonNull::new_unchecked(
-          self
-            .arena()
-            .raw_mut_ptr()
-            .add(published.base_offset() as usize),
-        )
-      };
+      // SAFETY: The node was written before the reservation was committed.
+      let node = unsafe { self.node_at(published.base_offset()) };
       let deallocator = Deallocator {
         contig: OwnedSpan {
           memory_offset: published.memory_offset(),
@@ -1549,7 +1574,7 @@ mod sealed {
         inline_value: None,
       };
 
-      Ok((NodePointer::new(published.base_offset(), ptr), deallocator))
+      Ok((node, deallocator))
     }
 
     fn allocate_full_node(&self, max_height: u8) -> Result<<Self::Node as Node>::Pointer, Error> {
@@ -1575,47 +1600,52 @@ mod sealed {
           ptr::write_bytes(self.raw_mut_ptr().add(mem_off), 0, base_off - mem_off);
         }
       }
-      let ptr = unsafe { NonNull::new_unchecked(self.arena().raw_mut_ptr().add(base_off)) };
-
-      Ok(NodePointer::new(published.base_offset(), ptr))
+      // SAFETY: The node was written before the reservation was committed.
+      Ok(unsafe { self.node_at(published.base_offset()) })
     }
 
+    /// Writes a new value for `node` and returns where the old one lies.
+    ///
+    /// With `removed`, the value only takes the place of this tombstone. If another thread has put a
+    /// value there meanwhile, that one stays and is returned.
     #[inline]
     fn allocate_and_update_value<'a, E, S, VF>(
       &'a self,
       src: &mut S,
       node: &<Self::Node as Node>::Pointer,
       value_input: ValueInput<'_, VF>,
-    ) -> Result<(), Either<E, Error>>
+      removed: Option<ValuePointerType>,
+    ) -> Result<ValuePointerType, Either<E, Error>>
     where
       S: AllocSource<Self::Allocator>,
       VF: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
     {
-      match value_input {
+      // Returns what was there, and whether the new value is there now.
+      let update = |offset, len| match removed {
+        None => (node.update_value(self, offset, len), true),
+        Some(removed) => match node.insert_value(removed, offset, len) {
+          Ok(()) => (removed, true),
+          Err(current) => (current, false),
+        },
+      };
+
+      let vb = match value_input {
         ValueInput::Slice(bytes) => {
           if bytes.is_empty() {
-            node.update_value(self, node.offset(), 0);
-            return Ok(());
+            return Ok(update(node.offset(), 0).0);
           }
           let mut vb = src
             .alloc_uninit(bytes.len() as u32)
             .map_err(|e| Either::Right(e.into()))?;
           vb.put_slice(bytes)
             .expect("vacant buffer capacity matches slice length");
-          let span = vb.commit_and_trim();
-          let slack = span.memory_size() - span.len();
-          if slack > 0 {
-            self.increase_discarded(slack);
-          }
-          node.update_value(self, span.offset(), span.len());
-          Ok(())
+          vb
         }
         ValueInput::Builder { max_size, fill } => {
           if max_size == 0 {
             let mut dbutils_vb = unsafe { VacantBuffer::new(0, NonNull::dangling()) };
             let _ = fill(&mut dbutils_vb).map_err(Either::Left)?;
-            node.update_value(self, node.offset(), 0);
-            return Ok(());
+            return Ok(update(node.offset(), 0).0);
           }
           let mut vb = src
             .alloc_uninit(max_size)
@@ -1631,23 +1661,27 @@ mod sealed {
 
           if actual_len == 0 {
             drop(vb);
-            node.update_value(self, node.offset(), 0);
-            return Ok(());
+            return Ok(update(node.offset(), 0).0);
           }
 
           // SAFETY: All `max_size >= actual_len` bytes in `spare` were zero-initialized above.
           unsafe {
             vb.advance_init(actual_len);
           }
-          let span = vb.commit_and_trim();
-          let slack = span.memory_size() - span.len();
-          if slack > 0 {
-            self.increase_discarded(slack);
-          }
-          node.update_value(self, span.offset(), span.len());
-          Ok(())
+          vb
+        }
+      };
+
+      let (value, updated) = update(vb.offset(), vb.len());
+      if updated {
+        // From here on, the bytes belong to the node. Otherwise dropping `vb` gives them back.
+        let span = vb.commit_and_trim();
+        let slack = span.memory_size() - span.len();
+        if slack > 0 {
+          self.increase_discarded(slack);
         }
       }
+      Ok(value)
     }
 
     fn max_key_size(&self) -> usize;

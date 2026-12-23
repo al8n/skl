@@ -1,8 +1,6 @@
-use core::ptr::NonNull;
-
 use super::{
-  Arena, GenericAllocator, Link, Node, Ordering, UnsyncValuePointer, ValuePointer, Version,
-  VersionedMeta, WithVersion,
+  Arena, GenericAllocator, Link, UnsyncValuePointer, ValuePointer, Version, VersionedMeta,
+  WithVersion,
 };
 use crate::{internal::Flags, MIN_VERSION};
 
@@ -19,19 +17,8 @@ node!(
       type Link = Link;
 
       type ValuePointer = UnsyncValuePointer;
-      type Pointer = NodePointer;
 
       impl WithVersion for VersionedNode {}
-
-      node_pointer!(VersionedNode {
-        version = MIN_VERSION;
-
-        {
-          fn version(&self) -> Version {
-            { self.version }
-          }
-        }
-      });
     }
   }
 );

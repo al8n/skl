@@ -9,15 +9,8 @@ node!(
       type Link = Link;
 
       type ValuePointer = UnsyncValuePointer;
-      type Pointer = NodePointer<T>;
 
       impl WithoutVersion for RawNode {}
-
-      node_pointer!(RawNode {{
-        fn version(&self) -> Version {
-          MIN_VERSION
-        }
-      }});
     }
   }
 );

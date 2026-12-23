@@ -23,6 +23,10 @@ on:
   workflow_dispatch:
   schedule: [cron: "0 1 */7 * *"]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
@@ -253,53 +257,20 @@ jobs:
           valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite,indirect --track-origins=yes --show-leak-kinds=all ./debug/test-mmap-anon
         working-directory: integration
   
-  miri-tb:
-    name: miri-tb-${{ matrix.target }}-${{ matrix.cfg }}
+  # Stacked and Tree Borrows on three targets. Every job runs a share of all tests, on all its cores.
+  miri:
+    name: miri-${{ matrix.model }}-${{ matrix.target }}-${{ matrix.part }}
     strategy:
+      fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          # - macos-latest
+        model: [sb, tb]
         target:
           - x86_64-unknown-linux-gnu
           - i686-unknown-linux-gnu
           - powerpc64-unknown-linux-gnu
-          - x86_64-apple-darwin
-          - aarch64-apple-darwin
-        cfg:
-          - generic_unsync_map
-          - generic_unsync_versioned
-          - generic_sync_map
-          - generic_sync_versioned
-          - generic_sync_map_concurrent
-          - generic_sync_multiple_version_concurrent
-          - generic_sync_map_concurrent_with_optimistic_freelist
-          - generic_sync_multiple_version_concurrent_with_optimistic_freelist
-          - generic_sync_map_concurrent_with_pessimistic_freelist
-          - generic_sync_multiple_version_concurrent_with_pessimistic_freelist
-          - dynamic_unsync_map
-          - dynamic_unsync_versioned
-          - dynamic_sync_map
-          - dynamic_sync_versioned
-          - dynamic_sync_map_concurrent
-          - dynamic_sync_multiple_version_concurrent
-          - dynamic_sync_map_concurrent_with_optimistic_freelist
-          - dynamic_sync_multiple_version_concurrent_with_optimistic_freelist
-          - dynamic_sync_map_concurrent_with_pessimistic_freelist
-          - dynamic_sync_multiple_version_concurrent_with_pessimistic_freelist
-        # Exclude invalid combinations
-        exclude:
-          - os: ubuntu-latest
-            target: x86_64-apple-darwin
-          - os: ubuntu-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: i686-unknown-linux-gnu
-          - os: macos-latest
-            target: powerpc64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
+        part: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Cache cargo build and registry
@@ -313,71 +284,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-miri-
       - name: Miri
-        run: |
-          bash ci/miri_tb.sh ${{ matrix.target }} ${{ matrix.cfg }}
-
-  miri-sb:
-    name: miri-sb-${{ matrix.target }}-${{ matrix.cfg }}
-    strategy:
-      matrix:
-        os:
-          - ubuntu-latest
-          # - macos-latest
-        target:
-          - x86_64-unknown-linux-gnu
-          - i686-unknown-linux-gnu
-          - powerpc64-unknown-linux-gnu
-          - x86_64-apple-darwin
-          - aarch64-apple-darwin
-        cfg:
-          - generic_unsync_map
-          - generic_unsync_versioned
-          - generic_sync_map
-          - generic_sync_versioned
-          - generic_sync_map_concurrent
-          - generic_sync_multiple_version_concurrent
-          - generic_sync_map_concurrent_with_optimistic_freelist
-          - generic_sync_multiple_version_concurrent_with_optimistic_freelist
-          - generic_sync_map_concurrent_with_pessimistic_freelist
-          - generic_sync_multiple_version_concurrent_with_pessimistic_freelist
-          - dynamic_unsync_map
-          - dynamic_unsync_versioned
-          - dynamic_sync_map
-          - dynamic_sync_versioned
-          - dynamic_sync_map_concurrent
-          - dynamic_sync_multiple_version_concurrent
-          - dynamic_sync_map_concurrent_with_optimistic_freelist
-          - dynamic_sync_multiple_version_concurrent_with_optimistic_freelist
-          - dynamic_sync_map_concurrent_with_pessimistic_freelist
-          - dynamic_sync_multiple_version_concurrent_with_pessimistic_freelist
-        # Exclude invalid combinations
-        exclude:
-          - os: ubuntu-latest
-            target: x86_64-apple-darwin
-          - os: ubuntu-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: i686-unknown-linux-gnu
-          - os: macos-latest
-            target: powerpc64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Cache cargo build and registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-miri-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-miri-
-      - name: Miri
-        run: |
-          bash ci/miri_sb.sh ${{ matrix.target }} ${{ matrix.cfg }}
+        run: ci/miri.sh ${{ matrix.model }} ${{ matrix.target }} ${{ matrix.part }} 2
 
   docs:
     name: docs

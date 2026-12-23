@@ -1,10 +1,10 @@
 //! A log record and a filter.
 
-use keyway::{Checksum, Crc32c, Entry, Invalid, Key, Kind, Out, Stored, Trailer, Value, fill};
+use keyway::{Checksum, Crc32c, Entry, Invalid, Key, Kind, Out, Stamp, Stored, Value, fill};
 use users::{filter::Filter, log};
 
 fn key(bytes: &[u8], seq: u64, kind: Kind) -> Key<'_> {
-  Key::new(bytes, Trailer::new(seq, kind).unwrap())
+  Key::new(bytes, Stamp::new(seq, kind).unwrap())
 }
 
 fn append<V: Stored + ?Sized, C: Checksum>(
@@ -36,7 +36,7 @@ fn records_come_back() -> Result<(), Invalid> {
   assert_eq!(u64::decode(second.bytes()), Ok(7));
   let (third, rest) = log::read(&Crc32c, rest).unwrap();
   assert_eq!(
-    (third.key().trailer().seq(), third.value()),
+    (third.key().stamp().seq(), third.value()),
     (3, Some(Value::Delete))
   );
   assert!(rest.is_empty() && log::read(&Crc32c, rest).is_none());
@@ -124,19 +124,38 @@ fn a_filter_knows_what_it_was_given() {
 }
 
 #[test]
-fn a_trailer_is_one_word() {
-  assert_eq!(size_of::<Trailer>(), 8);
-  let trailer = Trailer::new(Trailer::MAX_SEQ, Kind::Pointer).unwrap();
+fn a_stamp_is_one_word() {
+  assert_eq!(size_of::<Stamp>(), 8);
+  let stamp = Stamp::new(Stamp::MAX_SEQ, Kind::Pointer).unwrap();
   assert_eq!(
-    (trailer.seq(), trailer.kind()),
-    (Trailer::MAX_SEQ, Some(Kind::Pointer))
+    (stamp.seq(), stamp.kind()),
+    (Stamp::MAX_SEQ, Some(Kind::Pointer))
   );
-  assert_eq!(Trailer::new(Trailer::MAX_SEQ + 1, Kind::Set), None);
-  assert!(Trailer::as_of(5) > Trailer::new(5, Kind::Pointer).unwrap());
-  assert!(Trailer::as_of(5) < Trailer::new(6, Kind::Delete).unwrap());
-  assert_eq!(Trailer::as_of(Trailer::MAX_SEQ), Trailer::NEWEST);
-  let newer = Entry::new(Key::new(b"k", Trailer::from_bits(0x0177)), b"?");
+  assert_eq!(Stamp::new(Stamp::MAX_SEQ + 1, Kind::Set), None);
+  assert!(Stamp::as_of(5) > Stamp::new(5, Kind::Pointer).unwrap());
+  assert!(Stamp::as_of(5) < Stamp::new(6, Kind::Delete).unwrap());
+  assert_eq!(Stamp::as_of(Stamp::MAX_SEQ), Stamp::NEWEST);
+  let newer = Entry::new(Key::new(b"k", Stamp::from_bits(0x0177)), b"?");
   assert_eq!(newer.value(), None);
+}
+
+/// The numbers stand in files, so none of them ever changes.
+#[test]
+fn every_kind_has_its_number() {
+  let kinds = [
+    (0, Kind::Delete, Value::Delete),
+    (1, Kind::Set, Value::Set(b"x")),
+    (2, Kind::Pointer, Value::Pointer(b"x")),
+    (3, Kind::DeleteRange, Value::DeleteRange(b"x")),
+    (7, Kind::DeleteSized, Value::DeleteSized(b"x")),
+  ];
+  for (number, kind, value) in kinds {
+    assert_eq!((Kind::from_u8(number), kind as u8), (Some(kind), number));
+    let entry = Entry::new(Key::new(b"k", Stamp::new(9, kind).unwrap()), b"x");
+    assert_eq!((entry.value(), value.kind()), (Some(value), kind));
+    assert_eq!(kind.is_delete(), number == 0 || number == 7);
+  }
+  assert_eq!((0..=u8::MAX).filter_map(Kind::from_u8).count(), kinds.len());
 }
 
 /// What skl does with a summary of 64 bits: its links have room for 32.

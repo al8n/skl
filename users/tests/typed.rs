@@ -1,7 +1,7 @@
 //! What goes into a typed map, and what comes out.
 
 use keyway::{Ascend, Descend, Invalid, Natural, Out, Stored, check};
-use users::memory::Map;
+use users::memory::{By, Map};
 
 /// A person, by number and name: what a user of the crates writes for a key of two parts.
 struct Person;
@@ -129,7 +129,7 @@ impl Stored for Little {
 #[test]
 fn natural_is_for_types_without_an_order_of_their_bytes() -> Result<(), Invalid> {
   assert!(check::ordered::<Little>(&[1, 256]).is_ok());
-  let mut map = Map::<Little, u8, _>::new(Natural::<Little>::new("little"));
+  let mut map = Map::<Little, u8, _>::new(By(Natural));
   for number in [256, 1, 2, 511] {
     map.insert(number, 0)?;
   }

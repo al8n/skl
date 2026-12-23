@@ -2,7 +2,73 @@
 //!
 //! Each function returns the first rule that is broken.
 
-use crate::{Direction, Invalid, Order, Stored, with_bytes};
+use crate::{Comparator, Direction, Equivalentor, Invalid, Order, Stored, with_bytes};
+
+/// Holds a comparator against its contract, for every two and every three of `keys`.
+///
+/// Give it keys that are equivalent and not the same.
+pub fn comparator<K, C>(comparator: &C, keys: &[K]) -> Result<(), &'static str>
+where
+  K: Copy,
+  C: Comparator<K>,
+{
+  for &a in keys {
+    for &b in keys {
+      let side = comparator.compare(a, b);
+      if comparator.compare(b, a) != side.reverse() {
+        return Err("two keys stand on the same side of each other");
+      }
+      let same = comparator.equivalent(a, b);
+      if side.is_eq() && !same {
+        return Err("two keys are equal and not equivalent");
+      }
+      if comparator.equivalent(b, a) != same {
+        return Err("a key is equivalent to one that is not equivalent to it");
+      }
+      for &c in keys {
+        if side.is_gt() || comparator.compare(b, c).is_gt() {
+          continue;
+        }
+        // `b` stands between the two others.
+        if comparator.compare(a, c).is_gt() {
+          return Err("three keys go round in a circle");
+        }
+        if comparator.equivalent(a, c) != (same && comparator.equivalent(b, c)) {
+          return Err("keys that are equivalent do not stand side by side");
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Holds a comparator against its contract for things that are no keys, for every one of `queries` and
+/// every three of `keys`.
+pub fn query<K, Q, C>(comparator: &C, keys: &[K], queries: &[Q]) -> Result<(), &'static str>
+where
+  K: Copy,
+  Q: Copy,
+  C: Comparator<K> + Comparator<K, Q>,
+{
+  let in_front = |a: K, b: K| Comparator::<K, K>::compare(comparator, a, b).is_le();
+  let side = |key: K, query: Q| Comparator::<K, Q>::compare(comparator, key, query);
+  let same = |key: K, query: Q| Equivalentor::<K, Q>::equivalent(comparator, key, query);
+  for &query in queries {
+    for &a in keys {
+      for &b in keys.iter().filter(|b| in_front(a, **b)) {
+        if side(a, query) > side(b, query) {
+          return Err("a key in front of another stands behind it for a query");
+        }
+        let between = |c: &&K| in_front(a, **c) && in_front(**c, b);
+        if same(a, query) && same(b, query) && !keys.iter().filter(between).all(|c| same(*c, query))
+        {
+          return Err("what a query looks for does not stand side by side");
+        }
+      }
+    }
+  }
+  Ok(())
+}
 
 /// Holds an order against its contract, for every two and every three of `keys`.
 ///
@@ -11,14 +77,12 @@ pub fn order<O: Order>(order: &O, keys: &[&[u8]]) -> Result<(), &'static str> {
   if !(1..=255).contains(&order.name().len()) {
     return Err("its name has not 1 to 255 bytes");
   }
+  comparator(order, keys)?;
   for &a in keys {
     for &b in keys {
       let side = order.compare(a, b);
-      if order.compare(b, a) != side.reverse() {
-        return Err("two keys stand on the same side of each other");
-      }
-      if side.is_eq() != (a == b) {
-        return Err("only keys with the same bytes are equal");
+      if side.is_eq() != (a == b) || order.equivalent(a, b) != (a == b) {
+        return Err("two keys are the same, and their bytes are not");
       }
       match O::BYTES {
         Some(Direction::Up) if side != a.cmp(b) => return Err("it is not the order of the bytes"),
@@ -35,13 +99,6 @@ pub fn order<O: Order>(order: &O, keys: &[&[u8]]) -> Result<(), &'static str> {
         if order.compare(a, separator).is_ge() || order.compare(separator, b).is_gt() {
           return Err("the separator does not part the keys");
         }
-      }
-      if side.is_le()
-        && keys
-          .iter()
-          .any(|c| order.compare(b, c).is_le() && order.compare(a, c).is_gt())
-      {
-        return Err("three keys go round in a circle");
       }
     }
   }
@@ -115,20 +172,20 @@ where
 {
   use std::vec::Vec;
 
-  use crate::{Entry, Key, Trailer};
+  use crate::{Entry, Key, Stamp};
 
-  type Row = (Vec<u8>, Trailer, Vec<u8>);
+  type Row = (Vec<u8>, Stamp, Vec<u8>);
 
   const FAILED: &str = "it fails";
 
   let row = |entry: Entry<'_>| -> Row {
     let key = entry.key();
-    (key.bytes().to_vec(), key.trailer(), entry.bytes().to_vec())
+    (key.bytes().to_vec(), key.stamp(), entry.bytes().to_vec())
   };
   let stands_on = |cursor: &C, row: Option<&Row>| -> bool {
     let entry = cursor.entry();
-    entry.map(|entry| (entry.key().bytes(), entry.key().trailer(), entry.bytes()))
-      == row.map(|(key, trailer, bytes)| (key.as_slice(), *trailer, bytes.as_slice()))
+    entry.map(|entry| (entry.key().bytes(), entry.key().stamp(), entry.bytes()))
+      == row.map(|(key, stamp, bytes)| (key.as_slice(), *stamp, bytes.as_slice()))
   };
 
   let mut rows = Vec::new();
@@ -212,7 +269,7 @@ where
   C: crate::Cursor,
   O: Order,
 {
-  use crate::{Key, Stop, Trailer};
+  use crate::{Key, Stamp, Stop};
 
   // Numbers that look random and are the same each time.
   let mut state = 1_u64;
@@ -228,12 +285,12 @@ where
     let Some(row) = rows.get(below(rows.len())) else {
       return Ok(());
     };
-    let trailer = if below(2) == 0 {
-      row.key().trailer()
+    let stamp = if below(2) == 0 {
+      row.key().stamp()
     } else {
-      Trailer::as_of(below(1 << 20) as u64)
+      Stamp::as_of(below(1 << 20) as u64)
     };
-    let key = Key::new(row.key().bytes(), trailer);
+    let key = Key::new(row.key().bytes(), stamp);
     let place = rows.partition_point(|row| row.key().compare(&key, order).is_lt());
     let (to, if_it_fails) = match call {
       0 => (1, 0),
@@ -293,8 +350,13 @@ where
 mod tests {
   use std::vec::Vec;
 
-  use super::{order, ordered, stored};
-  use crate::{Ascend, Descend, Direction, Invalid, Natural, Order, Out, Stored};
+  use core::cmp::Ordering;
+  use std::sync::Arc;
+
+  use super::{comparator, order, ordered, query, stored};
+  use crate::{
+    Ascend, Comparator, Descend, Direction, Equivalentor, Invalid, Natural, Order, Out, Stored,
+  };
 
   fn strange_keys() -> Vec<Vec<u8>> {
     let letters: [&[u8]; 5] = [b"", b"\0", b"a", b"b", b"\xff"];
@@ -327,8 +389,100 @@ mod tests {
     assert_eq!(holds(&Ascend), Ok(()));
     assert_eq!(holds(&Descend), Ok(()));
     assert_eq!(holds(&&Descend), Ok(()));
-    assert_eq!(holds(&Natural::<str>::new("names")), Ok(()));
-    assert_eq!(holds(&Natural::<u8>::new("bytes")), Ok(()));
+    let pairs = [(2, "a"), (1, "b"), (1, ""), (3, "a")];
+    assert_eq!(comparator(&Natural, &pairs), Ok(()));
+  }
+
+  #[test]
+  fn a_comparator_can_be_chosen_while_the_program_runs() {
+    type Chosen = Arc<dyn for<'a> Comparator<&'a [u8]> + Send + Sync>;
+
+    let keys: [&[u8]; 3] = [b"a", b"ab", b""];
+    let [up, down]: [Chosen; 2] = [Arc::new(Ascend), Arc::new(Descend)];
+    for (chosen, side) in [(&up, Ordering::Less), (&down, Ordering::Greater)] {
+      assert_eq!(comparator(chosen, &keys), Ok(()));
+      assert_eq!(chosen.compare(keys[0], keys[1]), side);
+      assert!(!chosen.equivalent(keys[0], keys[1]));
+    }
+  }
+
+  /// Pairs of numbers. The first one says which key it is, but for the things that `WHAT` names.
+  struct Pairs<const WHAT: u8>;
+
+  impl<const WHAT: u8> Equivalentor<(u8, u8)> for Pairs<WHAT> {
+    fn equivalent(&self, a: (u8, u8), b: (u8, u8)) -> bool {
+      match WHAT {
+        // Not even to itself.
+        1 => false,
+        // The second one does not stand side by side.
+        2 => a.1 == b.1,
+        3 => a.0 <= b.0,
+        // Neighbours, and theirs are not.
+        4 => a.0.abs_diff(b.0) <= 1,
+        _ => a.0 == b.0,
+      }
+    }
+  }
+
+  impl<const WHAT: u8> Comparator<(u8, u8)> for Pairs<WHAT> {
+    fn compare(&self, a: (u8, u8), b: (u8, u8)) -> Ordering {
+      match WHAT {
+        5 => Ordering::Less,
+        // A stone, a paper, and scissors.
+        6 if a.0 != b.0 && (a.0 + 1) % 3 == b.0 => Ordering::Less,
+        6 if a.0 != b.0 => Ordering::Greater,
+        _ => a.cmp(&b),
+      }
+    }
+  }
+
+  impl<const WHAT: u8> Equivalentor<(u8, u8), u8> for Pairs<WHAT> {
+    fn equivalent(&self, key: (u8, u8), first: u8) -> bool {
+      if WHAT == 7 {
+        key.1 == first
+      } else {
+        key.0 == first
+      }
+    }
+  }
+
+  impl<const WHAT: u8> Comparator<(u8, u8), u8> for Pairs<WHAT> {
+    fn compare(&self, key: (u8, u8), first: u8) -> Ordering {
+      if WHAT == 8 {
+        first.cmp(&key.0)
+      } else {
+        key.0.cmp(&first)
+      }
+    }
+  }
+
+  #[test]
+  fn an_equality_can_be_coarser_than_the_order() {
+    let keys = [(1, 1), (0, 1), (2, 0), (1, 0), (0, 0), (2, 1), (1, 1)];
+    assert_eq!(comparator(&Pairs::<0>, &keys), Ok(()));
+    assert_eq!(query(&Pairs::<0>, &keys, &[0_u8, 1, 2, 3]), Ok(()));
+
+    let wrong = [
+      comparator(&Pairs::<1>, &keys),
+      comparator(&Pairs::<2>, &keys),
+      comparator(&Pairs::<3>, &keys),
+      comparator(&Pairs::<4>, &keys),
+      comparator(&Pairs::<5>, &keys),
+      comparator(&Pairs::<6>, &keys),
+      query(&Pairs::<7>, &keys, &[0_u8, 1]),
+      query(&Pairs::<8>, &keys, &[0_u8, 1]),
+    ];
+    let found = [
+      "two keys are equal and not equivalent",
+      "keys that are equivalent do not stand side by side",
+      "a key is equivalent to one that is not equivalent to it",
+      "keys that are equivalent do not stand side by side",
+      "two keys stand on the same side of each other",
+      "three keys go round in a circle",
+      "what a query looks for does not stand side by side",
+      "a key in front of another stands behind it for a query",
+    ];
+    assert_eq!(wrong.map(Result::unwrap_err), found);
   }
 
   #[test]
@@ -343,21 +497,40 @@ mod tests {
     assert_eq!(down("abcd", "abc"), b"abc");
   }
 
-  /// Does not tell apart the case of letters, and says so in the wrong place.
+  /// Does not tell apart the case of letters. That makes a comparator, but no order.
   struct NoCase;
+
+  impl Equivalentor<&[u8]> for NoCase {
+    fn equivalent(&self, a: &[u8], b: &[u8]) -> bool {
+      a.eq_ignore_ascii_case(b)
+    }
+  }
+
+  impl Comparator<&[u8]> for NoCase {
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+      a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+    }
+  }
 
   impl Order for NoCase {
     fn name(&self) -> &str {
       "no case"
     }
-
-    fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
-      let lower = |key: &[u8]| key.to_ascii_lowercase();
-      lower(a).cmp(&lower(b))
-    }
   }
 
   struct Wrong<const WHAT: u8>;
+
+  impl<const WHAT: u8> Equivalentor<&[u8]> for Wrong<WHAT> {
+    fn equivalent(&self, a: &[u8], b: &[u8]) -> bool {
+      a == b
+    }
+  }
+
+  impl<const WHAT: u8> Comparator<&[u8]> for Wrong<WHAT> {
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+      a.cmp(b)
+    }
+  }
 
   impl<const WHAT: u8> Order for Wrong<WHAT> {
     const BYTES: Option<Direction> = if WHAT == 0 {
@@ -368,10 +541,6 @@ mod tests {
 
     fn name(&self) -> &str {
       if WHAT == 1 { "" } else { "wrong" }
-    }
-
-    fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
-      a.cmp(b)
     }
 
     fn summary(&self, key: &[u8]) -> u64 {
@@ -385,9 +554,11 @@ mod tests {
 
   #[test]
   fn wrong_orders_are_found() {
+    let keys: [&[u8]; 3] = [b"AB", b"ab", b"b"];
+    assert_eq!(comparator(&NoCase, &keys), Ok(()));
     assert_eq!(
-      order(&NoCase, &[b"AB", b"ab"]),
-      Err("only keys with the same bytes are equal")
+      order(&NoCase, &keys),
+      Err("two keys are the same, and their bytes are not")
     );
     assert_eq!(
       holds(&Wrong::<0>),

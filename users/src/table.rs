@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use keyway::{Checksum, Entry, Key, Order, Stop, Trailer};
+use keyway::{Checksum, Entry, Key, Order, Stamp, Stop};
 
 /// Where a block stands: what a cursor over a table asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -26,7 +26,7 @@ pub type Cache = RefCell<HashMap<BlockId, Rc<Block>>>;
 ///
 /// ```text
 /// [entry] ... [where each entry begins: 4 each] [number of entries: 4] [checksum]
-/// entry: [length of the key: 4] [trailer: 8] [key] [value]
+/// entry: [length of the key: 4] [stamp: 8] [key] [value]
 /// ```
 #[derive(Debug)]
 pub struct Block {
@@ -66,9 +66,9 @@ impl Block {
       .get(i + 1)
       .map_or(self.entries.len(), |to| *to as usize);
     let (key_len, rest) = self.entries.get(from..to)?.split_first_chunk()?;
-    let (trailer, rest) = rest.split_first_chunk()?;
+    let (stamp, rest) = rest.split_first_chunk()?;
     let (key, value) = rest.split_at_checked(u32::from_le_bytes(*key_len) as usize)?;
-    let key = Key::new(key, Trailer::from_bits(u64::from_le_bytes(*trailer)));
+    let key = Key::new(key, Stamp::from_bits(u64::from_le_bytes(*stamp)));
     Some(Entry::new(key, value))
   }
 
@@ -98,7 +98,7 @@ pub struct Builder<O, C> {
   file: Vec<u8>,
   block: Vec<u8>,
   offsets: Vec<u32>,
-  last: Option<(Vec<u8>, Trailer)>,
+  last: Option<(Vec<u8>, Stamp)>,
 }
 
 /// How long a block gets before the next one begins.
@@ -130,7 +130,7 @@ impl<O: Order, C: Checksum> Builder<O, C> {
     let last = self
       .last
       .as_ref()
-      .map(|(bytes, trailer)| Key::new(bytes, *trailer));
+      .map(|(bytes, stamp)| Key::new(bytes, *stamp));
     if last.is_some_and(|last| last.compare(&key, &self.table.order).is_ge()) {
       return Err(OutOfOrder);
     }
@@ -138,7 +138,7 @@ impl<O: Order, C: Checksum> Builder<O, C> {
       let first = last.map_or(key, |last| separator(last, key, &self.table.order));
       let row = IndexRow {
         key: first.bytes().to_vec(),
-        trailer: first.trailer(),
+        stamp: first.stamp(),
         block: BlockId {
           table: self.table.number,
           offset: self.file.len() as u32,
@@ -149,10 +149,10 @@ impl<O: Order, C: Checksum> Builder<O, C> {
     }
     self.offsets.push(self.block.len() as u32);
     self.block.extend((key.bytes().len() as u32).to_le_bytes());
-    self.block.extend(key.trailer().to_bits().to_le_bytes());
+    self.block.extend(key.stamp().to_bits().to_le_bytes());
     self.block.extend(key.bytes());
     self.block.extend(entry.bytes());
-    self.last = Some((key.bytes().to_vec(), key.trailer()));
+    self.last = Some((key.bytes().to_vec(), key.stamp()));
     if self.block.len() >= BLOCK {
       self.finish_block();
     }
@@ -192,7 +192,7 @@ fn separator<'k, O: Order>(a: Key<'k>, b: Key<'k>, order: &O) -> Key<'k> {
     return b;
   }
   // In front of all versions of its key, so it does not stand behind `b`.
-  let short = Key::new(order.separator(a.bytes(), b.bytes()), Trailer::NEWEST);
+  let short = Key::new(order.separator(a.bytes(), b.bytes()), Stamp::NEWEST);
   // A wrong one would hide entries, and two comparisons for a block cost nothing.
   if a.compare(&short, order).is_lt() && short.compare(&b, order).is_le() {
     short
@@ -204,7 +204,7 @@ fn separator<'k, O: Order>(a: Key<'k>, b: Key<'k>, order: &O) -> Key<'k> {
 #[derive(Debug)]
 struct IndexRow {
   key: Vec<u8>,
-  trailer: Trailer,
+  stamp: Stamp,
   block: BlockId,
 }
 
@@ -237,7 +237,7 @@ impl<O: Order> Table<O> {
   /// Returns the number of blocks that begin in front of `key`, or at `key` if `at` is set.
   fn blocks_before(&self, key: Key<'_>, at: bool) -> usize {
     self.index.partition_point(|row| {
-      let side = Key::new(&row.key, row.trailer).compare(&key, &self.order);
+      let side = Key::new(&row.key, row.stamp).compare(&key, &self.order);
       side.is_lt() || at && side.is_eq()
     })
   }

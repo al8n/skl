@@ -1,11 +1,11 @@
 //! Cursors over a memtable, over tables, and over one memtable and three tables.
 
-use core::convert::Infallible;
+use core::{cmp::Ordering, convert::Infallible};
 use std::rc::Rc;
 
 use keyway::{
-  Ascend, Blocking, Checksum, Crc32c, Cursor, Descend, Direction, Entry, Key, Kind, Order, Stop,
-  Trailer, Value, check,
+  Ascend, Blocking, Checksum, Comparator, Crc32c, Cursor, Descend, Direction, Entry, Equivalentor,
+  Key, Kind, Order, Stamp, Stop, Value, check,
 };
 use users::{
   memory::List,
@@ -26,10 +26,10 @@ impl Random {
   }
 }
 
-type Row = (Vec<u8>, Trailer, Vec<u8>);
+type Row = (Vec<u8>, Stamp, Vec<u8>);
 
-fn entry((key, trailer, value): &Row) -> Entry<'_> {
-  Entry::new(Key::new(key, *trailer), value)
+fn entry((key, stamp, value): &Row) -> Entry<'_> {
+  Entry::new(Key::new(key, *stamp), value)
 }
 
 /// A store: a memtable, three tables, and the files of the tables.
@@ -52,9 +52,10 @@ impl<O: Order + Clone> Store<O> {
       let key = format!("table/{:03}", random.below(keys)).into_bytes();
       let (kind, value) = match random.below(4) {
         0 => (Kind::Delete, Vec::new()),
+        1 => (Kind::DeleteSized, vec![20]),
         _ => (Kind::Set, vec![b'v'; random.below(20)]),
       };
-      let row = (key, Trailer::new(seq, kind).unwrap(), value);
+      let row = (key, Stamp::new(seq, kind).unwrap(), value);
       parts[random.below(4)].push(row.clone());
       rows.push(row);
     }
@@ -116,7 +117,7 @@ impl<O: Order + Clone> Store<O> {
 #[test]
 fn a_cursor_in_memory_cannot_stop() {
   let mut list = List::new(Ascend);
-  list.insert(Key::new(b"a", Trailer::new(1, Kind::Set).unwrap()), b"1");
+  list.insert(Key::new(b"a", Stamp::new(1, Kind::Set).unwrap()), b"1");
   let mut cursor = list.cursor();
   assert_eq!(size_of::<Result<(), Stop<Infallible, Infallible>>>(), 0);
   let Ok(()) = cursor.next();
@@ -175,7 +176,7 @@ fn a_cursor_that_has_to_wait_keeps_its_place() {
   cursor.first().unwrap();
   while let Some(entry) = cursor.entry() {
     let key = entry.key();
-    rows.push((key.bytes().to_vec(), key.trailer(), entry.bytes().to_vec()));
+    rows.push((key.bytes().to_vec(), key.stamp(), entry.bytes().to_vec()));
     cursor.next().unwrap();
   }
   let rows: Vec<Entry<'_>> = rows.iter().map(entry).collect();
@@ -266,7 +267,7 @@ fn one_thread_serves_many_readers() {
 fn a_reader_finds_the_newest_entry_that_it_sees() {
   let store = Store::new(Ascend, 300, 10, 5);
   let mut merge = Blocking::new(store.merge(), |needs| store.read_all(needs));
-  for seq in [0, 1, 7, 150, 300, Trailer::MAX_SEQ] {
+  for seq in [0, 1, 7, 150, 300, Stamp::MAX_SEQ] {
     for key in 0..11 {
       let key = format!("table/{key:03}").into_bytes();
       let mut rows = store.rows.iter();
@@ -296,7 +297,7 @@ fn the_index_is_short_and_damage_is_found() {
   let mut short = Builder::new(9, Ascend, Crc32c);
   for i in 0..500 {
     let key = format!("{i:03}/a long rest that parts nothing").into_bytes();
-    let row = (key, Trailer::new(1, Kind::Set).unwrap(), Vec::new());
+    let row = (key, Stamp::new(1, Kind::Set).unwrap(), Vec::new());
     whole.add(entry(&row)).unwrap();
     short.add(entry(&row)).unwrap();
   }
@@ -308,36 +309,44 @@ fn the_index_is_short_and_damage_is_found() {
 #[derive(Clone)]
 struct Whole;
 
-impl Order for Whole {
-  fn name(&self) -> &str {
-    "whole"
+impl Equivalentor<&[u8]> for Whole {
+  fn equivalent(&self, a: &[u8], b: &[u8]) -> bool {
+    a == b
   }
+}
 
-  fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+impl Comparator<&[u8]> for Whole {
+  fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
     a.cmp(b)
   }
 }
 
-/// A store that moves a value gives the new entry the number of the old one, so that every reader
-/// finds the new place.
+impl Order for Whole {
+  fn name(&self) -> &str {
+    "whole"
+  }
+}
+
+/// A log can be read again although its memtable has become a table. Then two sources have an entry
+/// with the same key and stamp, and the merge has to go the same way back and forth.
 #[test]
 fn the_newer_source_stands_in_front() {
-  let key = Key::new(b"k", Trailer::new(7, Kind::Pointer).unwrap());
+  let key = Key::new(b"k", Stamp::new(7, Kind::Pointer).unwrap());
   let [mut new, mut old] = [List::new(Ascend), List::new(Ascend)];
-  new.insert(key, b"new place");
-  old.insert(key, b"old place");
+  new.insert(key, b"from the log");
+  old.insert(key, b"from the table");
   let mut merge = Merge::new([new.cursor(), old.cursor()], Ascend);
   let Ok(true) = find(&mut merge, b"k", 7) else {
     panic!("it is there");
   };
   assert_eq!(
     merge.entry().unwrap().value(),
-    Some(Value::Pointer(b"new place"))
+    Some(Value::Pointer(b"from the log"))
   );
   let Ok(()) = merge.last();
-  assert_eq!(merge.entry().unwrap().bytes(), b"old place");
+  assert_eq!(merge.entry().unwrap().bytes(), b"from the table");
   let Ok(()) = merge.prev();
-  assert_eq!(merge.entry().unwrap().bytes(), b"new place");
+  assert_eq!(merge.entry().unwrap().bytes(), b"from the log");
 }
 
 /// Somebody can want one type for cursors that have nothing in common.
@@ -355,14 +364,14 @@ fn a_cursor_can_be_behind_a_pointer() {
 #[derive(Clone)]
 struct Liar<const WHAT: u8>;
 
-impl<const WHAT: u8> Order for Liar<WHAT> {
-  const BYTES: Option<Direction> = if WHAT == 1 { Some(Direction::Up) } else { None };
-
-  fn name(&self) -> &str {
-    "liar"
+impl<const WHAT: u8> Equivalentor<&[u8]> for Liar<WHAT> {
+  fn equivalent(&self, a: &[u8], b: &[u8]) -> bool {
+    self.compare(a, b).is_eq()
   }
+}
 
-  fn compare(&self, a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+impl<const WHAT: u8> Comparator<&[u8]> for Liar<WHAT> {
+  fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
     match WHAT {
       // Says something else about the same two keys when it is asked the other way round.
       0 => {
@@ -370,9 +379,17 @@ impl<const WHAT: u8> Order for Liar<WHAT> {
         hash(a).cmp(&hash(b).wrapping_mul(3))
       }
       1 => b.cmp(a),
-      2 => core::cmp::Ordering::Less,
+      2 => Ordering::Less,
       _ => a.cmp(b),
     }
+  }
+}
+
+impl<const WHAT: u8> Order for Liar<WHAT> {
+  const BYTES: Option<Direction> = if WHAT == 1 { Some(Direction::Up) } else { None };
+
+  fn name(&self) -> &str {
+    "liar"
   }
 
   fn separator<'k>(&self, a: &'k [u8], b: &'k [u8]) -> &'k [u8] {
@@ -385,7 +402,7 @@ fn walk_with_lies<const WHAT: u8>() {
   let mut random = Random(8);
   for seq in 0..200 {
     let key = [b'a' + random.below(5) as u8, b'a' + random.below(5) as u8];
-    let key = Key::new(&key, Trailer::new(seq, Kind::Set).unwrap());
+    let key = Key::new(&key, Stamp::new(seq, Kind::Set).unwrap());
     lists[random.below(2)].insert(key, b"");
   }
   let mut merge = Merge::new([lists[0].cursor(), lists[1].cursor()], Liar::<WHAT>);
@@ -407,7 +424,7 @@ fn walk_with_lies<const WHAT: u8>() {
   }
   for _ in 0..1000 {
     let key = [b'a' + random.below(5) as u8, b'a' + random.below(5) as u8];
-    let key = Key::new(&key, Trailer::NEWEST);
+    let key = Key::new(&key, Stamp::NEWEST);
     let Ok(()) = match random.below(4) {
       0 => merge.seek_ge(key),
       1 => merge.seek_lt(key),
@@ -429,7 +446,7 @@ fn a_table_is_not_written_in_a_wrong_order() {
   let row = |key: &str| {
     (
       key.as_bytes().to_vec(),
-      Trailer::new(1, Kind::Set).unwrap(),
+      Stamp::new(1, Kind::Set).unwrap(),
       Vec::new(),
     )
   };

@@ -1,8 +1,8 @@
 //! How the type of a key or a value becomes bytes, and what the bytes are read as.
 
-use core::{cmp::Ordering, fmt, marker::PhantomData, mem::MaybeUninit};
+use core::mem::MaybeUninit;
 
-use crate::{Invalid, Order, Out, fill};
+use crate::{Invalid, Out, fill};
 
 /// A type that stands for bytes in a store: `str`, `u64`, or one of your own.
 ///
@@ -53,7 +53,8 @@ pub trait Stored {
   /// Whether the encodings stand in the same order as the views. Then the order of the bytes,
   /// [`Ascend`](crate::Ascend), is the one that a user of this type expects.
   ///
-  /// It is so for all types of this crate. For another one there is [`Natural`].
+  /// It is so for all types of this crate. For another one there is [`Natural`](crate::Natural), or a
+  /// [`Comparator`](crate::Comparator) of one's own.
   const ORDERED: bool = false;
 
   /// Returns how many bytes the view has, or a number that is not smaller.
@@ -125,64 +126,6 @@ pub fn with_bytes<K: Stored + ?Sized, R>(
 }
 
 const TOO_LONG: Invalid = Invalid::new("there is no memory for its size");
-
-/// The order of the views of `K`, for a type whose bytes do not have it.
-///
-/// It reads both keys for each comparison, and links and indexes know nothing about them. An
-/// encoding that is [`ORDERED`](Stored::ORDERED) is much faster.
-pub struct Natural<K: ?Sized> {
-  name: &'static str,
-  of: PhantomData<fn(&K)>,
-}
-
-impl<K: ?Sized> Natural<K> {
-  /// `name` is what files call this order: see [`Order::name`].
-  #[inline]
-  pub const fn new(name: &'static str) -> Self {
-    Self {
-      name,
-      of: PhantomData,
-    }
-  }
-}
-
-impl<K: ?Sized> Clone for Natural<K> {
-  #[inline]
-  fn clone(&self) -> Self {
-    *self
-  }
-}
-
-impl<K: ?Sized> Copy for Natural<K> {}
-
-impl<K: ?Sized> fmt::Debug for Natural<K> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("Natural").field(&self.name).finish()
-  }
-}
-
-impl<K: Stored + ?Sized> Order for Natural<K>
-where
-  for<'a> K::View<'a>: Ord,
-{
-  #[inline]
-  fn name(&self) -> &str {
-    self.name
-  }
-
-  /// Bytes that are no view stand behind all that are one.
-  #[inline]
-  fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
-    let side = match (K::decode(a), K::decode(b)) {
-      (Ok(a), Ok(b)) => a.cmp(&b),
-      (Ok(_), Err(_)) => Ordering::Less,
-      (Err(_), Ok(_)) => Ordering::Greater,
-      (Err(_), Err(_)) => Ordering::Equal,
-    };
-    // Two views can be equal although their bytes differ. Two keys cannot.
-    side.then_with(|| a.cmp(b))
-  }
-}
 
 impl Stored for [u8] {
   type View<'a> = &'a [u8];

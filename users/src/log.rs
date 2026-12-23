@@ -1,13 +1,13 @@
 //! A record of a log.
 //!
 //! ```text
-//! [checksum] [length of the key: 4] [length of the value: 4] [trailer: 8] [key] [value]
+//! [checksum] [length of the key: 4] [length of the value: 4] [stamp: 8] [key] [value]
 //! ```
 //!
 //! The value is written into its place by whoever has it, and says only how long it can be. So the
 //! lengths and the checksum are written last.
 
-use keyway::{Checksum, Entry, Invalid, Key, Out, Trailer};
+use keyway::{Checksum, Entry, Invalid, Key, Out, Stamp};
 
 const LENGTHS: usize = 4 + 4;
 const HEAD: usize = LENGTHS + 8;
@@ -25,7 +25,7 @@ pub fn write<C: Checksum, E: From<Invalid>>(
   mut out: Out<'_>,
 ) -> Result<(), E> {
   out.zeros(size_of::<C::Sum>() + LENGTHS)?;
-  out.put(&key.trailer().to_bits().to_le_bytes())?;
+  out.put(&key.stamp().to_bits().to_le_bytes())?;
   out.put(key.bytes())?;
   let before = out.written().len();
   value(out.reborrow())?;
@@ -49,12 +49,12 @@ pub fn read<'l, C: Checksum>(checksum: &C, log: &'l [u8]) -> Option<(Entry<'l>, 
   let (sum, body) = log.split_at_checked(size_of::<C::Sum>())?;
   let (key_len, rest) = body.split_first_chunk()?;
   let (value_len, rest) = rest.split_first_chunk()?;
-  let (trailer, rest) = rest.split_first_chunk()?;
+  let (stamp, rest) = rest.split_first_chunk()?;
   let (key, rest) = rest.split_at_checked(u32::from_le_bytes(*key_len) as usize)?;
   let (value, behind) = rest.split_at_checked(u32::from_le_bytes(*value_len) as usize)?;
   if !checksum.is_sum(sum, &[&body[..body.len() - behind.len()]]) {
     return None;
   }
-  let key = Key::new(key, Trailer::from_bits(u64::from_le_bytes(*trailer)));
+  let key = Key::new(key, Stamp::from_bits(u64::from_le_bytes(*stamp)));
   Some((Entry::new(key, value), behind))
 }

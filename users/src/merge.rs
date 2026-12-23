@@ -2,7 +2,7 @@
 
 use core::{array, convert::Infallible, iter};
 
-use keyway::{Cursor, Entry, Key, Order, Stop, Trailer, Value};
+use keyway::{Cursor, Entry, Key, Kind, Order, Stamp, Stop};
 
 use crate::{
   memory,
@@ -102,7 +102,7 @@ impl<N, const SOURCES: usize> IntoIterator for Needs<N, SOURCES> {
 
 /// The entries of all sources in one row. The sources stand from the newest to the oldest.
 ///
-/// Two entries can have the same key and the same trailer: a value that was moved to another place
+/// Two entries can have the same key and the same stamp: a value that was moved to another place
 /// has its old number. Then that of the newer source stands in front, both ways.
 ///
 /// It compares the entries of all sources for each step, which is right for a few. For many it
@@ -294,11 +294,11 @@ pub fn next_visible<C: Cursor>(
     };
     let key = entry.key();
     let seen = last.as_ref().is_some_and(|last| last == key.bytes());
-    if seen || key.trailer().seq() > seq {
+    if seen || key.stamp().seq() > seq {
       continue;
     }
     *last = Some(key.bytes().to_vec());
-    if entry.value() != Some(Value::Delete) {
+    if !key.stamp().kind().is_some_and(Kind::is_delete) {
       return Ok(());
     }
   }
@@ -311,7 +311,7 @@ pub fn find<C: Cursor>(
   key: &[u8],
   seq: u64,
 ) -> Result<bool, Stop<C::Need, C::Error>> {
-  cursor.seek_ge(Key::new(key, Trailer::as_of(seq)))?;
+  cursor.seek_ge(Key::new(key, Stamp::as_of(seq)))?;
   Ok(
     cursor
       .entry()

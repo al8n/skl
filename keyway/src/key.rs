@@ -6,8 +6,8 @@ use crate::Order;
 
 /// What an entry does to its key. The numbers are those that files have.
 ///
-/// 4 to 11 are taken for kinds that come later: an operand to merge, a removal that ends with the
-/// value that it removes, a value that is moved unless it has changed, and keys for ranges.
+/// 4, 5 and 8 to 11 are taken for kinds that come later: an operand to merge, a removal that ends with
+/// the value that it removes, and keys for ranges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -21,6 +21,9 @@ pub enum Kind {
   Pointer = 2,
   /// No key from this one on has a value from here on, up to an end that the entry names.
   DeleteRange = 3,
+  /// The key has no value from here on, and the entry says how large the one was that it had. So a
+  /// store knows how much of its files is dead.
+  DeleteSized = 7,
 }
 
 impl Kind {
@@ -32,19 +35,26 @@ impl Kind {
       1 => Some(Self::Set),
       2 => Some(Self::Pointer),
       3 => Some(Self::DeleteRange),
+      7 => Some(Self::DeleteSized),
       _ => None,
     }
+  }
+
+  /// Returns whether the key of the entry, and no other one, has no value from here on.
+  #[inline]
+  pub const fn is_delete(self) -> bool {
+    matches!(self, Self::Delete | Self::DeleteSized)
   }
 }
 
 /// The number of a write and its [`Kind`] in one word: `seq << 8 | kind`.
 ///
-/// A larger trailer is a newer one. Of the entries with the same key the newest stands first.
+/// A larger stamp is a newer one. Of the entries with the same key the newest stands first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct Trailer(u64);
+pub struct Stamp(u64);
 
-impl Trailer {
+impl Stamp {
   /// The largest number that a write can have.
   pub const MAX_SEQ: u64 = (1 << 56) - 1;
   /// In front of every entry of a key.
@@ -96,7 +106,7 @@ impl Trailer {
   }
 }
 
-impl fmt::Debug for Trailer {
+impl fmt::Debug for Stamp {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self.kind() {
       Some(kind) => write!(f, "{}/{kind:?}", self.seq()),
@@ -111,21 +121,21 @@ impl fmt::Debug for Trailer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key<'a> {
   bytes: &'a [u8],
-  trailer: Trailer,
+  stamp: Stamp,
 }
 
 impl<'a> Key<'a> {
-  /// Joins a key and a trailer.
+  /// Joins a key and a stamp.
   #[inline]
-  pub const fn new(bytes: &'a [u8], trailer: Trailer) -> Self {
-    Self { bytes, trailer }
+  pub const fn new(bytes: &'a [u8], stamp: Stamp) -> Self {
+    Self { bytes, stamp }
   }
 
   /// The place where a reader at `seq` begins to look for a key: the newest entry that it sees
   /// stands there, or directly behind.
   #[inline]
   pub const fn as_of(bytes: &'a [u8], seq: u64) -> Self {
-    Self::new(bytes, Trailer::as_of(seq))
+    Self::new(bytes, Stamp::as_of(seq))
   }
 
   /// Returns the key of the user.
@@ -134,17 +144,17 @@ impl<'a> Key<'a> {
     self.bytes
   }
 
-  /// Returns the trailer.
+  /// Returns the stamp.
   #[inline]
-  pub const fn trailer(&self) -> Trailer {
-    self.trailer
+  pub const fn stamp(&self) -> Stamp {
+    self.stamp
   }
 
   /// Compares two keys: by their bytes as `order` says, then the newer one first.
   #[inline]
   pub fn compare<O: Order>(&self, other: &Key<'_>, order: &O) -> Ordering {
     let side = order.compare(self.bytes, other.bytes);
-    side.then_with(|| other.trailer.cmp(&self.trailer))
+    side.then_with(|| other.stamp.cmp(&self.stamp))
   }
 }
 
@@ -160,6 +170,9 @@ pub enum Value<'a> {
   Pointer(&'a [u8]),
   /// Where the range ends that begins at this key, as the store has written it.
   DeleteRange(&'a [u8]),
+  /// There is no value from here on, and this is the size of the one that was there, as the store has
+  /// written it.
+  DeleteSized(&'a [u8]),
 }
 
 impl<'a> Value<'a> {
@@ -171,10 +184,11 @@ impl<'a> Value<'a> {
       Kind::Set => Self::Set(bytes),
       Kind::Pointer => Self::Pointer(bytes),
       Kind::DeleteRange => Self::DeleteRange(bytes),
+      Kind::DeleteSized => Self::DeleteSized(bytes),
     }
   }
 
-  /// Returns the kind that the trailer has to have.
+  /// Returns the kind that the stamp has to have.
   #[inline]
   pub const fn kind(&self) -> Kind {
     match self {
@@ -182,6 +196,7 @@ impl<'a> Value<'a> {
       Self::Set(_) => Kind::Set,
       Self::Pointer(_) => Kind::Pointer,
       Self::DeleteRange(_) => Kind::DeleteRange,
+      Self::DeleteSized(_) => Kind::DeleteSized,
     }
   }
 
@@ -190,7 +205,10 @@ impl<'a> Value<'a> {
   pub const fn bytes(&self) -> &'a [u8] {
     match *self {
       Self::Delete => &[],
-      Self::Set(bytes) | Self::Pointer(bytes) | Self::DeleteRange(bytes) => bytes,
+      Self::Set(bytes)
+      | Self::Pointer(bytes)
+      | Self::DeleteRange(bytes)
+      | Self::DeleteSized(bytes) => bytes,
     }
   }
 }
@@ -225,7 +243,7 @@ impl<'a> Entry<'a> {
   /// Then a newer version has written the entry, or it is damaged.
   #[inline]
   pub const fn value(&self) -> Option<Value<'a>> {
-    match self.key.trailer.kind() {
+    match self.key.stamp.kind() {
       Some(kind) => Some(Value::new(kind, self.bytes)),
       None => None,
     }

@@ -12,12 +12,12 @@ use artmap::{arena::ArenaVersionedEntryRef, ArenaArtMap, ArenaVersionedArtMap};
 use ferntree::Tree;
 use vart::{art::Tree as VartTree, VariableSizeKey};
 
-use super::{arena_size, digest, value_of, Keys, Table};
+use super::{add_back, arena_size, digest, value_of, Keys, Table};
 
-/// A B+ tree with 64 entries in a node. A leaf has a pointer to a box for each key and value, so
-/// an `Arc` is what both are: the tree clones a key when it splits a node, and a value when it
-/// looks one up, and a clone of an `Arc` allocates nothing. An insert makes two allocations for
-/// the key and two for the value, the `Arc` and the box.
+/// A B+ tree with 64 entries in a node. A node keeps each key and value in a box of its own. It
+/// clones a key when it splits, and a lookup returns a clone of the value, so both are `Arc`s,
+/// which clone without an allocation. An insert allocates twice for the key, the `Arc` and its box,
+/// and twice for the value.
 pub(super) struct Ferntree(Tree<Arc<[u8]>, Arc<[u8]>>);
 
 impl Table for Ferntree {
@@ -68,11 +68,25 @@ impl Table for Ferntree {
     }
     sum
   }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    let mut entries = self.0.raw_iter();
+    // After this, `prev` begins with the last key before `to`.
+    entries.seek(to);
+    let mut sum = 0u64;
+    while let Some((key, value)) = entries.prev() {
+      if &**key < from {
+        break;
+      }
+      sum = add_back(sum, digest(key, value));
+    }
+    sum
+  }
 }
 
-/// An adaptive radix tree in an arena, the fastest of the crate's maps and the one that it has for
-/// a memtable. Keys and values are `Vec`s, as in its example of one, so an insert allocates for
-/// each and copies it. Only the nodes and the two `Vec`s lie in the arena.
+/// An adaptive radix tree in an arena, which by the crate's own figures is the fastest of its maps.
+/// Keys and values are `Vec`s, as in its example of a memtable, so an insert allocates for each and
+/// copies it. The arena holds the nodes of the tree and the two `Vec`s, not their bytes.
 pub(super) struct Artmap(ArenaArtMap<Vec<u8>, Vec<u8>>);
 
 impl Table for Artmap {
@@ -99,6 +113,11 @@ impl Table for Artmap {
   fn range(&self, from: &[u8], to: &[u8]) -> u64 {
     let range = (Bound::Included(from), Bound::Excluded(to));
     digest_all!(self.0.range::<_, [u8]>(range), key, value)
+  }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    let range = (Bound::Included(from), Bound::Excluded(to));
+    digest_back!(self.0.range::<_, [u8]>(range), key, value)
   }
 }
 
@@ -142,6 +161,12 @@ impl Table for ArtmapVersions {
     let entries = self.0.range::<_, [u8]>(range).filter_map(at_version_2);
     entries.fold(0, u64::wrapping_add)
   }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    let range = (Bound::Included(from), Bound::Excluded(to));
+    let entries = self.0.range::<_, [u8]>(range).rev();
+    entries.filter_map(at_version_2).fold(0, add_back)
+  }
 }
 
 /// The same map as `artmap`. A thread inserts through an inserter, which remembers the node that
@@ -177,6 +202,10 @@ impl Table for ArtmapInserter {
 
   fn range(&self, from: &[u8], to: &[u8]) -> u64 {
     self.0.range(from, to)
+  }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    self.0.range_back(from, to)
   }
 }
 
@@ -225,6 +254,14 @@ impl Table for Vart {
     let range = VariableSizeKey::from_slice(from)..VariableSizeKey::from_slice(to);
     self.0.range(range).fold(0, |sum: u64, (key, value, _, _)| {
       sum.wrapping_add(digest(key, value))
+    })
+  }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    let range = VariableSizeKey::from_slice(from)..VariableSizeKey::from_slice(to);
+    let entries = self.0.range(range).rev();
+    entries.fold(0, |sum, (key, value, _, _)| {
+      add_back(sum, digest(key, value))
     })
   }
 }

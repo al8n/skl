@@ -84,6 +84,14 @@ impl Keys {
       sum.wrapping_add(digest(key, &value_of(key)))
     })
   }
+
+  /// What a reader gets who walks these entries of sorted keys from the last to the first.
+  fn digest_back(&self, part: Range<usize>) -> u64 {
+    part.rev().fold(0, |sum, i| {
+      let key = self.get(i);
+      add_back(sum, digest(key, &value_of(key)))
+    })
+  }
 }
 
 /// Reads a little of the key and of the value.
@@ -202,6 +210,10 @@ trait Table: Sized + Sync {
 
   /// The digest of the entries from `from` on, as far as before `to`.
   fn range(&self, from: &[u8], to: &[u8]) -> u64;
+
+  /// The digest of the same entries, walked from the last to the first. Both bounds are keys of
+  /// the map.
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64;
 }
 
 /// Adds up the digests of the entries that an iterator returns.
@@ -209,6 +221,22 @@ macro_rules! digest_all {
   ($entries:expr, $key:ident, $value:ident) => {
     $entries.fold(0, |sum: u64, ent| {
       sum.wrapping_add(digest(ent.$key(), ent.$value()))
+    })
+  };
+}
+
+/// Adds the digest of one entry of a walk backwards. The order counts, so that a walk forwards
+/// does not pass for one.
+#[inline]
+fn add_back(sum: u64, entry: u64) -> u64 {
+  sum.rotate_left(1).wrapping_add(entry)
+}
+
+/// Adds up the digests of the entries that an iterator returns, from its back.
+macro_rules! digest_back {
+  ($entries:expr, $key:ident, $value:ident) => {
+    $entries.rev().fold(0, |sum, ent| {
+      add_back(sum, digest(ent.$key(), ent.$value()))
     })
   };
 }
@@ -248,6 +276,10 @@ impl Table for Skl {
   fn range(&self, from: &[u8], to: &[u8]) -> u64 {
     digest_all!(self.0.range(from..to), raw_key, raw_value)
   }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    digest_back!(self.0.range(from..to), raw_key, raw_value)
+  }
 }
 
 /// The same map. A thread inserts through a handle, which has memory of its own and remembers
@@ -284,6 +316,10 @@ impl Table for SklWriter {
   fn range(&self, from: &[u8], to: &[u8]) -> u64 {
     self.0.range(from, to)
   }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    self.0.range_back(from, to)
+  }
 }
 
 struct SklDynamic(DynamicMap);
@@ -315,6 +351,10 @@ impl Table for SklDynamic {
 
   fn range(&self, from: &[u8], to: &[u8]) -> u64 {
     digest_all!(self.0.range(from..to), key, value)
+  }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    digest_back!(self.0.range(from..to), key, value)
   }
 }
 
@@ -348,6 +388,10 @@ impl Table for SklVersions {
 
   fn range(&self, from: &[u8], to: &[u8]) -> u64 {
     digest_all!(self.0.range(2, from..to), raw_key, raw_value)
+  }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    digest_back!(self.0.range(2, from..to), raw_key, raw_value)
   }
 }
 
@@ -386,6 +430,13 @@ impl Table for CrossbeamArray {
     let range = (Bound::Included(from), Bound::Excluded(to));
     digest_all!(self.0.range::<[u8; 16], _>(range), key, value)
   }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    let from: &[u8; 16] = from.try_into().unwrap();
+    let to: &[u8; 16] = to.try_into().unwrap();
+    let range = (Bound::Included(from), Bound::Excluded(to));
+    digest_back!(self.0.range::<[u8; 16], _>(range), key, value)
+  }
 }
 
 /// Keys and values of any length, as the maps with an arena have them.
@@ -415,6 +466,11 @@ impl Table for CrossbeamBoxed {
     let range = (Bound::Included(from), Bound::Excluded(to));
     digest_all!(self.0.range::<[u8], _>(range), key, value)
   }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    let range = (Bound::Included(from), Bound::Excluded(to));
+    digest_back!(self.0.range::<[u8], _>(range), key, value)
+  }
 }
 
 /// Another list with an arena and offsets. It descends from the same list in Go as `skl` does.
@@ -443,6 +499,23 @@ impl Table for ArenaSkiplist {
 
   fn range(&self, from: &[u8], to: &[u8]) -> u64 {
     digest_all!(self.0.range(from..to), key, value)
+  }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    // `range(from..to).rev()` starts at the end of the list and steps back to `to` one entry at
+    // a time, so seek to `to` and step back from there.
+    let mut entries = self.0.iter();
+    entries.seek_ge(to);
+    entries.prev();
+    let mut sum = 0;
+    while let Some(ent) = entries.current() {
+      if ent.key() < from {
+        break;
+      }
+      sum = add_back(sum, digest(ent.key(), ent.value()));
+      entries.prev();
+    }
+    sum
   }
 }
 
@@ -482,6 +555,10 @@ impl Table for ArenaSkiplistInserter {
 
   fn range(&self, from: &[u8], to: &[u8]) -> u64 {
     self.0.range(from, to)
+  }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    self.0.range_back(from, to)
   }
 }
 
@@ -587,6 +664,26 @@ impl Bench<'_> {
             .map(|&first| {
               let (from, to) = (data.sorted.get(first), data.sorted.get(first + SCAN_LEN));
               map.range(from, to)
+            })
+            .fold(0, u64::wrapping_add);
+          assert_eq!(found, wanted);
+        })
+      });
+    });
+
+    // The same ranges, walked from their ends.
+    let wanted = scans
+      .iter()
+      .map(|&first| data.sorted.digest_back(first..first + SCAN_LEN))
+      .fold(0, u64::wrapping_add);
+    self.row("scan_back", SCANS * SCAN_LEN, |group| {
+      group.bench_function(T::NAME, |b| {
+        b.iter(|| {
+          let found = black_box(&scans)
+            .iter()
+            .map(|&first| {
+              let (from, to) = (data.sorted.get(first), data.sorted.get(first + SCAN_LEN));
+              map.range_back(from, to)
             })
             .fold(0, u64::wrapping_add);
           assert_eq!(found, wanted);

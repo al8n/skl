@@ -23,6 +23,10 @@ pub use allocator::GenericAllocator;
 #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
 mod memmap;
 
+/// The list that all maps will stand on. None does yet.
+#[allow(dead_code, unused_imports)]
+mod list;
+
 #[macro_use]
 mod writer;
 

@@ -84,9 +84,16 @@ parking_lot = "0.12"
 # The other maps of `benches/memtable.rs` that are only built for these targets. Every test leg
 # builds the dev-dependencies.
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
+arc-swap = "1"
+# The published `arctic-map` 0.1.4 is older than a month of repairs to it.
+arctic = { package = "arctic-map", git = "https://github.com/nwtnni/arctic", rev = "cad1c55fb8695e7ecd0162d896fb0c8eb33ccbaa" }
 artmap = "0.8.0"
+concurrent-map = "5.0"
 crossbeam-epoch = "0.9"
 ferntree = "0.7.0"
+iradix = "0.5.0"
+masstree = { version = "1.0.1", default-features = false }
+scc = "3.9"
 vart = "0.11.0"
 
 [profile.bench]

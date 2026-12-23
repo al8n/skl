@@ -11,8 +11,8 @@ use crate::{
   allocator::{Allocator, Meta, Node, NodePointer},
   error::Error,
   random_height,
-  types::Height,
-  Active, Header, MaybeTombstone, Version,
+  types::{internal::ValuePointer, Height},
+  Active, Header, MaybeTombstone, Version, REMOVE,
 };
 
 use super::{iterator, EntryRef, RefCounter, SkipList};
@@ -93,7 +93,7 @@ where
     self.meta().maximum_version()
   }
 
-  /// Returns the minimum version of all entries in the map.
+  /// Returns the minimum version of all entries in the map, [`Version::MAX`](u64::MAX) if it has none.
   #[inline]
   pub fn minimum_version(&self) -> u64 {
     self.meta().minimum_version()
@@ -201,30 +201,8 @@ where
   /// This method will return `None` if the entry is marked as removed. If you want to get the entry even if it is marked as removed,
   /// you can use [`get_with_tombstone`](SkipList::get_with_tombstone).
   pub fn get(&self, version: Version, key: &[u8]) -> Option<EntryRef<'_, Active, C, A, RC>> {
-    unsafe {
-      let (n, eq) = self.find_near(version, key, false, true); // findLessOrEqual.
-
-      let node = n?;
-      let raw_node_key = node.get_key(&self.arena);
-      let (value, _) = node.get_value_with_pointer(&self.arena);
-      if eq {
-        return value.map(|value| {
-          EntryRef::from_node_with_pointer(version, node, self, Some(raw_node_key), value)
-        });
-      }
-
-      if !self.cmp.equivalent(key, raw_node_key) {
-        return None;
-      }
-
-      if node.version() > version {
-        return None;
-      }
-
-      value.map(|value| {
-        EntryRef::from_node_with_pointer(version, node, self, Some(raw_node_key), value)
-      })
-    }
+    let (node, value) = self.find(version, key)?;
+    (value.value_len != REMOVE).then(|| EntryRef::new(version, node, self, value))
   }
 
   /// Returns the value associated with the given key, if it exists.
@@ -235,38 +213,20 @@ where
     version: Version,
     key: &[u8],
   ) -> Option<EntryRef<'_, MaybeTombstone, C, A, RC>> {
-    unsafe {
-      let (n, eq) = self.find_near(version, key, false, true); // findLessOrEqual.
+    let (node, value) = self.find(version, key)?;
+    Some(EntryRef::new(version, node, self, value))
+  }
 
-      let node = n?;
-      let raw_node_key = node.get_key(&self.arena);
-      let (value, _) = node.get_value_with_pointer(&self.arena);
-      if eq {
-        return Some(EntryRef::from_node_with_pointer(
-          version,
-          node,
-          self,
-          Some(raw_node_key),
-          value,
-        ));
-      }
-
-      if !self.cmp.equivalent(key, raw_node_key) {
-        return None;
-      }
-
-      if node.version() > version {
-        return None;
-      }
-
-      Some(EntryRef::from_node_with_pointer(
-        version,
-        node,
-        self,
-        Some(raw_node_key),
-        value,
-      ))
-    }
+  /// Finds the newest version of `key` that is visible at `version`, and where its value lies.
+  #[inline]
+  fn find(
+    &self,
+    version: Version,
+    key: &[u8],
+  ) -> Option<(<A::Node as Node>::Pointer, ValuePointer)> {
+    // SAFETY: The comparator of the list decides, as it did when the nodes were linked.
+    let (node, same_key) = unsafe { self.find_ge(version, key) };
+    same_key.then(|| (node, node.get_value_pointer()))
   }
 
   /// Returns an `EntryRef` pointing to the highest element whose key is below the given bound.
@@ -298,13 +258,13 @@ where
   /// Returns a new iterator, this iterator will yield the latest version of all entries in the map less or equal to the given version.
   #[inline]
   pub fn iter(&self, version: Version) -> iterator::Iter<'_, Active, C, A, RC> {
-    iterator::Iter::new(version, self, false)
+    iterator::Iter::new(version, self)
   }
 
   /// Returns a new iterator, this iterator will yield all versions for all entries in the map less or equal to the given version.
   #[inline]
   pub fn iter_all(&self, version: Version) -> iterator::Iter<'_, MaybeTombstone, C, A, RC> {
-    iterator::Iter::new(version, self, true)
+    iterator::Iter::new(version, self)
   }
 
   /// Returns a iterator that within the range, this iterator will yield the latest version of all entries in the range less or equal to the given version.
@@ -318,7 +278,7 @@ where
     Q: ?Sized + Borrow<[u8]>,
     R: RangeBounds<Q>,
   {
-    iterator::Iter::range(version, self, range, false)
+    iterator::Iter::range(version, self, range)
   }
 
   /// Returns a iterator that within the range, this iterator will yield all versions for all entries in the range less or equal to the given version.
@@ -332,6 +292,6 @@ where
     Q: ?Sized + Borrow<[u8]>,
     R: RangeBounds<Q>,
   {
-    iterator::Iter::range(version, self, range, true)
+    iterator::Iter::range(version, self, range)
   }
 }

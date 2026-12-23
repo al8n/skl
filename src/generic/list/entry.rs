@@ -5,7 +5,7 @@ use dbutils::{
 
 use super::{RefCounter, SkipList};
 use crate::{
-  allocator::{Allocator, Node, NodePointer, WithVersion},
+  allocator::{value_bytes, Allocator, Node, NodePointer, WithVersion},
   generic::{Active, MaybeTombstone, State},
   types::internal::ValuePointer,
   Transfer, Version,
@@ -23,7 +23,6 @@ where
   pub(super) list: &'a SkipList<K, V, C, A, R>,
   pub(super) key: LazyRef<'a, K>,
   pub(super) value: S::Data<'a, LazyRef<'a, V>>,
-  pub(super) value_part_pointer: ValuePointer,
   pub(super) version: Version,
   pub(super) query_version: Version,
   pub(super) ptr: <A::Node as Node>::Pointer,
@@ -61,7 +60,6 @@ where
       list: self.list,
       key: self.key.clone(),
       value: self.value.clone(),
-      value_part_pointer: self.value_part_pointer,
       version: self.version,
       query_version: self.query_version,
       ptr: self.ptr,
@@ -82,7 +80,6 @@ where
       list: self.list,
       key: self.key,
       value: self.value.expect("entry in Active state must have value"),
-      value_part_pointer: self.value_part_pointer,
       version: self.version,
       query_version: self.query_version,
       ptr: self.ptr,
@@ -156,50 +153,24 @@ where
   /// Returns the next entry in the map.
   #[inline]
   pub fn next(&self) -> Option<Self> {
-    self.next_in(S::ALWAYS_VALID)
+    // SAFETY: An entry is never the tail, and it has a bottom level.
+    unsafe {
+      let nd = self.list.get_next(self.ptr, 0);
+      self
+        .list
+        .walk_next(nd, self.query_version, Some(*self.key()), |_, _| false)
+    }
   }
 
   /// Returns the previous entry in the map.
   #[inline]
   pub fn prev(&self) -> Option<Self> {
-    self.prev_in(S::ALWAYS_VALID)
-  }
-
-  fn next_in(&self, always_valid: bool) -> Option<Self> {
-    let mut nd = self.ptr;
-    if !always_valid {
-      unsafe {
-        nd = self.list.get_next(nd, 0);
-        self
-          .list
-          .move_to_next(&mut nd, self.query_version, |_| true)
-      }
-    } else {
-      unsafe {
-        nd = self.list.get_next(nd, 0);
-        self
-          .list
-          .move_to_next_maximum_version(&mut nd, self.query_version, |_| true)
-      }
-    }
-  }
-
-  fn prev_in(&self, always_valid: bool) -> Option<Self> {
-    let mut nd = self.ptr;
-    if !always_valid {
-      unsafe {
-        nd = self.list.get_prev(nd, 0);
-        self
-          .list
-          .move_to_prev(&mut nd, self.query_version, |_| true)
-      }
-    } else {
-      unsafe {
-        nd = self.list.get_prev(nd, 0);
-        self
-          .list
-          .move_to_prev_maximum_version(&mut nd, self.query_version, |_| true)
-      }
+    // SAFETY: An entry is never the head, and it has a bottom level.
+    unsafe {
+      let nd = self.list.get_prev(self.ptr, 0);
+      self
+        .list
+        .walk_prev(nd, self.query_version, Some(*self.key()), |_, _| false)
     }
   }
 }
@@ -228,74 +199,29 @@ where
   A: Allocator,
   R: RefCounter,
 {
+  /// Makes the entry of `node` with the value that it had when `value` was loaded from it.
+  ///
+  /// # Panics
+  /// If `value` is a tombstone and `S` knows none.
   #[inline]
-  pub(crate) fn from_node(
+  pub(super) fn new(
     query_version: Version,
     node: <A::Node as Node>::Pointer,
     list: &'a SkipList<K, V, C, A, R>,
-    raw_key: Option<&'a [u8]>,
+    value: ValuePointer,
     key: Option<K::Ref<'a>>,
   ) -> Self {
+    // SAFETY: The node and its value lie in the arena of the list, and `key` was decoded from the
+    // bytes of its key.
     unsafe {
-      let (raw_value, vp) = node.get_value_with_pointer(&list.arena);
-      let key = match key {
-        Some(key) => LazyRef::with_raw(
-          key,
-          match raw_key {
-            Some(raw_key) => raw_key,
-            None => node.get_key(&list.arena),
-          },
-        ),
-        None => LazyRef::from_raw(match raw_key {
-          Some(raw_key) => raw_key,
-          None => node.get_key(&list.arena),
-        }),
-      };
-
+      let raw_key = node.get_key(&list.arena);
       Self {
         list,
-        key,
-        value: S::from_input(raw_value),
-        value_part_pointer: vp,
-        version: node.version(),
-        query_version,
-        ptr: node,
-      }
-    }
-  }
-
-  #[inline]
-  pub(crate) fn from_node_with_pointer(
-    query_version: Version,
-    node: <A::Node as Node>::Pointer,
-    list: &'a SkipList<K, V, C, A, R>,
-    pointer: ValuePointer,
-    raw_key: Option<&'a [u8]>,
-    key: Option<K::Ref<'a>>,
-  ) -> Self {
-    unsafe {
-      let raw_value =
-        node.get_value_by_value_offset(&list.arena, pointer.value_offset, pointer.value_len);
-
-      let key = match key {
-        Some(key) => LazyRef::with_raw(
-          key,
-          match raw_key {
-            Some(raw_key) => raw_key,
-            None => node.get_key(&list.arena),
-          },
-        ),
-        None => LazyRef::from_raw(match raw_key {
-          Some(raw_key) => raw_key,
-          None => node.get_key(&list.arena),
-        }),
-      };
-
-      Self {
-        list,
-        key,
-        value: S::from_input(raw_value),
-        value_part_pointer: pointer,
+        key: match key {
+          Some(key) => LazyRef::with_raw(key, raw_key),
+          None => LazyRef::from_raw(raw_key),
+        },
+        value: S::from_input(value_bytes(&list.arena, value)),
         version: node.version(),
         query_version,
         ptr: node,

@@ -1,7 +1,8 @@
 use crate::{
-  allocator::{Allocator, Node, NodePointer, WithVersion},
+  allocator::{value_bytes, Allocator, Node, NodePointer, WithVersion},
   dynamic::list::SkipList,
   ref_counter::RefCounter,
+  types::internal::ValuePointer,
   Active, MaybeTombstone, State, Transfer, Version,
 };
 use dbutils::equivalentor::BytesComparator;
@@ -131,50 +132,24 @@ where
   /// Returns the next entry in the map.
   #[inline]
   pub fn next(&self) -> Option<Self> {
-    self.next_in(S::ALWAYS_VALID)
+    // SAFETY: An entry is never the tail, and it has a bottom level.
+    unsafe {
+      let nd = self.list.get_next(self.ptr, 0);
+      self
+        .list
+        .walk_next(nd, self.query_version, Some(self.key), |_, _| false)
+    }
   }
 
   /// Returns the previous entry in the map.
   #[inline]
   pub fn prev(&self) -> Option<Self> {
-    self.prev_in(S::ALWAYS_VALID)
-  }
-
-  fn next_in(&self, always_valid: bool) -> Option<Self> {
-    let mut nd = self.ptr;
-    if !always_valid {
-      unsafe {
-        nd = self.list.get_next(nd, 0);
-        self
-          .list
-          .move_to_next(&mut nd, self.query_version, |_| true)
-      }
-    } else {
-      unsafe {
-        nd = self.list.get_next(nd, 0);
-        self
-          .list
-          .move_to_next_maximum_version(&mut nd, self.query_version, |_| true)
-      }
-    }
-  }
-
-  fn prev_in(&self, always_valid: bool) -> Option<Self> {
-    let mut nd = self.ptr;
-    if !always_valid {
-      unsafe {
-        nd = self.list.get_prev(nd, 0);
-        self
-          .list
-          .move_to_prev(&mut nd, self.query_version, |_| true)
-      }
-    } else {
-      unsafe {
-        nd = self.list.get_prev(nd, 0);
-        self
-          .list
-          .move_to_prev_maximum_version(&mut nd, self.query_version, |_| true)
-      }
+    // SAFETY: An entry is never the head, and it has a bottom level.
+    unsafe {
+      let nd = self.list.get_prev(self.ptr, 0);
+      self
+        .list
+        .walk_prev(nd, self.query_version, Some(self.key), |_, _| false)
     }
   }
 }
@@ -197,51 +172,25 @@ impl<'a, S, C, A, R> EntryRef<'a, S, C, A, R>
 where
   A: Allocator,
   R: RefCounter,
-  S: State,
+  S: Transfer<'a, &'a [u8]>,
 {
+  /// Makes the entry of `node` with the value that it had when `value` was loaded from it.
+  ///
+  /// # Panics
+  /// If `value` is a tombstone and `S` knows none.
   #[inline]
-  pub(crate) fn from_node(
+  pub(super) fn new(
     query_version: Version,
     node: <A::Node as Node>::Pointer,
     list: &'a SkipList<C, A, R>,
-    key: Option<&'a [u8]>,
-    value: S::Data<'a, &'a [u8]>,
+    value: ValuePointer,
   ) -> Self {
+    // SAFETY: The node and its value lie in the arena of the list.
     unsafe {
-      let key = match key {
-        Some(key) => key,
-        None => node.get_key(&list.arena),
-      };
-
       Self {
         list,
-        key,
-        value,
-        version: node.version(),
-        query_version,
-        ptr: node,
-      }
-    }
-  }
-
-  #[inline]
-  pub(crate) fn from_node_with_pointer(
-    query_version: Version,
-    node: <A::Node as Node>::Pointer,
-    list: &'a SkipList<C, A, R>,
-    key: Option<&'a [u8]>,
-    value: S::Data<'a, &'a [u8]>,
-  ) -> Self {
-    unsafe {
-      let key = match key {
-        Some(key) => key,
-        None => node.get_key(&list.arena),
-      };
-
-      Self {
-        list,
-        key,
-        value,
+        key: node.get_key(&list.arena),
+        value: S::from_input(value_bytes(&list.arena, value)),
         version: node.version(),
         query_version,
         ptr: node,

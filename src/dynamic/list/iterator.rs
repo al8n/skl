@@ -1,27 +1,32 @@
-use super::{Allocator, EntryRef, NodePointer, RefCounter, SkipList, Version};
-use crate::{allocator::Node, State, Transfer};
 use core::{
   borrow::Borrow,
-  ops::{Bound, RangeBounds},
+  iter::FusedIterator,
+  ops::{Bound, RangeBounds, RangeFull},
 };
-use dbutils::equivalentor::{BytesComparator, BytesRangeComparator};
+
+use dbutils::equivalentor::BytesComparator;
+
+use super::{Allocator, EntryRef, NodePointer, RefCounter, SkipList, Version};
+use crate::{State, Transfer};
 
 /// An iterator over the skipmap (this iterator will yields all versions). The current state of the iterator can be cloned by
 /// simply value copying the struct.
-pub struct Iter<'a, S, C, A, RC, Q = [u8], R = core::ops::RangeFull>
+pub struct Iter<'a, S, C, A, RC, Q = [u8], R = RangeFull>
 where
   A: Allocator,
   RC: RefCounter,
   Q: ?Sized,
   S: State,
 {
-  pub(super) map: &'a SkipList<C, A, RC>,
-  pub(super) version: Version,
-  pub(super) range: Option<R>,
-  pub(super) all_versions: bool,
-  pub(super) head: Option<EntryRef<'a, S, C, A, RC>>,
-  pub(super) tail: Option<EntryRef<'a, S, C, A, RC>>,
-  pub(super) _phantom: core::marker::PhantomData<Q>,
+  map: &'a SkipList<C, A, RC>,
+  version: Version,
+  range: R,
+  /// The entries that the two ends yielded last, `None` if there was none yet.
+  head: Option<EntryRef<'a, S, C, A, RC>>,
+  tail: Option<EntryRef<'a, S, C, A, RC>>,
+  /// Everything was yielded. Without this, an end that came to its limit would start over.
+  finished: bool,
+  _phantom: core::marker::PhantomData<Q>,
 }
 
 impl<'a, S, C, A, RC, Q, R> Clone for Iter<'a, S, C, A, RC, Q, R>
@@ -38,9 +43,9 @@ where
       map: self.map,
       head: self.head.clone(),
       tail: self.tail.clone(),
+      finished: self.finished,
       version: self.version,
       range: self.range.clone(),
-      all_versions: self.all_versions,
       _phantom: core::marker::PhantomData,
     }
   }
@@ -64,20 +69,8 @@ where
   S: State,
 {
   #[inline]
-  pub(crate) const fn new(
-    version: Version,
-    map: &'a SkipList<C, A, RC>,
-    all_versions: bool,
-  ) -> Self {
-    Self {
-      map,
-      head: None,
-      tail: None,
-      version,
-      range: None,
-      all_versions,
-      _phantom: core::marker::PhantomData,
-    }
+  pub(crate) const fn new(version: Version, map: &'a SkipList<C, A, RC>) -> Self {
+    Self::range(version, map, ..)
   }
 }
 
@@ -89,19 +82,14 @@ where
   S: State,
 {
   #[inline]
-  pub(crate) fn range(
-    version: Version,
-    map: &'a SkipList<C, A, RC>,
-    r: R,
-    all_versions: bool,
-  ) -> Self {
+  pub(crate) const fn range(version: Version, map: &'a SkipList<C, A, RC>, range: R) -> Self {
     Self {
       map,
       head: None,
       tail: None,
+      finished: false,
       version,
-      range: Some(r),
-      all_versions,
+      range,
       _phantom: core::marker::PhantomData,
     }
   }
@@ -118,21 +106,13 @@ where
   /// Returns the start bound of the iterator.
   #[inline]
   pub fn start_bound(&self) -> Bound<&Q> {
-    self
-      .range
-      .as_ref()
-      .map(|r| r.start_bound())
-      .unwrap_or(Bound::Unbounded)
+    self.range.start_bound()
   }
 
   /// Returns the end bound of the iterator.
   #[inline]
   pub fn end_bound(&self) -> Bound<&Q> {
-    self
-      .range
-      .as_ref()
-      .map(|r| r.end_bound())
-      .unwrap_or(Bound::Unbounded)
+    self.range.end_bound()
   }
 
   /// Returns the entry at the current head position of the iterator.
@@ -146,234 +126,19 @@ where
   pub const fn tail(&self) -> Option<&EntryRef<'a, S, C, A, RC>> {
     self.tail.as_ref()
   }
-}
 
-impl<'a, S, C, A, RC, Q, R> Iter<'a, S, C, A, RC, Q, R>
-where
-  A: Allocator,
-  C: BytesComparator,
-  RC: RefCounter,
-  Q: ?Sized + Borrow<[u8]>,
-  R: RangeBounds<Q>,
-  S: Transfer<'a, &'a [u8]>,
-  S::Data<'a, &'a [u8]>: Copy,
-{
-  /// Advances to the next position. Returns the key and value if the
-  /// iterator is pointing at a valid entry, and `None` otherwise.
-  fn next_in(&mut self) -> Option<EntryRef<'a, S, C, A, RC>> {
-    unsafe {
-      let mut next_head = match self.head.as_ref() {
-        Some(head) => self.map.get_next(head.ptr, 0),
-        None => self.map.get_next(self.map.head, 0),
-      };
-
-      let next_head = if self.all_versions {
-        self
-          .map
-          .move_to_next(&mut next_head, self.version, |nk| self.check_bounds(nk))
-      } else {
-        self
-          .map
-          .move_to_next_maximum_version(&mut next_head, self.version, |nk| {
-            if let Some(ref head) = self.head {
-              !self.map.cmp.equivalent(head.key(), nk) && self.check_bounds(nk)
-            } else {
-              self.check_bounds(nk)
-            }
-          })
-      };
-
-      match (&next_head, &self.tail) {
-        (Some(next), Some(t))
-          if next
-            .key()
-            .cmp(t.key())
-            .then_with(|| t.version.cmp(&next.version))
-            .is_ge() =>
-        {
-          self.head = next_head;
-          None
-        }
-        (Some(_), _) => {
-          self.head = next_head;
-          next_head
-        }
-        (None, _) => {
-          self.head = next_head;
-          None
-        }
-      }
-    }
+  /// Forgets what was yielded, so that both ends begin again.
+  #[inline]
+  fn reset(&mut self) {
+    self.head = None;
+    self.tail = None;
+    self.finished = false;
   }
 
-  /// Advances to the prev position. Returns the key and value if the
-  /// iterator is pointing at a valid entry, and `None` otherwise.
-  fn prev(&mut self) -> Option<EntryRef<'a, S, C, A, RC>> {
-    unsafe {
-      let mut next_tail = match self.tail.as_ref() {
-        Some(tail) => self.map.get_prev(tail.ptr, 0),
-        None => self.map.get_prev(self.map.tail, 0),
-      };
-
-      let next_tail = if self.all_versions {
-        self
-          .map
-          .move_to_prev(&mut next_tail, self.version, |nk| self.check_bounds(nk))
-      } else {
-        self
-          .map
-          .move_to_prev_maximum_version(&mut next_tail, self.version, |nk| {
-            if let Some(ref tail) = self.tail {
-              !self.map.cmp.equivalent(tail.key(), nk) && self.check_bounds(nk)
-            } else {
-              self.check_bounds(nk)
-            }
-          })
-      };
-
-      match (&self.head, &next_tail) {
-        // The prev key is smaller than the latest head key we observed with this iterator.
-        (Some(h), Some(next))
-          if h
-            .key()
-            .cmp(next.key())
-            .then_with(|| h.version.cmp(&next.version))
-            .is_ge() =>
-        {
-          self.tail = next_tail;
-          None
-        }
-        (_, Some(_)) => {
-          self.tail = next_tail;
-          next_tail
-        }
-        (_, None) => {
-          self.tail = next_tail;
-          None
-        }
-      }
-    }
-  }
-
-  fn range_next_in(&mut self) -> Option<EntryRef<'a, S, C, A, RC>> {
-    unsafe {
-      let mut next_head = match self.head.as_ref() {
-        Some(head) => self.map.get_next(head.ptr, 0),
-        None => match self.range.as_ref().unwrap().start_bound() {
-          Bound::Included(key) => self
-            .map
-            .find_near(self.version, key.borrow(), false, true)
-            .0
-            .unwrap_or(<A::Node as Node>::Pointer::NULL),
-          Bound::Excluded(key) => self
-            .map
-            .find_near(Version::MIN, key.borrow(), false, false)
-            .0
-            .unwrap_or(<A::Node as Node>::Pointer::NULL),
-          Bound::Unbounded => self.map.get_next(self.map.head, 0),
-        },
-      };
-
-      self.head = if self.all_versions {
-        self
-          .map
-          .move_to_next(&mut next_head, self.version, |nk| self.check_bounds(nk))
-      } else {
-        self
-          .map
-          .move_to_next_maximum_version(&mut next_head, self.version, |nk| {
-            if let Some(ref head) = self.head {
-              !self.map.cmp.equivalent(head.key(), nk) && self.check_bounds(nk)
-            } else {
-              self.check_bounds(nk)
-            }
-          })
-      };
-
-      if let Some(ref h) = self.head {
-        match &self.tail {
-          Some(t) => {
-            let bound = Bound::Excluded(t.key());
-            if !below_upper_bound(&self.map.cmp, bound, h.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-          None => {
-            let bound = self.range.as_ref().unwrap().end_bound().map(|b| b.borrow());
-            if !below_upper_bound_compare(&self.map.cmp, bound, h.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-        }
-      }
-
-      self.head
-    }
-  }
-
-  fn range_prev(&mut self) -> Option<EntryRef<'a, S, C, A, RC>> {
-    unsafe {
-      let mut next_tail = match self.tail.as_ref() {
-        Some(tail) => self.map.get_prev(tail.ptr, 0),
-        None => match self.range.as_ref().unwrap().end_bound() {
-          Bound::Included(key) => self
-            .map
-            .find_near(Version::MIN, key.borrow(), true, true)
-            .0
-            .unwrap_or(<A::Node as Node>::Pointer::NULL),
-          Bound::Excluded(key) => self
-            .map
-            .find_near(self.version, key.borrow(), true, false)
-            .0
-            .unwrap_or(<A::Node as Node>::Pointer::NULL),
-          Bound::Unbounded => self.map.get_prev(self.map.tail, 0),
-        },
-      };
-
-      self.tail = if self.all_versions {
-        self
-          .map
-          .move_to_prev(&mut next_tail, self.version, |nk| self.check_bounds(nk))
-      } else {
-        self
-          .map
-          .move_to_prev_maximum_version(&mut next_tail, self.version, |nk| {
-            if let Some(ref tail) = self.tail {
-              !self.map.cmp.equivalent(tail.key(), nk) && self.check_bounds(nk)
-            } else {
-              self.check_bounds(nk)
-            }
-          })
-      };
-
-      if let Some(ref t) = self.tail {
-        match &self.head {
-          Some(h) => {
-            let bound = Bound::Excluded(h.key());
-            if !above_lower_bound(&self.map.cmp, bound, t.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-          None => {
-            let bound = self
-              .range
-              .as_ref()
-              .unwrap()
-              .start_bound()
-              .map(|b| b.borrow());
-            if !above_lower_bound_compare(&self.map.cmp, bound, t.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-        }
-      }
-
-      self.tail
-    }
+  fn finish(&mut self) {
+    self.head = None;
+    self.tail = None;
+    self.finished = true;
   }
 }
 
@@ -395,18 +160,26 @@ where
   where
     QR: ?Sized + Borrow<[u8]>,
   {
-    self.head = None;
-    self.tail = None;
-
-    match upper {
-      Bound::Included(key) => self.seek_le(key).inspect(|ent| {
-        self.head = Some(*ent);
-      }),
-      Bound::Excluded(key) => self.seek_lt(key).inspect(|ent| {
-        self.head = Some(*ent);
-      }),
-      Bound::Unbounded => self.last(),
+    self.reset();
+    if let Bound::Unbounded = upper {
+      return self.next_back();
     }
+
+    let map = self.map;
+    let start = self.range.start_bound().map(Borrow::borrow);
+    let end = self.range.end_bound().map(Borrow::borrow);
+    // SAFETY: `last_to` returns a node of the list.
+    self.head = unsafe {
+      let mut nd = map.last_to(upper.map(Borrow::borrow));
+      // A bound behind the range is no better than the end of the range.
+      if nd.offset() != map.head.offset() && is_behind(&map.cmp, end, nd.get_key(&map.arena)) {
+        nd = map.last_to(end);
+      }
+      map.walk_prev(nd, self.version, None, |key, _| {
+        is_before(&map.cmp, start, key)
+      })
+    };
+    self.head
   }
 
   /// Moves the iterator to the lowest element whose key is above the given bound.
@@ -417,183 +190,26 @@ where
   where
     QR: ?Sized + Borrow<[u8]>,
   {
-    self.head = None;
-    self.tail = None;
-
-    match lower {
-      Bound::Included(key) => self.seek_ge(key).inspect(|ent| {
-        self.head = Some(*ent);
-      }),
-      Bound::Excluded(key) => self.seek_gt(key).inspect(|ent| {
-        self.head = Some(*ent);
-      }),
-      Bound::Unbounded => self.first(),
+    self.reset();
+    if let Bound::Unbounded = lower {
+      return self.next();
     }
-  }
 
-  /// Moves the iterator to the first entry whose key is greater than or
-  /// equal to the given key. Returns the key and value if the iterator is
-  /// pointing at a valid entry, and `None` otherwise.
-  fn seek_ge<QR>(&self, key: &QR) -> Option<EntryRef<'a, S, C, A, RC>>
-  where
-    QR: ?Sized + Borrow<[u8]>,
-  {
-    unsafe {
-      let (n, _) = self.map.find_near(self.version, key.borrow(), false, true);
-
-      let mut n = n?;
-      if n.is_null() || n.offset() == self.map.tail.offset() {
-        return None;
+    let map = self.map;
+    let start = self.range.start_bound().map(Borrow::borrow);
+    let end = self.range.end_bound().map(Borrow::borrow);
+    // SAFETY: `first_from` returns a node of the list.
+    self.head = unsafe {
+      let mut nd = map.first_from(self.version, lower.map(Borrow::borrow));
+      // A bound before the range is no better than the start of the range.
+      if nd.offset() != map.tail.offset() && is_before(&map.cmp, start, nd.get_key(&map.arena)) {
+        nd = map.first_from(self.version, start);
       }
-
-      if self.all_versions {
-        self.map.move_to_next(&mut n, self.version, |nk| {
-          if let Some(ref range) = self.range {
-            self.map.cmp.compare_contains(range, nk)
-          } else {
-            true
-          }
-        })
-      } else {
-        self
-          .map
-          .move_to_next_maximum_version(&mut n, self.version, |nk| {
-            if let Some(ref range) = self.range {
-              self.map.cmp.compare_contains(range, nk)
-            } else {
-              true
-            }
-          })
-      }
-    }
-  }
-
-  /// Moves the iterator to the first entry whose key is greater than
-  /// the given key. Returns the key and value if the iterator is
-  /// pointing at a valid entry, and `None` otherwise.
-  fn seek_gt<QR>(&self, key: &QR) -> Option<EntryRef<'a, S, C, A, RC>>
-  where
-    QR: ?Sized + Borrow<[u8]>,
-  {
-    unsafe {
-      let (n, _) = self.map.find_near(Version::MIN, key.borrow(), false, false);
-
-      let mut n = n?;
-      if n.is_null() || n.offset() == self.map.tail.offset() {
-        return None;
-      }
-
-      if self.all_versions {
-        self.map.move_to_next(&mut n, self.version, |nk| {
-          if let Some(ref range) = self.range {
-            self.map.cmp.compare_contains(range, nk)
-          } else {
-            true
-          }
-        })
-      } else {
-        self
-          .map
-          .move_to_next_maximum_version(&mut n, self.version, |nk| {
-            if let Some(ref range) = self.range {
-              self.map.cmp.compare_contains(range, nk)
-            } else {
-              true
-            }
-          })
-      }
-    }
-  }
-
-  /// Moves the iterator to the first entry whose key is less than or
-  /// equal to the given key. Returns the key and value if the iterator is
-  /// pointing at a valid entry, and `None` otherwise.
-  fn seek_le<QR>(&self, key: &QR) -> Option<EntryRef<'a, S, C, A, RC>>
-  where
-    QR: ?Sized + Borrow<[u8]>,
-  {
-    unsafe {
-      let (n, _) = self.map.find_near(Version::MIN, key.borrow(), true, true); // find less or equal.
-
-      let mut n = n?;
-      if n.is_null() || n.offset() == self.map.head.offset() {
-        return None;
-      }
-
-      if self.all_versions {
-        self.map.move_to_prev(&mut n, self.version, |nk| {
-          if let Some(ref range) = self.range {
-            self.map.cmp.compare_contains(range, nk)
-          } else {
-            true
-          }
-        })
-      } else {
-        self
-          .map
-          .move_to_prev_maximum_version(&mut n, self.version, |nk| {
-            if let Some(ref range) = self.range {
-              self.map.cmp.compare_contains(range, nk)
-            } else {
-              true
-            }
-          })
-      }
-    }
-  }
-
-  /// Moves the iterator to the last entry whose key is less than the given
-  /// key. Returns the key and value if the iterator is pointing at a valid entry,
-  /// and `None` otherwise.
-  fn seek_lt<QR>(&self, key: &QR) -> Option<EntryRef<'a, S, C, A, RC>>
-  where
-    QR: ?Sized + Borrow<[u8]>,
-  {
-    unsafe {
-      let (n, _) = self.map.find_near(self.version, key.borrow(), true, false); // find less or equal.
-
-      let mut n = n?;
-      if n.is_null() || n.offset() == self.map.head.offset() {
-        return None;
-      }
-
-      if self.all_versions {
-        self.map.move_to_prev(&mut n, self.version, |nk| {
-          if let Some(ref range) = self.range {
-            self.map.cmp.compare_contains(range, nk)
-          } else {
-            true
-          }
-        })
-      } else {
-        self
-          .map
-          .move_to_prev_maximum_version(&mut n, self.version, |nk| self.check_bounds(nk))
-      }
-    }
-  }
-
-  #[inline]
-  fn first(&mut self) -> Option<EntryRef<'a, S, C, A, RC>> {
-    self.head = None;
-    self.tail = None;
-    self.next()
-  }
-
-  #[inline]
-  fn last(&mut self) -> Option<EntryRef<'a, S, C, A, RC>> {
-    self.tail = None;
-    self.head = None;
-    self.prev()
-  }
-
-  #[inline]
-  fn check_bounds(&self, nk: &[u8]) -> bool {
-    if let Some(ref range) = self.range {
-      self.map.cmp.compare_contains(range, nk)
-    } else {
-      true
-    }
+      map.walk_next(nd, self.version, None, |key, _| {
+        is_behind(&map.cmp, end, key)
+      })
+    };
+    self.head
   }
 }
 
@@ -609,13 +225,46 @@ where
 {
   type Item = EntryRef<'a, S, C, A, RC>;
 
-  #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    if self.range.is_some() {
-      self.range_next_in()
-    } else {
-      self.next_in()
+    if self.finished {
+      return None;
     }
+
+    let map = self.map;
+    // SAFETY: An entry is never the tail, and `first_from` returns a node of the list.
+    let next = unsafe {
+      let (nd, last) = match &self.head {
+        Some(head) => (map.get_next(head.ptr, 0), Some(head.key)),
+        None => {
+          let start = self.range.start_bound().map(Borrow::borrow);
+          (map.first_from(self.version, start), None)
+        }
+      };
+      match &self.tail {
+        None => {
+          let end = self.range.end_bound().map(Borrow::borrow);
+          map.walk_next(nd, self.version, last, |key, _| {
+            is_behind(&map.cmp, end, key)
+          })
+        }
+        // The tail lies within the bounds, so it is the nearer limit.
+        Some(tail) => map.walk_next(nd, self.version, last, |key, version| {
+          let order = map.cmp.compare(key, tail.key);
+          if S::ALWAYS_VALID {
+            order.is_ge()
+          } else {
+            order.then_with(|| tail.version.cmp(&version)).is_ge()
+          }
+        }),
+      }
+    };
+
+    if next.is_none() {
+      self.finish();
+    } else {
+      self.head = next;
+    }
+    next
   }
 
   #[inline]
@@ -623,16 +272,16 @@ where
   where
     Self: Sized,
   {
-    Iter::last(&mut self)
+    self.next_back()
   }
 
   #[inline]
-  fn max(self) -> Option<Self::Item>
+  fn max(mut self) -> Option<Self::Item>
   where
     Self: Sized,
     Self::Item: Ord,
   {
-    self.last()
+    self.next_back()
   }
 
   #[inline]
@@ -641,7 +290,7 @@ where
     Self: Sized,
     Self::Item: Ord,
   {
-    self.first()
+    self.next()
   }
 }
 
@@ -655,56 +304,76 @@ where
   S: Transfer<'a, &'a [u8]>,
   S::Data<'a, &'a [u8]>: Copy,
 {
-  #[inline]
   fn next_back(&mut self) -> Option<Self::Item> {
-    if self.range.is_some() {
-      self.range_prev()
-    } else {
-      self.prev()
+    if self.finished {
+      return None;
     }
+
+    let map = self.map;
+    // SAFETY: An entry is never the head, and `last_to` returns a node of the list.
+    let next = unsafe {
+      let (nd, last) = match &self.tail {
+        Some(tail) => (map.get_prev(tail.ptr, 0), Some(tail.key)),
+        None => {
+          let end = self.range.end_bound().map(Borrow::borrow);
+          (map.last_to(end), None)
+        }
+      };
+      match &self.head {
+        None => {
+          let start = self.range.start_bound().map(Borrow::borrow);
+          map.walk_prev(nd, self.version, last, |key, _| {
+            is_before(&map.cmp, start, key)
+          })
+        }
+        Some(head) => map.walk_prev(nd, self.version, last, |key, version| {
+          let order = map.cmp.compare(key, head.key);
+          if S::ALWAYS_VALID {
+            order.is_le()
+          } else {
+            order.then_with(|| head.version.cmp(&version)).is_le()
+          }
+        }),
+      }
+    };
+
+    if next.is_none() {
+      self.finish();
+    } else {
+      self.tail = next;
+    }
+    next
   }
 }
 
-/// Helper function to check if a value is above a lower bound
-fn above_lower_bound_compare<C: BytesComparator>(
-  cmp: &C,
-  bound: Bound<&[u8]>,
-  other: &[u8],
-) -> bool {
-  match bound {
-    Bound::Unbounded => true,
-    Bound::Included(key) => cmp.compare(key, other).is_le(),
-    Bound::Excluded(key) => cmp.compare(key, other).is_lt(),
+impl<'a, S, C, A, RC, Q, R> FusedIterator for Iter<'a, S, C, A, RC, Q, R>
+where
+  A: Allocator,
+  C: BytesComparator,
+  RC: RefCounter,
+  Q: ?Sized + Borrow<[u8]>,
+  R: RangeBounds<Q>,
+  S: Transfer<'a, &'a [u8]>,
+  S::Data<'a, &'a [u8]>: Copy,
+{
+}
+
+/// Returns `true` if `key` lies before the start of a range.
+#[inline]
+fn is_before<C: BytesComparator>(cmp: &C, start: Bound<&[u8]>, key: &[u8]) -> bool {
+  match start {
+    Bound::Unbounded => false,
+    Bound::Included(start) => cmp.compare(key, start).is_lt(),
+    Bound::Excluded(start) => cmp.compare(key, start).is_le(),
   }
 }
 
-/// Helper function to check if a value is above a lower bound
-fn above_lower_bound<C: BytesComparator>(cmp: &C, bound: Bound<&[u8]>, other: &[u8]) -> bool {
-  match bound {
-    Bound::Unbounded => true,
-    Bound::Included(key) => cmp.compare(key, other).is_le(),
-    Bound::Excluded(key) => cmp.compare(key, other).is_lt(),
-  }
-}
-
-/// Helper function to check if a value is below an upper bound
-fn below_upper_bound_compare<C: BytesComparator>(
-  cmp: &C,
-  bound: Bound<&[u8]>,
-  other: &[u8],
-) -> bool {
-  match bound {
-    Bound::Unbounded => true,
-    Bound::Included(key) => cmp.compare(key, other).is_ge(),
-    Bound::Excluded(key) => cmp.compare(key, other).is_gt(),
-  }
-}
-
-/// Helper function to check if a value is below an upper bound
-fn below_upper_bound<C: BytesComparator>(cmp: &C, bound: Bound<&[u8]>, other: &[u8]) -> bool {
-  match bound {
-    Bound::Unbounded => true,
-    Bound::Included(key) => cmp.compare(key, other).is_ge(),
-    Bound::Excluded(key) => cmp.compare(key, other).is_gt(),
+/// Returns `true` if `key` lies behind the end of a range.
+#[inline]
+fn is_behind<C: BytesComparator>(cmp: &C, end: Bound<&[u8]>, key: &[u8]) -> bool {
+  match end {
+    Bound::Unbounded => false,
+    Bound::Included(end) => cmp.compare(key, end).is_gt(),
+    Bound::Excluded(end) => cmp.compare(key, end).is_ge(),
   }
 }

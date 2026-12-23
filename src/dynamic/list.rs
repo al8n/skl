@@ -1,4 +1,4 @@
-use core::{cmp, ptr::NonNull, sync::atomic::Ordering};
+use core::{cmp, ops::Bound, sync::atomic::Ordering};
 
 use among::Among;
 use dbutils::{buffer::VacantBuffer, equivalentor::BytesComparator};
@@ -7,7 +7,7 @@ use rarena_allocator::offset::Allocator as _;
 
 use crate::{
   allocator::{
-    slice_key, AllocSource, Allocator, Meta, Node, NodePointer, Pointer, UnlinkedNodeGuard,
+    slice_key, AllocSource, Allocator, Link, Meta, Node, NodePointer, Pointer, UnlinkedNodeGuard,
     VacantKeyGuard, ValueInput,
   },
   error::Error,
@@ -16,8 +16,8 @@ use crate::{
   random_height,
   ref_counter::RefCounter,
   traits::Constructable,
-  types::{internal::ValuePointer as ValuePointerType, Height},
-  FindResult, Header, Inserter, MaybeTombstone, OffsetSplice, Splice, Transfer, Version,
+  types::{internal::ValuePointer, Height},
+  Header, Inserter, MaybeTombstone, OffsetSplice, Splice, Transfer, Version, REMOVE,
 };
 
 mod entry;
@@ -119,13 +119,13 @@ where
 
     unsafe {
       let mut curr = self.get_next(self.head, 0);
-      while !curr.is_null() && curr.offset() != self.tail.offset() {
+      while curr.offset() != self.tail.offset() {
         let (klen, h) = crate::decode_key_size_and_height(curr.key_size_and_height());
         live += <A::Node as Node>::size(h) as u32;
         if klen > 0 && seen_keys.insert(curr.key_offset()) {
           live += klen;
         }
-        let vp = curr.get_value_pointer::<A>();
+        let vp = curr.get_value_pointer();
         if vp.value_len == 0 {
           assert!(
             vp.value_offset <= allocated,
@@ -133,7 +133,7 @@ where
             vp.value_offset,
             allocated
           );
-        } else if vp.value_len != crate::REMOVE {
+        } else if vp.value_len != REMOVE {
           live += vp.value_len;
         }
         curr = self.get_next(curr, 0);
@@ -154,7 +154,7 @@ where
   pub(crate) fn debug_key_offset(&self, version: Version, key: &[u8]) -> Option<u32> {
     unsafe {
       let mut curr = self.get_next(self.head, 0);
-      while !curr.is_null() && curr.offset() != self.tail.offset() {
+      while curr.offset() != self.tail.offset() {
         let k = curr.get_key(&self.arena);
         if self.cmp.compare(k, key) == cmp::Ordering::Equal && curr.version() == version {
           return Some(curr.key_offset());
@@ -173,7 +173,7 @@ where
     unsafe {
       let mut prev = self.head;
       let mut curr = self.get_next(self.head, 0);
-      while !curr.is_null() && curr.offset() != self.tail.offset() {
+      while curr.offset() != self.tail.offset() {
         assert_eq!(
           self.get_prev(curr, 0).offset(),
           prev.offset(),
@@ -198,11 +198,6 @@ where
         curr = self.get_next(curr, 0);
       }
       assert_eq!(
-        curr.offset(),
-        self.tail.offset(),
-        "level 0 did not terminate at tail"
-      );
-      assert_eq!(
         self.get_prev(self.tail, 0).offset(),
         prev.offset(),
         "tail level 0 prev link mismatch"
@@ -212,7 +207,7 @@ where
         let mut prev_l = self.head;
         let mut curr_l = self.get_next(self.head, lvl);
         let mut l0_pos = 0usize;
-        while !curr_l.is_null() && curr_l.offset() != self.tail.offset() {
+        while curr_l.offset() != self.tail.offset() {
           assert_eq!(
             self.get_prev(curr_l, lvl).offset(),
             prev_l.offset(),
@@ -235,11 +230,6 @@ where
           prev_l = curr_l;
           curr_l = self.get_next(curr_l, lvl);
         }
-        assert_eq!(
-          curr_l.offset(),
-          self.tail.offset(),
-          "level {lvl} did not terminate at tail"
-        );
         assert_eq!(
           self.get_prev(self.tail, lvl).offset(),
           prev_l.offset(),
@@ -325,6 +315,30 @@ where
   #[inline]
   pub(crate) const fn comparator(&self) -> &C {
     &self.cmp
+  }
+
+  /// ## Safety
+  ///
+  /// - `nd` must be a node of this list other than the tail, and its tower higher than `level`.
+  #[inline]
+  unsafe fn get_next(
+    &self,
+    nd: <A::Node as Node>::Pointer,
+    level: usize,
+  ) -> <A::Node as Node>::Pointer {
+    self.arena.node_at(nd.link(level).next_offset())
+  }
+
+  /// ## Safety
+  ///
+  /// - `nd` must be a node of this list other than the head, and its tower higher than `level`.
+  #[inline]
+  unsafe fn get_prev(
+    &self,
+    nd: <A::Node as Node>::Pointer,
+    level: usize,
+  ) -> <A::Node as Node>::Pointer {
+    self.arena.node_at(nd.link(level).prev_offset())
   }
 
   fn new_node<'a, E, S, VF>(
@@ -415,592 +429,344 @@ impl<C, A, R> SkipList<C, A, R>
 where
   A: Allocator,
   R: RefCounter,
-{
-  #[inline]
-  unsafe fn node_from_offset(&self, offset: u32) -> <A::Node as Node>::Pointer {
-    if offset == 0 {
-      return <A::Node as Node>::Pointer::NULL;
-    }
-    if offset == self.head.offset() {
-      return self.head;
-    }
-    if offset == self.tail.offset() {
-      return self.tail;
-    }
-    <A::Node as Node>::Pointer::new(
-      offset,
-      NonNull::new_unchecked(self.arena.raw_mut_ptr().add(offset as usize)),
-    )
-  }
-
-  /// ## Safety
-  ///
-  /// - The caller must ensure that the node is allocated by the arena.
-  #[inline]
-  unsafe fn get_prev(
-    &self,
-    nd: <A::Node as Node>::Pointer,
-    height: usize,
-  ) -> <A::Node as Node>::Pointer {
-    if nd.is_null() {
-      return <A::Node as Node>::Pointer::NULL;
-    }
-
-    if nd.offset() == self.head.offset() {
-      return self.head;
-    }
-
-    let offset = nd.prev_offset(&self.arena, height);
-    <A::Node as Node>::Pointer::new(offset, unsafe {
-      NonNull::new_unchecked(self.arena.raw_mut_ptr().add(offset as usize))
-    })
-  }
-
-  /// ## Safety
-  ///
-  /// - The caller must ensure that the node is allocated by the arena.
-  #[inline]
-  unsafe fn get_next(
-    &self,
-    nptr: <A::Node as Node>::Pointer,
-    height: usize,
-  ) -> <A::Node as Node>::Pointer {
-    if nptr.is_null() {
-      return <A::Node as Node>::Pointer::NULL;
-    }
-
-    if nptr.offset() == self.tail.offset() {
-      return self.tail;
-    }
-
-    let offset = nptr.next_offset(&self.arena, height);
-    <A::Node as Node>::Pointer::new(offset, unsafe {
-      NonNull::new_unchecked(self.arena.raw_mut_ptr().add(offset as usize))
-    })
-  }
-}
-
-impl<C, A, R> SkipList<C, A, R>
-where
-  A: Allocator,
   C: BytesComparator,
-  R: RefCounter,
 {
-  unsafe fn move_to_prev<'a, S>(
+  /// Walks forward from `nd` to the next entry that is visible at `version`, and returns it.
+  ///
+  /// A state that knows no tombstones wants one entry for each key: its newest visible version,
+  /// unless that is a tombstone. It gets nothing for the key `last`, which it had before.
+  ///
+  /// `beyond` is asked about every node on the way, visible or not, and ends the walk. So nothing
+  /// but the first node behind a range is ever looked at.
+  ///
+  /// ## Safety
+  ///
+  /// - `nd` must be a node of this list.
+  #[inline]
+  unsafe fn walk_next<'a, S>(
     &'a self,
-    nd: &mut <A::Node as Node>::Pointer,
+    mut nd: <A::Node as Node>::Pointer,
     version: Version,
-    contains_key: impl Fn(&[u8]) -> bool,
+    last: Option<&'a [u8]>,
+    beyond: impl Fn(&[u8], Version) -> bool,
   ) -> Option<EntryRef<'a, S, C, A, R>>
   where
     S: Transfer<'a, &'a [u8]>,
   {
-    loop {
-      unsafe {
-        if nd.is_null() || nd.offset() == self.head.offset() {
-          return None;
-        }
+    let one_per_key = S::ALWAYS_VALID && <A::Node as Node>::versioned();
+    // The newest visible version of this key was met already. What follows of it is older.
+    let mut settled = last;
 
-        if nd.version() > version {
-          *nd = self.get_prev(*nd, 0);
-          continue;
-        }
-
-        let nk = nd.get_key(&self.arena);
-        if contains_key(nk) {
-          let pointer = nd.get_value_pointer::<A>();
-          let value =
-            nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
-          let ent =
-            EntryRef::from_node_with_pointer(version, *nd, self, Some(nk), S::from_input(value));
-          return Some(ent);
-        }
-
-        *nd = self.get_prev(*nd, 0);
+    while nd.offset() != self.tail.offset() {
+      let key = nd.get_key(&self.arena);
+      if beyond(key, nd.version()) {
+        return None;
       }
+
+      if nd.version() <= version
+        && !(one_per_key && settled.is_some_and(|k| self.cmp.equivalent(k, key)))
+      {
+        // Loaded once: another thread can remove the entry at any time.
+        let value = nd.get_value_pointer();
+        if !S::ALWAYS_VALID || value.value_len != REMOVE {
+          return Some(EntryRef::new(version, nd, self, value));
+        }
+        settled = Some(key);
+      }
+
+      nd = self.get_next(nd, 0);
     }
+    None
   }
 
-  unsafe fn move_to_prev_maximum_version<'a, S>(
+  /// Walks backward from `nd`, as [`walk_next`](Self::walk_next) does forward.
+  ///
+  /// ## Safety
+  ///
+  /// - `nd` must be a node of this list.
+  #[inline]
+  unsafe fn walk_prev<'a, S>(
     &'a self,
-    nd: &mut <A::Node as Node>::Pointer,
+    mut nd: <A::Node as Node>::Pointer,
     version: Version,
-    contains_key: impl Fn(&[u8]) -> bool,
+    last: Option<&'a [u8]>,
+    beyond: impl Fn(&[u8], Version) -> bool,
   ) -> Option<EntryRef<'a, S, C, A, R>>
   where
     S: Transfer<'a, &'a [u8]>,
   {
-    loop {
-      unsafe {
-        if nd.is_null() || nd.offset() == self.head.offset() {
-          return None;
-        }
+    let one_per_key = S::ALWAYS_VALID && <A::Node as Node>::versioned();
 
-        if nd.version() > version {
-          *nd = self.get_prev(*nd, 0);
-          continue;
-        }
-
-        let prev = self.get_prev(*nd, 0);
-
-        if prev.is_null() || prev.offset() == self.head.offset() {
-          // prev is null or the head, we should try to see if we can return the current node.
-          if !nd.tombstone() {
-            // the current node is valid, we should return it.
-            let nk = nd.get_key(&self.arena);
-
-            if contains_key(nk) {
-              let pointer = nd.get_value_pointer::<A>();
-              let value =
-                nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
-              let ent = EntryRef::from_node_with_pointer(
-                version,
-                *nd,
-                self,
-                Some(nk),
-                S::from_input(value),
-              );
-              return Some(ent);
-            }
-          }
-
-          return None;
-        }
-
-        // At this point, prev is not null and not the head.
-        // if the prev's version is greater than the query version or the prev's key is different from the current key,
-        // we should try to return the current node.
-        let nk = nd.get_key(&self.arena);
-        let prev_key = prev.get_key(&self.arena);
-        if (prev.version() > version || !self.cmp.equivalent(nk, prev_key))
-          && !nd.tombstone()
-          && contains_key(nk)
-        {
-          let pointer = nd.get_value_pointer::<A>();
-          let value =
-            nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
-          let ent =
-            EntryRef::from_node_with_pointer(version, *nd, self, Some(nk), S::from_input(value));
-          return Some(ent);
-        }
-
-        *nd = prev;
+    while nd.offset() != self.head.offset() {
+      let mut key = nd.get_key(&self.arena);
+      if beyond(key, nd.version()) {
+        return None;
       }
-    }
-  }
 
-  unsafe fn move_to_next<'a, S>(
-    &'a self,
-    nd: &mut <A::Node as Node>::Pointer,
-    version: Version,
-    contains_key: impl Fn(&[u8]) -> bool,
-  ) -> Option<EntryRef<'a, S, C, A, R>>
-  where
-    S: Transfer<'a, &'a [u8]>,
-  {
-    loop {
-      unsafe {
-        if nd.is_null() || nd.offset() == self.tail.offset() {
-          return None;
-        }
-
-        if nd.version() > version {
-          *nd = self.get_next(*nd, 0);
-          continue;
-        }
-
-        let nk = nd.get_key(&self.arena);
-        if contains_key(nk) {
-          let pointer = nd.get_value_pointer::<A>();
-          let value =
-            nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
-          let ent =
-            EntryRef::from_node_with_pointer(version, *nd, self, Some(nk), S::from_input(value));
-          return Some(ent);
-        }
-
-        *nd = self.get_next(*nd, 0);
-      }
-    }
-  }
-
-  unsafe fn move_to_next_maximum_version<'a, S>(
-    &'a self,
-    nd: &mut <A::Node as Node>::Pointer,
-    version: Version,
-    contains_key: impl Fn(&[u8]) -> bool,
-  ) -> Option<EntryRef<'a, S, C, A, R>>
-  where
-    S: Transfer<'a, &'a [u8]>,
-  {
-    loop {
-      unsafe {
-        if nd.is_null() || nd.offset() == self.tail.offset() {
-          return None;
-        }
-
-        // if the current version is larger than the query version, we should move next to find a smaller version.
-        let curr_version = nd.version();
-        if curr_version > version {
-          *nd = self.get_next(*nd, 0);
-          continue;
-        }
-
-        // if the entry with largest version is removed, we should skip this key.
-        if nd.tombstone() {
-          let mut next = self.get_next(*nd, 0);
-          let curr_key = nd.get_key(&self.arena);
+      if nd.version() <= version
+        && !(one_per_key && last.is_some_and(|k| self.cmp.equivalent(k, key)))
+      {
+        if one_per_key {
+          // The versions of a key come oldest first this way.
           loop {
-            if next.is_null() || next.offset() == self.tail.offset() {
-              return None;
-            }
-
-            // if next's key is different from the current key, we should break the loop
-            let next_key = next.get_key(&self.arena);
-            if !self.cmp.equivalent(curr_key, next_key) {
-              *nd = next;
+            let newer = self.get_prev(nd, 0);
+            if newer.offset() == self.head.offset() || newer.version() > version {
               break;
             }
-
-            next = self.get_next(next, 0);
+            let newer_key = newer.get_key(&self.arena);
+            if !self.cmp.equivalent(newer_key, key) {
+              break;
+            }
+            nd = newer;
+            key = newer_key;
           }
-
-          continue;
         }
 
-        let nk = nd.get_key(&self.arena);
-        if contains_key(nk) {
-          let pointer = nd.get_value_pointer::<A>();
-          let value =
-            nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
-          let ent = EntryRef::from_node_with_pointer(
-            version,
-            *nd,
-            self,
-            Some(nk),
-            <S as crate::sealed::Sealed<'_, &[u8]>>::from_input(value),
-          );
-          return Some(ent);
+        let value = nd.get_value_pointer();
+        if !S::ALWAYS_VALID || value.value_len != REMOVE {
+          return Some(EntryRef::new(version, nd, self, value));
         }
-
-        *nd = self.get_next(*nd, 0);
       }
+
+      nd = self.get_prev(nd, 0);
     }
+    None
   }
 
-  /// finds the node near to key.
-  /// If less=true, it finds rightmost node such that node.key < key (if allow_equal=false) or
-  /// node.key <= key (if allow_equal=true).
-  /// If less=false, it finds leftmost node such that node.key > key (if allow_equal=false) or
-  /// node.key >= key (if allow_equal=true).
-  /// Returns the node found. The bool returned is true if the node has key equal to given key.
-  unsafe fn find_near(
+  /// Goes down from the highest level to a place on the bottom level, and returns the nodes on both
+  /// sides of it. The first can be the head of the list and the second its tail.
+  ///
+  /// `side` says where a node stands: `Less` is before the place, `Greater` is behind it. `Equal`
+  /// ends the search at once, and that node is returned as the second.
+  ///
+  /// The node that ends the walk on one level is mostly the next one on the level below as well. It
+  /// is known by its offset and not asked about again.
+  #[inline]
+  unsafe fn descend(
     &self,
-    version: Version,
-    key: &[u8],
-    less: bool,
-    allow_equal: bool,
-  ) -> (Option<<A::Node as Node>::Pointer>, bool) {
-    let mut x = self.head;
-    let mut level = self.meta().height() as usize - 1;
-
-    loop {
-      // Assume x.key < key.
-      let next = self.get_next(x, level);
-      let is_next_null = next.is_null();
-
-      if is_next_null || next.offset() == self.tail.offset() {
-        // x.key < key < END OF LIST
-        if level > 0 {
-          // Can descend further to iterate closer to the end.
-          level -= 1;
-          continue;
+    mut side: impl FnMut(&[u8], <A::Node as Node>::Pointer) -> cmp::Ordering,
+  ) -> (<A::Node as Node>::Pointer, <A::Node as Node>::Pointer) {
+    let tail = self.tail;
+    let mut prev = self.head;
+    let mut next = tail;
+    for level in (0..self.meta().height() as usize).rev() {
+      loop {
+        let nd = self.get_next(prev, level);
+        if nd.offset() == next.offset() {
+          break;
         }
-
-        // level == 0. Can't descend further. Let's return something that makes sense.
-        if !less {
-          return (None, false);
+        // Reached without `next` on the way only if the comparator contradicts itself.
+        if nd.offset() == tail.offset() {
+          next = tail;
+          break;
         }
-
-        // Try to return x. Make sure it is not a head node.
-        if x.offset() == self.head.offset() {
-          return (None, false);
-        }
-
-        return (Some(x), false);
-      }
-
-      // let next_node = next.as_ref(&self.arena);
-      let next_key = next.get_key(&self.arena);
-      let cmp = self
-        .cmp
-        .compare(key, next_key)
-        .then_with(|| next.version().cmp(&version));
-
-      match cmp {
-        cmp::Ordering::Greater => {
-          // x.key < next.key < key. We can continue to move right.
-          x = next;
-          continue;
-        }
-        cmp::Ordering::Equal => {
-          // x.key < key == next.key.
-          if allow_equal {
-            return (Some(next), true);
+        match side(nd.get_key(&self.arena), nd) {
+          cmp::Ordering::Less => prev = nd,
+          cmp::Ordering::Equal => return (prev, nd),
+          cmp::Ordering::Greater => {
+            next = nd;
+            break;
           }
-
-          if !less {
-            // We want >, so go to base level to grab the next bigger node.
-            return (Some(self.get_next(next, 0)), false);
-          }
-
-          // We want <. If not base level, we should go closer in the next level.
-          if level > 0 {
-            level -= 1;
-            continue;
-          }
-
-          // On base level, Return x.
-          return (Some(x), false);
-        }
-        // In other words, x.key < key < next.
-        cmp::Ordering::Less => {
-          if level > 0 {
-            level -= 1;
-            continue;
-          }
-
-          // On base level. Need to return something.
-          if !less {
-            return (Some(next), false);
-          }
-
-          // Try to return x. Make sure it is not a head node.
-          if x.offset() == self.head.offset() {
-            return (None, false);
-          }
-
-          return (Some(x), false);
         }
       }
     }
+    (prev, next)
   }
 
-  /// Find the place to insert the key.
+  /// Finds the first node that is not before `(key, version)`, and says whether it has that key.
+  /// Then it is the newest version of the key that is visible at `version`.
+  #[inline]
+  unsafe fn find_ge(&self, version: Version, key: &[u8]) -> (<A::Node as Node>::Pointer, bool) {
+    let mut same_key = false;
+    let (_, next) = self.descend(|nd_key, nd| {
+      self.cmp.compare(nd_key, key).then_with(|| {
+        // The newer version stands first.
+        let side = version.cmp(&nd.version());
+        same_key |= side.is_ge();
+        side
+      })
+    });
+    (next, same_key && next.offset() != self.tail.offset())
+  }
+
+  /// Finds the last node before all versions of `key`, and the first one that is not.
+  #[inline]
+  unsafe fn split_before(
+    &self,
+    key: &[u8],
+  ) -> (<A::Node as Node>::Pointer, <A::Node as Node>::Pointer) {
+    self.descend(|nd_key, _| self.cmp.compare(nd_key, key).then(cmp::Ordering::Greater))
+  }
+
+  /// Finds the last version of `key`, or the last node before it, and the first node behind them.
+  #[inline]
+  unsafe fn split_after(
+    &self,
+    key: &[u8],
+  ) -> (<A::Node as Node>::Pointer, <A::Node as Node>::Pointer) {
+    self.descend(|nd_key, _| self.cmp.compare(nd_key, key).then(cmp::Ordering::Less))
+  }
+
+  /// Finds the first node that `start` admits, or the tail. Of its key, versions newer than
+  /// `version` can be left out.
+  #[inline]
+  unsafe fn first_from(&self, version: Version, start: Bound<&[u8]>) -> <A::Node as Node>::Pointer {
+    match start {
+      Bound::Included(key) => self.find_ge(version, key).0,
+      Bound::Excluded(key) => self.split_after(key).1,
+      Bound::Unbounded => self.get_next(self.head, 0),
+    }
+  }
+
+  /// Finds the last node that `end` admits, or the head.
+  #[inline]
+  unsafe fn last_to(&self, end: Bound<&[u8]>) -> <A::Node as Node>::Pointer {
+    match end {
+      Bound::Included(key) => self.split_after(key).0,
+      Bound::Excluded(key) => self.split_before(key).0,
+      Bound::Unbounded => self.get_prev(self.tail, 0),
+    }
+  }
+
+  /// Finds the place of a key and version on every level and leaves it in `ins`.
+  ///
+  /// Returns the node that has both already as an error, and `ins` is empty then. Otherwise returns
+  /// the bytes of the key if another version has them and the options say to share them.
   ///
   /// ## Safety
-  /// - All initialized offsets in `ins` (`0..ins.height`) must belong to this skiplist's arena.
+  ///
+  /// - What `ins` holds must come from this list.
   unsafe fn find_splice(
     &self,
     version: Version,
     key: &[u8],
     ins: &mut Inserter<'_, <A::Node as Node>::Pointer>,
-    returned_when_found: bool,
-  ) -> (bool, Option<Pointer>, Option<<A::Node as Node>::Pointer>) {
-    let list_height = self.meta().height() as u32;
-    let cached_height = ins.height;
-    // Unconditionally invalidate the cached prefix before any link check, comparison,
-    // or descent so an early return or comparator panic never leaves a torn splice cache.
-    ins.height = 0;
+  ) -> Result<Option<Pointer>, <A::Node as Node>::Pointer> {
+    let list_height = self.meta().height() as usize;
+    // Emptied before anything can return or a comparator can panic. Splices are of use only if all
+    // levels belong to the same place.
+    let cached_height = core::mem::take(&mut ins.height) as usize;
 
-    let fast_compress = !matches!(
-      self.arena.options().compression_policy(),
-      CompressionPolicy::None
-    );
-
+    let mut level = list_height;
     let mut prev = self.head;
-    let mut level = list_height as usize;
-    let mut prev_found_key = None;
+    let mut next = self.tail;
+    let mut found_key = None;
 
+    // The place of the last insert, on the lowest level where no other node came between its two
+    // nodes since. If the new place is between them as well, it is so on every level above, and the
+    // search begins here. Otherwise it begins at the top.
     if cached_height == list_height {
-      let mut lvl = 0usize;
-      while lvl < list_height as usize {
-        let spl = ins.spl[lvl].assume_init();
-        let spl_prev = self.node_from_offset(spl.prev);
-        if self.get_next(spl_prev, lvl).offset() != spl.next {
-          lvl += 1;
+      for (lvl, spl) in ins.spl.iter().enumerate().take(list_height) {
+        let spl = spl.assume_init();
+        let spl_prev = self.arena.node_at(spl.prev);
+        if spl_prev.link(lvl).next_offset() != spl.next {
           continue;
         }
 
-        if spl.prev != self.head.offset() {
-          let (is_after, same_key) = self.key_is_after_node(spl_prev, version, key);
-          if !is_after {
-            level = list_height as usize;
-            prev = self.head;
-            prev_found_key = None;
-            break;
-          }
-          if same_key && fast_compress {
-            prev_found_key = Some(Pointer::new(spl_prev.key_offset(), spl_prev.key_size()));
-          }
+        let spl_next = self.arena.node_at(spl.next);
+        let before = if spl.prev == self.head.offset() {
+          cmp::Ordering::Less
+        } else {
+          self.compare_node(spl_prev, version, key, &mut found_key)
+        };
+        let behind = if before.is_ge() || spl.next == self.tail.offset() {
+          cmp::Ordering::Greater
+        } else {
+          self.compare_node(spl_next, version, key, &mut found_key)
+        };
+        if before.is_lt() && behind.is_gt() {
+          (level, prev, next) = (lvl, spl_prev, spl_next);
         }
-
-        if spl.next != self.tail.offset() {
-          let spl_next = self.node_from_offset(spl.next);
-          if !self.key_is_before_node(spl_next, version, key) {
-            level = list_height as usize;
-            prev = self.head;
-            prev_found_key = None;
-            break;
-          }
-        }
-
-        // `spl_prev < (key, version) < spl_next` strictly brackets the target at `lvl`.
-        // Always run level 0 so duplicate keys and Fast-compression key reuse at `spl.next`
-        // are caught while sequential tail appends do 0 extra key comparisons.
-        prev = spl_prev;
-        level = lvl.max(1);
         break;
       }
     }
 
-    let mut found = false;
-    let mut found_key = prev_found_key;
     for lvl in (0..level).rev() {
-      let mut fr = self.find_splice_for_level(version, key, lvl, prev);
-      if fr.splice.next.is_null() {
-        fr.splice.next = self.tail;
+      let splice = self.find_splice_for_level(version, key, lvl, prev, next);
+      if let Some(found) = splice.found {
+        return Err(found);
       }
-
-      found = fr.found;
-      if let Some(fk) = fr.found_key {
-        found_key.get_or_insert(fk);
-      }
-      if found && returned_when_found {
-        return (found, found_key, fr.curr);
-      }
+      found_key = found_key.or(splice.found_key);
+      (prev, next) = (splice.prev, splice.next);
       ins.spl[lvl].write(OffsetSplice {
-        prev: fr.splice.prev.offset(),
-        next: fr.splice.next.offset(),
+        prev: prev.offset(),
+        next: next.offset(),
       });
-      prev = fr.splice.prev;
     }
 
-    ins.height = list_height;
-    (found, found_key, None)
+    ins.height = list_height as u32;
+    Ok(found_key)
   }
 
-  /// Find the splice for the given level.
+  /// Finds the place of a key and version on one level, walking from `prev`. `next` is a node that
+  /// is known to be behind the place, or the tail.
   ///
   /// ## Safety
-  /// - `level` is less than `MAX_HEIGHT`.
-  /// - `start` must be allocated by self's arena.
+  ///
+  /// - `prev` and `next` must be nodes of this list, and the tower of `prev` higher than `level`.
   unsafe fn find_splice_for_level(
     &self,
     version: Version,
     key: &[u8],
     level: usize,
-    start: <A::Node as Node>::Pointer,
-  ) -> FindResult<<A::Node as Node>::Pointer> {
-    let mut prev = start;
+    mut prev: <A::Node as Node>::Pointer,
+    mut next: <A::Node as Node>::Pointer,
+  ) -> Splice<<A::Node as Node>::Pointer> {
+    let mut found = None;
     let mut found_key = None;
-    let fast_compress = !matches!(
-      self.arena.options().compression_policy(),
-      CompressionPolicy::None
-    );
-
     loop {
-      // Assume prev.key < key.
-      let next = self.get_next(prev, level);
-      if next.is_null() || next.offset() == self.tail.offset() {
-        // Tail node, so done.
-        return FindResult {
-          splice: Splice { prev, next },
-          found: false,
-          found_key,
-          curr: None,
-        };
+      let nd = self.get_next(prev, level);
+      if nd.offset() == next.offset() {
+        break;
       }
-
-      // offset is not zero, so we can safely dereference the next node ptr.
-      let next_key = next.get_key(&self.arena);
-      let cmp = self.cmp.compare(key, next_key);
-
-      match cmp {
-        // Keep moving right on this level.
-        cmp::Ordering::Greater => prev = next,
-        // Done for this level, since prev.key < key < next.key.
+      // Reached without `next` on the way only if the comparator contradicts itself.
+      if nd.offset() == self.tail.offset() {
+        next = nd;
+        break;
+      }
+      match self.compare_node(nd, version, key, &mut found_key) {
         cmp::Ordering::Less => {
-          return FindResult {
-            splice: Splice { prev, next },
-            found: false,
-            found_key,
-            curr: None,
-          };
+          prev = nd;
+          continue;
         }
-        cmp::Ordering::Equal => match next.version().cmp(&version) {
-          cmp::Ordering::Greater => {
-            if fast_compress && found_key.is_none() {
-              found_key = Some(Pointer::new(next.key_offset(), next.key_size()));
-            }
-            prev = next;
-          }
-          cmp::Ordering::Less => {
-            if fast_compress && found_key.is_none() {
-              found_key = Some(Pointer::new(next.key_offset(), next.key_size()));
-            }
-            return FindResult {
-              splice: Splice { prev, next },
-              found: false,
-              found_key,
-              curr: None,
-            };
-          }
-          cmp::Ordering::Equal => {
-            return FindResult {
-              splice: Splice { prev, next },
-              found: true,
-              found_key: Some(Pointer::new(next.key_offset(), next.key_size())),
-              curr: Some(next),
-            };
-          }
-        },
+        cmp::Ordering::Equal => found = Some(nd),
+        cmp::Ordering::Greater => {}
       }
+      next = nd;
+      break;
+    }
+    Splice {
+      prev,
+      next,
+      found,
+      found_key,
     }
   }
 
-  /// Returns `(is_strictly_after, same_key)` relative to `nd` under skiplist ordering
-  /// `(k1, v1) < (k2, v2)` iff `k1 < k2 || (k1 == k2 && v1 > v2)`.
+  /// Says where `nd` stands relative to a key and version. If it has the key and the options say to
+  /// share the bytes of a key among its versions, they are left in `found_key`.
   ///
   /// ## Safety
-  /// - The caller must ensure that the node is allocated by the arena and is not null.
-  unsafe fn key_is_after_node(
+  ///
+  /// - `nd` must be an entry of this list, not one of its ends.
+  #[inline]
+  unsafe fn compare_node(
     &self,
     nd: <A::Node as Node>::Pointer,
     version: Version,
     key: &[u8],
-  ) -> (bool, bool) {
-    let nd_key = self
-      .arena
-      .get_bytes(nd.key_offset() as usize, nd.key_size() as usize);
-    match self.cmp.compare(key, nd_key) {
-      cmp::Ordering::Less => (false, false),
-      cmp::Ordering::Greater => (true, false),
-      cmp::Ordering::Equal => (
-        matches!(version.cmp(&nd.version()), cmp::Ordering::Less),
-        true,
-      ),
-    }
-  }
-
-  /// Returns `true` iff `(key, version)` strictly precedes `nd` under skiplist ordering.
-  ///
-  /// ## Safety
-  /// - The caller must ensure that the node is allocated by the arena and is not null.
-  unsafe fn key_is_before_node(
-    &self,
-    nd: <A::Node as Node>::Pointer,
-    version: Version,
-    key: &[u8],
-  ) -> bool {
-    let nd_key = self
-      .arena
-      .get_bytes(nd.key_offset() as usize, nd.key_size() as usize);
-    match self.cmp.compare(key, nd_key) {
-      cmp::Ordering::Less => true,
-      cmp::Ordering::Greater => false,
-      cmp::Ordering::Equal => matches!(version.cmp(&nd.version()), cmp::Ordering::Greater),
-    }
+    found_key: &mut Option<Pointer>,
+  ) -> cmp::Ordering {
+    self
+      .cmp
+      .compare(nd.get_key(&self.arena), key)
+      .then_with(|| {
+        if self.arena.options().compression_policy() != CompressionPolicy::None {
+          *found_key = Some(Pointer::new(nd.key_offset(), nd.key_size()));
+        }
+        // The newer version stands first.
+        version.cmp(&nd.version())
+      })
   }
 
   #[inline]
@@ -1052,31 +818,26 @@ where
     let is_remove = key.is_remove();
     // SAFETY: `key` remains alive across `find_splice`, and any initialized offsets in `ins`
     // belong to this skiplist's arena.
-    let (found, found_key, ptr) = unsafe { self.find_splice(version, key.as_slice(), ins, true) };
-
-    if found {
-      drop(key);
-      let node_ptr = ptr.expect("the NodePtr cannot be `None` when we found");
-      let (value, _) = unsafe { node_ptr.get_value_with_pointer(&self.arena) };
-      let old = EntryRef::from_node(version, node_ptr, self, None, value);
-
-      if upsert {
-        return unsafe {
-          self.upsert_existing(
-            src,
+    let found_key = match unsafe { self.find_splice(version, key.as_slice(), ins) } {
+      Ok(found_key) => found_key,
+      Err(node) => {
+        drop(key);
+        if !upsert {
+          return Ok(Either::Left(self.entry(
             version,
-            old,
-            node_ptr,
-            is_remove,
-            value_input,
-            success,
-            failure,
-          )
-        };
+            node,
+            node.get_value_pointer(),
+          )));
+        }
+        if is_remove {
+          return Ok(self.clear_existing_value(version, node, success, failure));
+        }
+        return self
+          .arena
+          .allocate_and_update_value(src, &node, value_input.unwrap())
+          .map(|replaced| Either::Left(self.entry(version, node, replaced)));
       }
-
-      return Ok(Either::Left(if old.tombstone() { None } else { Some(old) }));
-    }
+    };
 
     #[cfg(all(test, feature = "std"))]
     if self.yield_now {
@@ -1110,12 +871,9 @@ where
     // discovered the node in the base level.
     for (i, spl_slot) in ins.spl.iter_mut().enumerate().take(height as usize) {
       let (mut prev, mut next) = if i < valid_spl_height {
-        let spl = unsafe { spl_slot.assume_init() };
         unsafe {
-          (
-            self.node_from_offset(spl.prev),
-            self.node_from_offset(spl.next),
-          )
+          let spl = spl_slot.assume_init();
+          (self.arena.node_at(spl.prev), self.arena.node_at(spl.next))
         }
       } else {
         (self.head, self.tail)
@@ -1136,30 +894,29 @@ where
         loop {
           let prev_offset = prev.offset();
           let next_offset = next.offset();
-          unlinked_node.write_tower(&self.arena, i, prev_offset, next_offset);
+          // Nobody else sees this level of the node yet. The CAS below publishes both links.
+          let link = unlinked_node.link(i);
+          link.store_prev_offset(prev_offset, Ordering::Relaxed);
+          link.store_next_offset(next_offset, Ordering::Relaxed);
 
           // Check whether next has an updated link to prev. If it does not,
           // that can mean one of two things:
           //   1. The thread that added the next node hasn't yet had a chance
           //      to add the prev link (but will shortly).
           //   2. Another thread has added a new node between prev and next.
-          //
-          // Safety: we already check next is not null
-          let next_prev_offset = next.prev_offset(&self.arena, i);
+          let next_prev_offset = next.link(i).prev_offset();
           if next_prev_offset != prev_offset {
             // Determine whether #1 or #2 is true by checking whether prev
             // is still pointing to next. As long as the atomic operations
             // have at least acquire/release semantics (no need for
             // sequential consistency), this works, as it is equivalent to
             // the "publication safety" pattern.
-            let prev_next_offset = prev.next_offset(&self.arena, i);
+            let prev_next_offset = prev.link(i).next_offset();
             if prev_next_offset == next_offset {
               // Case #1 holds: help update `next.prev_offset` to `prev_offset`.
               // Release carries forward happens-before from `prev`'s publication
               // (Acquire-loaded above) to backward traversals reading `next.prev_offset`.
-              let _ = next.cas_prev_offset(
-                &self.arena,
-                i,
+              let _ = next.link(i).cas_prev_offset(
                 next_prev_offset,
                 prev_offset,
                 Ordering::Release,
@@ -1170,9 +927,7 @@ where
 
           // Release publishes `unlinked_node`'s key, value, metadata, and level-`i`
           // tower links to forward traversals Acquire-loading `prev.next_offset`.
-          match prev.cas_next_offset(
-            &self.arena,
-            i,
+          match prev.link(i).cas_next_offset(
             next_offset,
             unlinked_node.offset(),
             Ordering::Release,
@@ -1195,9 +950,7 @@ where
 
               // Release publishes `unlinked_node` to backward traversals Acquire-loading
               // `next.prev_offset` and orders this link after `prev.cas_next_offset`.
-              let _ = next.cas_prev_offset(
-                &self.arena,
-                i,
+              let _ = next.link(i).cas_prev_offset(
                 prev_offset,
                 unlinked_node.offset(),
                 Ordering::Release,
@@ -1210,56 +963,56 @@ where
               });
               break;
             }
-
             Err(_) => {
               // CAS failed. We need to recompute prev and next. It is unlikely to
               // be helpful to try to use a different level as we redo the search,
               // because it is unlikely that lots of nodes are inserted between prev
               // and next.
-              let mut fr =
-                self.find_splice_for_level(version, unlinked_node.get_key(&self.arena), i, prev);
-              if fr.splice.next.is_null() {
-                fr.splice.next = self.tail;
-              }
-              if fr.found {
+              //
+              // `next` is still behind the place: nodes are only ever added.
+              let splice = self.find_splice_for_level(
+                version,
+                unlinked_node.get_key(&self.arena),
+                i,
+                prev,
+                next,
+              );
+              if let Some(node) = splice.found {
                 if i != 0 {
                   panic!("how can another thread have inserted a node at a non-base level?");
                 }
 
-                let node_ptr = fr
-                  .curr
-                  .expect("the current should not be `None` when we found");
-                let (value, _) = node_ptr.get_value_with_pointer(&self.arena);
-                let old = EntryRef::from_node(version, node_ptr, self, None, value);
-
-                if upsert {
-                  if is_remove {
-                    guard.dealloc_all();
-                    return Ok(self.clear_existing_value(version, node_ptr, success, failure));
-                  } else if guard.inline_value().is_some() {
-                    let (new_val_off, new_val_len) = guard.dealloc_prefix_keep_value();
-                    node_ptr.update_value(&self.arena, new_val_off, new_val_len);
-                    return Ok(Either::Left(if old.tombstone() { None } else { Some(old) }));
-                  } else {
-                    guard.dealloc_all();
-                    node_ptr.update_value(&self.arena, node_ptr.offset(), 0);
-                    return Ok(Either::Left(if old.tombstone() { None } else { Some(old) }));
-                  }
+                if !upsert {
+                  guard.dealloc_all();
+                  return Ok(Either::Left(self.entry(
+                    version,
+                    node,
+                    node.get_value_pointer(),
+                  )));
                 }
-
-                guard.dealloc_all();
-                return Ok(Either::Left(if old.tombstone() { None } else { Some(old) }));
+                if is_remove {
+                  guard.dealloc_all();
+                  return Ok(self.clear_existing_value(version, node, success, failure));
+                }
+                let (offset, len) = if guard.inline_value().is_some() {
+                  guard.dealloc_prefix_keep_value()
+                } else {
+                  guard.dealloc_all();
+                  (node.offset(), 0)
+                };
+                let replaced = node.update_value(&self.arena, offset, len);
+                return Ok(Either::Left(self.entry(version, node, replaced)));
               }
 
               if i == 0 {
-                if let Some(p) = fr.found_key {
+                if let Some(p) = splice.found_key {
                   // Only safe before level-0 publication while `unlinked_node` is not yet reachable.
                   guard.reuse_key(&unlinked_node, p, height as u8);
                 }
               }
 
-              prev = fr.splice.prev;
-              next = fr.splice.next;
+              prev = splice.prev;
+              next = splice.next;
             }
           }
         }
@@ -1277,50 +1030,28 @@ where
   }
 
   #[inline]
-  unsafe fn clear_existing_value<'a>(
+  fn clear_existing_value<'a>(
     &'a self,
     version: Version,
-    old_node: <A::Node as Node>::Pointer,
+    node: <A::Node as Node>::Pointer,
     success: Ordering,
     failure: Ordering,
   ) -> UpdateOk<'a, C, A, R> {
-    match old_node.clear_value(&self.arena, success, failure) {
-      Ok(_) => Either::Left(None),
-      Err((offset, len)) => {
-        let pointer = ValuePointerType::new(offset, len);
-        let value =
-          old_node.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
-        Either::Right(Err(EntryRef::from_node_with_pointer(
-          version, old_node, self, None, value,
-        )))
-      }
+    match node.clear_value(&self.arena, success, failure) {
+      Ok(()) => Either::Left(None),
+      Err(current) => Either::Right(Err(EntryRef::new(version, node, self, current))),
     }
   }
 
-  #[allow(clippy::too_many_arguments)]
-  unsafe fn upsert_existing<'a, E, S, VF>(
+  /// Returns the entry of `node` with the value that it had at `value`, `None` for a tombstone.
+  #[inline]
+  fn entry<'a>(
     &'a self,
-    src: &mut S,
     version: Version,
-    old: EntryRef<'a, MaybeTombstone, C, A, R>,
-    old_node: <A::Node as Node>::Pointer,
-    is_remove: bool,
-    value_input: Option<ValueInput<'_, VF>>,
-    success: Ordering,
-    failure: Ordering,
-  ) -> Result<UpdateOk<'a, C, A, R>, Either<E, Error>>
-  where
-    S: AllocSource<A::Allocator>,
-    VF: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
-  {
-    if is_remove {
-      Ok(self.clear_existing_value(version, old_node, success, failure))
-    } else {
-      self
-        .arena
-        .allocate_and_update_value(src, &old_node, value_input.unwrap())
-        .map(|_| Either::Left(if old.tombstone() { None } else { Some(old) }))
-    }
+    node: <A::Node as Node>::Pointer,
+    value: ValuePointer,
+  ) -> Option<EntryRef<'a, MaybeTombstone, C, A, R>> {
+    (value.value_len != REMOVE).then(|| EntryRef::new(version, node, self, value))
   }
 }
 

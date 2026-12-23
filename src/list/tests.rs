@@ -13,6 +13,7 @@ mod codes;
 mod memory;
 mod model;
 mod search;
+mod walk;
 mod write;
 
 fn arena<M: Memory>(capacity: u32) -> M::Arena {

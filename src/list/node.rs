@@ -141,7 +141,7 @@ pub enum Direction {
 /// the link that it finds (3). **Equal codes say nothing.** Then the keys have to be compared, and
 /// the code of the later one relative to the earlier one is a new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Code(pub(super) u32);
+pub(crate) struct Code(pub(super) u32);
 
 /// How many columns a code can count. Keys that have more in common look the same to it.
 pub(super) const MOST: u32 = 255;
@@ -168,6 +168,25 @@ impl Code {
           Direction::Down => column,
         },
     )
+  }
+
+  /// The code of a key whose order is not that of its bytes: a number that is larger for a later
+  /// key, turned round as a column is. It is the same wherever the key stands, so the rules above
+  /// hold for it too.
+  #[inline(always)]
+  pub(crate) const fn from_summary(summary: u32) -> Self {
+    Self(!summary)
+  }
+
+  /// How many columns two keys have in common that have this code relative to the same key.
+  #[inline(always)]
+  pub(super) const fn columns(self) -> u32 {
+    let shared = self.0 >> 24;
+    if shared < MOST {
+      shared + 1
+    } else {
+      MOST
+    }
   }
 }
 

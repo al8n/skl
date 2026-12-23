@@ -17,15 +17,18 @@ use rarena_allocator::offset::{Allocator, Error as ArenaError};
 mod memory;
 mod node;
 mod order;
+mod search;
 
 pub use node::Direction;
 pub use order::{Ascend, Descend, Order};
 
 pub(crate) use memory::{Local, Memory, Shared, Space};
-pub(crate) use node::{MAX_HEIGHT, MAX_KEY};
+pub(crate) use node::{Code, MAX_HEIGHT, MAX_KEY};
+pub(crate) use order::{Key, Probe};
+pub(crate) use search::Stand;
 
 use memory::{Header, Word, BLOCK, BLOCK_ALIGN, HEAD, TAIL};
-use node::{key_at, Code, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION};
+use node::{key_at, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION};
 
 /// A list of entries in an arena.
 ///
@@ -225,6 +228,62 @@ impl<O, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
   #[inline(always)]
   unsafe fn bytes(&self, offset: usize, len: usize) -> &[u8] {
     slice::from_raw_parts(self.base.as_ptr().add(offset), len)
+  }
+
+  /// # Safety
+  /// `node` is an entry of this list.
+  #[inline(always)]
+  unsafe fn entry(&self, node: Node) -> Entry<'_, O, M, VERSIONS> {
+    // `Acquire`, because the value can be younger than the link that led here.
+    let value = Value(self.value(node).load(Acquire));
+    Entry {
+      list: self,
+      node,
+      value,
+    }
+  }
+}
+
+/// An entry of a list, with the value that it had when it was found.
+pub(crate) struct Entry<'a, O, M: Memory, const VERSIONS: bool> {
+  list: &'a List<O, M, VERSIONS>,
+  node: Node,
+  value: Value,
+}
+
+impl<O, M: Memory, const VERSIONS: bool> Clone for Entry<'_, O, M, VERSIONS> {
+  #[inline(always)]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<O, M: Memory, const VERSIONS: bool> Copy for Entry<'_, O, M, VERSIONS> {}
+
+impl<'a, O, M: Memory, const VERSIONS: bool> Entry<'a, O, M, VERSIONS> {
+  #[inline]
+  pub(crate) const fn list(&self) -> &'a List<O, M, VERSIONS> {
+    self.list
+  }
+
+  #[inline]
+  pub(crate) fn key(&self) -> &'a [u8] {
+    // SAFETY: `node` is an entry of the list.
+    unsafe { self.list.key(self.node) }
+  }
+
+  /// Returns the value, `None` if the entry was removed when it was found.
+  #[inline]
+  pub(crate) fn value(&self) -> Option<&'a [u8]> {
+    // SAFETY: `value` was loaded from an entry of the list.
+    unsafe { self.list.value_bytes(self.value) }
+  }
+
+  /// Returns the version, 0 if entries have none.
+  #[inline]
+  pub(crate) fn version(&self) -> u64 {
+    // SAFETY: `node` is an entry of the list.
+    unsafe { self.list.version(self.node) }
   }
 }
 

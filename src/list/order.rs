@@ -51,52 +51,58 @@ impl Order for Descend {
   }
 }
 
-/// A key that is looked for, or that is on its way into the list.
+/// What a search looks for. It stands for a key that the list has or could have.
+///
+/// One that contradicts the order of the list is not found, or something else is.
+pub(crate) trait Probe {
+  /// The code of the key relative to one that stands before it and has `shared` columns in common
+  /// with it.
+  fn code(&self, shared: u32) -> Code;
+
+  /// Returns on which side of the probe a key of the list stands, and how many columns both have in
+  /// common. At least `known` are known to be the same.
+  fn compare(&self, key: &[u8], known: u32) -> (cmp::Ordering, u32);
+}
+
+/// A probe that has the bytes of its key.
 #[derive(Debug)]
-pub(super) struct Probe<'a, O> {
-  pub(super) key: &'a [u8],
-  pub(super) order: &'a O,
+pub(crate) struct Key<'a, O> {
+  bytes: &'a [u8],
+  order: &'a O,
 }
 
-impl<O> Clone for Probe<'_, O> {
+impl<'a, O> Key<'a, O> {
   #[inline(always)]
-  fn clone(&self) -> Self {
-    *self
+  pub(crate) const fn new(bytes: &'a [u8], order: &'a O) -> Self {
+    Self { bytes, order }
   }
 }
 
-impl<O> Copy for Probe<'_, O> {}
-
-impl<O: Order> Probe<'_, O> {
-  /// The code of the key relative to one that has `shared` columns in common with it.
+impl<O: Order> Probe for Key<'_, O> {
   #[inline(always)]
-  pub(super) fn code(&self, shared: u32) -> Code {
-    code(self.order, self.key, shared)
+  fn code(&self, shared: u32) -> Code {
+    code(self.order, self.bytes, shared)
   }
 
-  /// Compares a key of the list with this one. Returns on which side of this one it stands, and how
-  /// many columns both have in common. At least `known` are.
   #[inline(always)]
-  pub(super) fn compare(&self, other: &[u8], known: u32) -> (cmp::Ordering, u32) {
+  fn compare(&self, key: &[u8], known: u32) -> (cmp::Ordering, u32) {
     match O::BYTES {
-      Some(Direction::Up) => compare(other, self.key, known),
+      Some(Direction::Up) => compare(key, self.bytes, known),
       Some(Direction::Down) => {
-        let (side, shared) = compare(other, self.key, known);
+        let (side, shared) = compare(key, self.bytes, known);
         (side.reverse(), shared)
       }
-      None => (self.order.compare(other, self.key), 0),
+      None => (self.order.compare(key, self.bytes), 0),
     }
   }
 }
 
-/// The code of a key relative to one that has `shared` columns in common with it.
-///
-/// If the order is not that of the bytes, it is the summary of the key, turned round as the columns
-/// are. That one is the same wherever the key stands, so the rules of [`Code`] hold for it as well.
+/// The code of a key relative to one that stands before it and has `shared` columns in common with
+/// it.
 #[inline(always)]
 pub(super) fn code<O: Order>(order: &O, key: &[u8], shared: u32) -> Code {
   match O::BYTES {
     Some(direction) => Code::new(key, shared, direction),
-    None => Code(!order.summary(key)),
+    None => Code::from_summary(order.summary(key)),
   }
 }

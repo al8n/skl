@@ -6,7 +6,7 @@ use std::vec::Vec;
 
 use crate::list::{
   node::{compare, Code, Direction, Link, Node, Shape, Value, MAX_HEIGHT, MAX_KEY, MOST},
-  order::{code, Ascend, Descend, Order, Probe},
+  order::{code, Ascend, Descend, Key, Order, Probe},
 };
 
 struct Row {
@@ -97,10 +97,7 @@ fn a_comparison_can_begin_where_the_keys_are_known_to_part() {
           assert_eq!(compare(a, b, known), (side, shared));
         }
       }
-      let probe = Probe {
-        key: b,
-        order: &Descend,
-      };
+      let probe = Key::new(b, &Descend);
       assert_eq!(probe.compare(a, shared), (side.reverse(), shared));
     }
   }
@@ -126,6 +123,13 @@ fn the_larger_code_is_the_earlier_key() {
           if code_b > code_k {
             decided += 1;
             assert_eq!(code_of(k, b, direction), code_k, "{k:x?} at {b:x?}");
+          } else {
+            // The comparison that has to decide can begin behind what the codes say.
+            let (_, shared) = compare(b, k, 0);
+            assert!(
+              code_b.columns() <= shared,
+              "{b:x?} and {k:x?}, behind {a:x?}"
+            );
           }
         }
       }
@@ -160,10 +164,7 @@ fn another_order_can_bring_a_summary() {
       let (code_a, code_b) = (code(&Numbers, a, 0), code(&Numbers, b, 7));
       assert!(code_a >= code_b);
       assert_eq!(code_a > code_b, number(a) >> 32 < number(b) >> 32);
-      let probe = Probe {
-        key: b,
-        order: &Numbers,
-      };
+      let probe = Key::new(b, &Numbers);
       assert_eq!(probe.compare(a, 0), (Ordering::Less, 0));
       assert_eq!(probe.code(3), code_b);
     }

@@ -40,7 +40,7 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Install Rust
       run: rustup update stable && rustup default stable
     - name: Check formatting
@@ -57,7 +57,7 @@ jobs:
           - windows-latest
     runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Install Rust
       # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
       run: rustup update stable --no-self-update && rustup default stable
@@ -90,7 +90,7 @@ jobs:
           - wasm32-wasip2
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Cache cargo build and registry
         uses: actions/cache@v4
         with:
@@ -121,7 +121,7 @@ jobs:
           - windows-latest
     runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Cache cargo build and registry
       uses: actions/cache@v4
       with:
@@ -166,7 +166,7 @@ jobs:
           - windows-latest
     runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Cache cargo build and registry
       uses: actions/cache@v4
       with:
@@ -198,7 +198,7 @@ jobs:
           # - windows-latest
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Cache cargo build and registry
         uses: actions/cache@v4
         with:
@@ -224,7 +224,7 @@ jobs:
     name: valgrind
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust ${{ env.stable }}
         uses: actions-rs/toolchain@v1
         with:
@@ -301,7 +301,7 @@ jobs:
             target: powerpc64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Cache cargo build and registry
         uses: actions/cache@v4
         with:
@@ -364,7 +364,7 @@ jobs:
             target: powerpc64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Cache cargo build and registry
         uses: actions/cache@v4
         with:
@@ -383,7 +383,7 @@ jobs:
     name: docs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Cache cargo build and registry
         uses: actions/cache@v4
         with:
@@ -415,7 +415,7 @@ jobs:
       - sanitizer
       - valgrind
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install latest nightly
         uses: actions-rs/toolchain@v1
         with:

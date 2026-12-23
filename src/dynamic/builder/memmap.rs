@@ -112,6 +112,7 @@ impl<C: BytesComparator> Builder<C> {
 
     let Self { options, cmp } = self;
     let magic_version = options.magic_version();
+    let path = path_builder().map_err(Either::Left)?;
 
     #[allow(clippy::bind_instead_of_map)]
     options
@@ -124,7 +125,8 @@ impl<C: BytesComparator> Builder<C> {
       .with_truncate(false)
       .with_append(false)
       .with_maximum_alignment(max_align)
-      .map_with_path_builder::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator, _, _>(path_builder)
+      .map::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator, _>(path)
+      .map_err(Either::Right)
       .and_then(|arena| {
         if rarena_allocator::offset::Allocator::magic_version(&arena) != CURRENT_VERSION {
           return Err(Either::Right(bad_version()));
@@ -134,7 +136,8 @@ impl<C: BytesComparator> Builder<C> {
           .map_err(invalid_data)
           .and_then(|map| {
             let flags = map.meta().flags();
-            let node_flags = <<<T::Constructable as Constructable>::Allocator as Sealed>::Node as Node>::flags();
+            let node_flags =
+              <<<T::Constructable as Constructable>::Allocator as Sealed>::Node as Node>::flags();
 
             if flags != node_flags {
               return Err(flags_mismtach(flags, node_flags));

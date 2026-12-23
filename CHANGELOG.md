@@ -136,3 +136,7 @@
 - Relax audited `Ordering::SeqCst` atomics in node tower linking, height updates, and MVCC version-bound updates to `Ordering::Release`/`Ordering::Relaxed` paired with `Ordering::Acquire` readers.
 - Guard retry-path key-pointer reuse to level 0 and preserve the node's allocated height.
 - Add portable deterministic cross-arch ABBA and Valgrind Callgrind (`Ir`/`D1mr`/`DLmr`) benchmark suite and CI workflow.
+- **Breaking**: Move to `rarena-allocator` 0.8. An entry is one allocation (node, tower, key and value in a row), a file carries the allocator's format v1, and files of older versions are refused.
+- `Options::with_recovery_mode` says what happens to the free list that a file keeps. `Freelist::None` stays the default; if a map profits from a list, take `Freelist::Pessimistic`.
+- Fix: `insert` no longer walks the bottom level from its first entry.
+- Add `writer` and `writer_owned` to every `SkipMap`: a handle for many inserts that has its own piece of the arena and remembers its last position.

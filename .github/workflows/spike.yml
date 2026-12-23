@@ -1,0 +1,119 @@
+name: Spike
+
+on:
+  push:
+    branches:
+      - 'spike/one-list-core'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+jobs:
+  core:
+    name: core
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          rustup update stable --no-self-update && rustup default stable && rustc -vV
+          lscpu | tee "$RUNNER_TEMP/out/lscpu.txt"
+
+      - name: Compile everything and show every error
+        run: |
+          cargo check --all-features --all-targets --keep-going 2>&1 | tee "$RUNNER_TEMP/out/check.txt"
+
+      - name: Test the list
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --all-features --lib --no-fail-fast list:: 2>&1 | tee "$RUNNER_TEMP/out/list.txt"
+
+      - name: Test the rest
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --all-features --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/out/test.txt"
+
+      - name: Lint and document
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          cargo clippy --all-features 2>&1 | tee "$RUNNER_TEMP/out/clippy.txt" || status=1
+          RUSTDOCFLAGS="-Dwarnings" cargo doc --no-deps --all-features 2>&1 | tee "$RUNNER_TEMP/out/doc.txt" || status=1
+          exit "$status"
+
+      - name: Upload what the compiler and the tests say
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: check
+          path: ${{ runner.temp }}/out
+
+      - name: Measure
+        if: ${{ !cancelled() }}
+        env:
+          SKL_BENCH_ENTRIES: '65536 1048576'
+        run: |
+          cargo bench --all-features --bench memtable -- --quick --noplot '/(skl|crossbeam|arenaskiplist)' 2>&1 |
+            grep -v '^Benchmarking' | tee "$RUNNER_TEMP/out/memtable.txt"
+
+      - name: Upload the times
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: times
+          path: ${{ runner.temp }}/out
+
+      - name: Install nightly
+        if: ${{ !cancelled() }}
+        run: rustup toolchain install nightly --component miri,rust-src --profile minimal
+
+      - name: Threads under ThreadSanitizer
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --all-features --lib list:: 2>&1 |
+            tee "$RUNNER_TEMP/out/tsan.txt"
+
+      - name: The list under Miri
+        if: ${{ !cancelled() }}
+        env:
+          BASE: -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check
+        run: |
+          status=0
+          run() {
+            echo "::group::$1: $2 $3"
+            MIRIFLAGS="$BASE $1" cargo +nightly miri test --lib --all-features --target "$2" "$3" 2>&1 |
+              tee -a "$RUNNER_TEMP/out/miri.txt" || status=1
+            echo "::endgroup::"
+          }
+          run "" x86_64-unknown-linux-gnu list::
+          run "-Zmiri-tree-borrows" x86_64-unknown-linux-gnu list::
+          run "" i686-unknown-linux-gnu list::
+          run "-Zmiri-tree-borrows" s390x-unknown-linux-gnu list::
+          run "-Zmiri-many-seeds=0..48" x86_64-unknown-linux-gnu list::tests::threads
+          run "-Zmiri-many-seeds=0..16 -Zmiri-tree-borrows" x86_64-unknown-linux-gnu list::tests::threads
+          exit "$status"
+
+      - name: Upload the rest
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: miri
+          path: ${{ runner.temp }}/out

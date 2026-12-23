@@ -308,6 +308,19 @@ impl ValuePointer for AtomicValuePointer {
       .map(decode_value_pointer)
       .map_err(decode_value_pointer)
   }
+
+  #[inline]
+  fn replace(&self, old: (u32, u32), offset: u32, len: u32) -> Result<(), (u32, u32)> {
+    let old = encode_value_pointer(old.0, old.1);
+    let new = encode_value_pointer(offset, len);
+    // `Release` shows the bytes of the value to those who acquire it. A failure returns the value of
+    // another thread, and the caller reads it.
+    self
+      .0
+      .compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire)
+      .map(|_| ())
+      .map_err(decode_value_pointer)
+  }
 }
 
 /// Link to the previous and next node.

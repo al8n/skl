@@ -787,3 +787,79 @@ fn an_insert_returns_what_it_replaced() {
     }
   );
 }
+
+/// A removed entry has no value, so `get_or_insert` gives it one and says so.
+#[test]
+fn a_removed_entry_can_be_inserted_again() {
+  macro_rules! value {
+    ($entry:expr) => {{
+      $entry.map(|entry| {
+        let value: &[u8] = &entry.value();
+        value.to_vec()
+      })
+    }};
+  }
+
+  const THREADS: usize = 3;
+  const ROUNDS: usize = if cfg!(miri) { 10 } else { 2_000 };
+
+  both_lists!(
+    (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
+    Probe::new(Order::Ascend),
+    |map| {
+      let k = b"k".as_slice();
+      map.insert(k, b"first".as_slice()).unwrap();
+      map.remove(k).unwrap();
+      assert!(map.get(k).is_none());
+      for new in [b"second".as_slice(), b""] {
+        assert_eq!(value!(map.get_or_insert(k, new).unwrap()), None);
+        assert_eq!(value!(map.get(k)).as_deref(), Some(new));
+        let kept = map.get_or_insert(k, b"other".as_slice()).unwrap();
+        assert_eq!(value!(kept).as_deref(), Some(new));
+        assert_eq!(value!(map.get(k)).as_deref(), Some(new));
+        map.remove(k).unwrap();
+        // A second removal has nothing to do.
+        assert!(map.get_or_remove(k).unwrap().is_none());
+        assert!(map.get(k).is_none());
+      }
+      assert_eq!(map.len(), 1);
+
+      // One of many is the first, and all others get its value.
+      for _ in 0..ROUNDS {
+        map.remove(k).unwrap();
+        let answers: Vec<_> = std::thread::scope(|s| {
+          let threads: Vec<_> = (0..THREADS as u8)
+            .map(|t| {
+              let map = &map;
+              s.spawn(move || (t, value!(map.get_or_insert(k, [t].as_slice()).unwrap())))
+            })
+            .collect();
+          threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let first: Vec<_> = answers.iter().filter(|(_, kept)| kept.is_none()).collect();
+        assert_eq!(first.len(), 1, "{answers:?}");
+        let winner = Some(vec![first[0].0]);
+        assert!(answers
+          .iter()
+          .all(|(_, kept)| kept.is_none() || *kept == winner));
+        assert_eq!(value!(map.get(k)), winner);
+      }
+    }
+  );
+
+  both_lists!(
+    (GenVersions<[u8], [u8], Probe>, DynVersions<Probe>),
+    Probe::new(Order::Ascend),
+    |map| {
+      let k = b"k".as_slice();
+      map.insert(3, k, b"old".as_slice()).unwrap();
+      map
+        .compare_remove(3, k, Atomic::AcqRel, Atomic::Acquire)
+        .unwrap();
+      let new = b"new".as_slice();
+      assert!(map.get_or_insert(3, k, new).unwrap().is_none());
+      assert_eq!(value!(map.get(3, k)).as_deref(), Some(new));
+      assert_eq!(map.len(), 1);
+    }
+  );
+}

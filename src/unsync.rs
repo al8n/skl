@@ -294,6 +294,16 @@ impl ValuePointer for UnsyncValuePointer {
       Ok((offset, size))
     }
   }
+
+  #[inline]
+  fn replace(&self, old: (u32, u32), offset: u32, len: u32) -> Result<(), (u32, u32)> {
+    let now = self.load();
+    if now != old {
+      return Err(now);
+    }
+    self.swap(offset, len);
+    Ok(())
+  }
 }
 
 /// Link to the previous and next node.

@@ -482,6 +482,9 @@ mod sealed {
       success: Ordering,
       failure: Ordering,
     ) -> Result<(u32, u32), (u32, u32)>;
+
+    /// Puts a value in the place of `old`. Fails with what is there instead.
+    fn replace(&self, old: (u32, u32), offset: u32, size: u32) -> Result<(), (u32, u32)>;
   }
 
   /// The links of a node on one level. Loads acquire what the store of the offset released: the
@@ -653,6 +656,26 @@ mod sealed {
         arena.increase_discarded(old_len);
       }
       ValuePointerType::new(old_offset, old_len)
+    }
+
+    /// Gives a removed entry a value. `removed` is what it had when it was found. Fails with the value
+    /// that another thread has given it meanwhile.
+    #[inline]
+    fn insert_value(
+      &self,
+      removed: ValuePointerType,
+      offset: u32,
+      value_size: u32,
+    ) -> Result<(), ValuePointerType> {
+      self
+        .node()
+        .value_pointer()
+        .replace(
+          (removed.value_offset, removed.value_len),
+          offset,
+          value_size,
+        )
+        .map_err(|(offset, len)| ValuePointerType::new(offset, len))
     }
 
     /// Marks the entry as removed. Fails with the value that another thread has given it meanwhile.
@@ -1588,39 +1611,47 @@ mod sealed {
     }
 
     /// Writes a new value for `node` and returns where the old one lies.
+    ///
+    /// With `removed`, the value only takes the place of this tombstone. If another thread has put a
+    /// value there meanwhile, that one stays and is returned.
     #[inline]
     fn allocate_and_update_value<'a, E, S, VF>(
       &'a self,
       src: &mut S,
       node: &<Self::Node as Node>::Pointer,
       value_input: ValueInput<'_, VF>,
+      removed: Option<ValuePointerType>,
     ) -> Result<ValuePointerType, Either<E, Error>>
     where
       S: AllocSource<Self::Allocator>,
       VF: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
     {
-      match value_input {
+      // Returns what was there, and whether the new value is there now.
+      let update = |offset, len| match removed {
+        None => (node.update_value(self, offset, len), true),
+        Some(removed) => match node.insert_value(removed, offset, len) {
+          Ok(()) => (removed, true),
+          Err(current) => (current, false),
+        },
+      };
+
+      let vb = match value_input {
         ValueInput::Slice(bytes) => {
           if bytes.is_empty() {
-            return Ok(node.update_value(self, node.offset(), 0));
+            return Ok(update(node.offset(), 0).0);
           }
           let mut vb = src
             .alloc_uninit(bytes.len() as u32)
             .map_err(|e| Either::Right(e.into()))?;
           vb.put_slice(bytes)
             .expect("vacant buffer capacity matches slice length");
-          let span = vb.commit_and_trim();
-          let slack = span.memory_size() - span.len();
-          if slack > 0 {
-            self.increase_discarded(slack);
-          }
-          Ok(node.update_value(self, span.offset(), span.len()))
+          vb
         }
         ValueInput::Builder { max_size, fill } => {
           if max_size == 0 {
             let mut dbutils_vb = unsafe { VacantBuffer::new(0, NonNull::dangling()) };
             let _ = fill(&mut dbutils_vb).map_err(Either::Left)?;
-            return Ok(node.update_value(self, node.offset(), 0));
+            return Ok(update(node.offset(), 0).0);
           }
           let mut vb = src
             .alloc_uninit(max_size)
@@ -1636,21 +1667,27 @@ mod sealed {
 
           if actual_len == 0 {
             drop(vb);
-            return Ok(node.update_value(self, node.offset(), 0));
+            return Ok(update(node.offset(), 0).0);
           }
 
           // SAFETY: All `max_size >= actual_len` bytes in `spare` were zero-initialized above.
           unsafe {
             vb.advance_init(actual_len);
           }
-          let span = vb.commit_and_trim();
-          let slack = span.memory_size() - span.len();
-          if slack > 0 {
-            self.increase_discarded(slack);
-          }
-          Ok(node.update_value(self, span.offset(), span.len()))
+          vb
+        }
+      };
+
+      let (value, updated) = update(vb.offset(), vb.len());
+      if updated {
+        // From here on, the bytes belong to the node. Otherwise dropping `vb` gives them back.
+        let span = vb.commit_and_trim();
+        let slack = span.memory_size() - span.len();
+        if slack > 0 {
+          self.increase_discarded(slack);
         }
       }
+      Ok(value)
     }
 
     fn max_key_size(&self) -> usize;

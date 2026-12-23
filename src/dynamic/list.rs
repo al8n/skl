@@ -822,19 +822,19 @@ where
       Ok(found_key) => found_key,
       Err(node) => {
         drop(key);
-        if !upsert {
-          return Ok(Either::Left(self.entry(
-            version,
-            node,
-            node.get_value_pointer(),
-          )));
+        let value = node.get_value_pointer();
+        // A removed entry has no value to keep, so it gets the new one.
+        let inserts = !is_remove && value.value_len == REMOVE;
+        if !upsert && !inserts {
+          return Ok(Either::Left(self.entry(version, node, value)));
         }
         if is_remove {
           return Ok(self.clear_existing_value(version, node, success, failure));
         }
+        let removed = (!upsert).then_some(value);
         return self
           .arena
-          .allocate_and_update_value(src, &node, value_input.unwrap())
+          .allocate_and_update_value(src, &node, value_input.unwrap(), removed)
           .map(|replaced| Either::Left(self.entry(version, node, replaced)));
       }
     };
@@ -982,13 +982,11 @@ where
                   panic!("how can another thread have inserted a node at a non-base level?");
                 }
 
-                if !upsert {
+                let value = node.get_value_pointer();
+                let inserts = !is_remove && value.value_len == REMOVE;
+                if !upsert && !inserts {
                   guard.dealloc_all();
-                  return Ok(Either::Left(self.entry(
-                    version,
-                    node,
-                    node.get_value_pointer(),
-                  )));
+                  return Ok(Either::Left(self.entry(version, node, value)));
                 }
                 if is_remove {
                   guard.dealloc_all();
@@ -1000,8 +998,21 @@ where
                   guard.dealloc_all();
                   (node.offset(), 0)
                 };
-                let replaced = node.update_value(&self.arena, offset, len);
-                return Ok(Either::Left(self.entry(version, node, replaced)));
+                if upsert {
+                  let replaced = node.update_value(&self.arena, offset, len);
+                  return Ok(Either::Left(self.entry(version, node, replaced)));
+                }
+                let value = match node.insert_value(value, offset, len) {
+                  Ok(()) => value,
+                  Err(current) => {
+                    if len > 0 {
+                      // No entry has these bytes.
+                      self.arena.dealloc(offset, len);
+                    }
+                    current
+                  }
+                };
+                return Ok(Either::Left(self.entry(version, node, value)));
               }
 
               if i == 0 {

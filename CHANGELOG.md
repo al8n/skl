@@ -146,6 +146,7 @@
 - Fix: where both ends of `iter_all` or `range_all` meet within one key, no version is lost. The dynamic iterators order both ends with the comparator of the map, not by bytes.
 - Fix: `EntryRef::next` and `EntryRef::prev` of a map with versions lead to another key, not to an older version of the same one. They lead to the next version only from an entry of `iter_all` or `range_all`.
 - Fix: iterating no longer panics if an entry is removed at the same time, a failed `remove` no longer races with the insert that it lost to, and concurrent inserts of one key no longer report the same old value twice.
+- Fix: `get_or_insert` gives a removed entry the new value. It answered `None`, which says that the value was inserted, and stored nothing.
 - Fix: `minimum_version` is the oldest version of a map. It was always 0. A map without entries says `Version::MAX`.
 - Fix: an `unsync` map can be written to while a `Writer` of it exists.
 - Fix: `map_mut` with `with_create(true)` finishes a file whose creation was cut off. It was refused.

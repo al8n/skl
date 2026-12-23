@@ -512,6 +512,9 @@ impl Table for ArenaSkiplist {
   }
 }
 
+#[path = "memtable/list.rs"]
+mod list;
+
 struct Bench<'c> {
   criterion: &'c mut Criterion,
   data: &'c Data,
@@ -740,10 +743,15 @@ fn sizes() -> Vec<usize> {
   sizes
 }
 
+use list::SklListWriter;
+type SklList = list::SklList<false>;
+type SklListVersions = list::SklList<true>;
+
 /// Calls a method of `Bench` for every map that can hold the keys.
 macro_rules! every_table {
   ($bench:ident.$method:ident) => {
     every_table!($bench.$method: Skl, SklWriter, SklDynamic, SklVersions);
+    every_table!($bench.$method: SklList, SklListWriter, SklListVersions);
     every_table!($bench.$method: CrossbeamArray, CrossbeamBoxed, ArenaSkiplist);
   };
   ($bench:ident.$method:ident: $($table:ident),+) => {$(

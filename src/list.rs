@@ -14,6 +14,9 @@ use core::{
 
 use rarena_allocator::offset::{Allocator, Error as ArenaError};
 
+#[doc(hidden)]
+pub mod bench;
+
 mod check;
 mod memory;
 mod node;
@@ -31,7 +34,7 @@ pub(crate) use node::{Code, MAX_HEIGHT, MAX_KEY};
 pub(crate) use order::{Key, Probe};
 pub(crate) use search::Stand;
 pub(crate) use walk::{Edge, Walk};
-pub(crate) use write::{Existing, Fill, Put, Source};
+pub(crate) use write::{random_height, Existing, Fill, Put, Source};
 
 use memory::{Header, Word, BLOCK, BLOCK_ALIGN, HEAD, TAIL};
 use node::{key_at, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION};

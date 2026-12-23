@@ -1,0 +1,789 @@
+//! Searches and iteration, in both lists: where a walk ends, how often it compares, what each end
+//! yields, and what other threads can do meanwhile.
+
+use core::{
+  cmp::Ordering,
+  num::NonZeroU32,
+  ops::Bound,
+  sync::atomic::{AtomicBool, AtomicUsize, Ordering as Atomic},
+};
+use std::{
+  format,
+  sync::{Arc, Mutex},
+  vec,
+  vec::Vec,
+};
+
+use dbutils::{
+  equivalentor::{
+    BytesComparator, BytesEquivalentor, Comparator, Equivalentor, TypeRefComparator,
+    TypeRefEquivalentor, TypeRefQueryComparator, TypeRefQueryEquivalentor,
+  },
+  types::Type,
+};
+
+use crate::{
+  dynamic::{
+    multiple_version::{
+      sync::SkipMap as DynVersions, unsync::SkipMap as DynVersionsUnsync, Map as DynVersionsMap,
+    },
+    unique::{sync::SkipMap as DynUnique, unsync::SkipMap as DynUniqueUnsync, Map as DynUniqueMap},
+    Builder as DynBuilder,
+  },
+  generic::{
+    multiple_version::{
+      sync::SkipMap as GenVersions, unsync::SkipMap as GenVersionsUnsync, Map as GenVersionsMap,
+    },
+    unique::{sync::SkipMap as GenUnique, unsync::SkipMap as GenUniqueUnsync, Map as GenUniqueMap},
+    Builder as GenBuilder,
+  },
+  traits::List as _,
+  Height, Version,
+};
+
+/// How a [`Probe`] orders two keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+  Ascend,
+  Descend,
+  /// Something else for every call.
+  Lies,
+}
+
+/// A comparator that writes down what it is asked.
+#[derive(Debug, Clone)]
+struct Probe {
+  order: Order,
+  calls: Arc<AtomicUsize>,
+  /// The keys of every comparison, while [`Probe::keys_of`] runs.
+  log: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
+}
+
+impl Probe {
+  fn new(order: Order) -> Self {
+    Self {
+      order,
+      calls: Arc::new(AtomicUsize::new(0)),
+      log: Arc::new(Mutex::new(None)),
+    }
+  }
+
+  fn order(&self, a: &[u8], b: &[u8]) -> Ordering {
+    let call = self.calls.fetch_add(1, Atomic::Relaxed);
+    if let Some(log) = self.log.lock().unwrap().as_mut() {
+      log.push(a.to_vec());
+      log.push(b.to_vec());
+    }
+    match self.order {
+      Order::Ascend => a.cmp(b),
+      Order::Descend => b.cmp(a),
+      Order::Lies if crate::splitmix64(call as u64 + 1) % 2 == 0 => Ordering::Less,
+      Order::Lies => Ordering::Greater,
+    }
+  }
+
+  /// Returns what `f` returns, and how many comparisons it took.
+  fn count<T>(&self, f: impl FnOnce() -> T) -> (T, usize) {
+    let before = self.calls.load(Atomic::Relaxed);
+    let out = f();
+    (out, self.calls.load(Atomic::Relaxed) - before)
+  }
+
+  /// Returns the keys that `key` was compared with while `f` ran.
+  fn keys_of(&self, key: &[u8], f: impl FnOnce()) -> Vec<Vec<u8>> {
+    *self.log.lock().unwrap() = Some(Vec::new());
+    f();
+    let log = self.log.lock().unwrap().take().unwrap();
+    log.into_iter().filter(|other| other != key).collect()
+  }
+}
+
+impl BytesEquivalentor for Probe {
+  fn equivalent(&self, a: &[u8], b: &[u8]) -> bool {
+    self.order(a, b).is_eq()
+  }
+}
+
+impl BytesComparator for Probe {
+  fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+    self.order(a, b)
+  }
+}
+
+impl Equivalentor<[u8]> for Probe {
+  fn equivalent(&self, a: &[u8], b: &[u8]) -> bool {
+    self.order(a, b).is_eq()
+  }
+}
+
+impl Comparator<[u8]> for Probe {
+  fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+    self.order(a, b)
+  }
+}
+
+impl<'a> TypeRefEquivalentor<'a, [u8]> for Probe {
+  fn equivalent_ref(&self, a: &[u8], b: &<[u8] as Type>::Ref<'a>) -> bool {
+    self.order(a, b).is_eq()
+  }
+
+  fn equivalent_refs(&self, a: &<[u8] as Type>::Ref<'a>, b: &<[u8] as Type>::Ref<'a>) -> bool {
+    self.order(a, b).is_eq()
+  }
+}
+
+impl<'a> TypeRefComparator<'a, [u8]> for Probe {
+  fn compare_ref(&self, a: &[u8], b: &<[u8] as Type>::Ref<'a>) -> Ordering {
+    self.order(a, b)
+  }
+
+  fn compare_refs(&self, a: &<[u8] as Type>::Ref<'a>, b: &<[u8] as Type>::Ref<'a>) -> Ordering {
+    self.order(a, b)
+  }
+}
+
+impl<'a, Q> TypeRefQueryEquivalentor<'a, [u8], Q> for Probe
+where
+  Q: ?Sized + AsRef<[u8]>,
+{
+  fn query_equivalent_ref(&self, a: &<[u8] as Type>::Ref<'a>, b: &Q) -> bool {
+    self.order(a, b.as_ref()).is_eq()
+  }
+}
+
+impl<'a, Q> TypeRefQueryComparator<'a, [u8], Q> for Probe
+where
+  Q: ?Sized + AsRef<[u8]>,
+{
+  fn query_compare_ref(&self, a: &<[u8] as Type>::Ref<'a>, b: &Q) -> Ordering {
+    self.order(a, b.as_ref())
+  }
+}
+
+fn key(i: usize) -> Vec<u8> {
+  format!("{i:05}").into_bytes()
+}
+
+/// The heights of a list that halves on every level, so that a search has no bad luck.
+fn even_height(i: usize) -> Height {
+  Height::from_u8_unchecked((i.trailing_zeros().min(13) + 1) as u8)
+}
+
+const CAPACITY: u32 = 4 << 20;
+
+#[cfg(miri)]
+const LARGE: usize = 1_000;
+#[cfg(not(miri))]
+const LARGE: usize = 10_000;
+
+/// More comparisons than two searches of the largest list take.
+const TWO_SEARCHES: usize = 80;
+
+/// Runs a block with a map of each list. `$key` makes the argument that the list takes for a key.
+macro_rules! both_lists {
+  (($gen:ty, $dyn:ty), $probe:expr, |$map:ident| $body:block) => {{
+    {
+      let $map = GenBuilder::with($probe)
+        .with_capacity(CAPACITY)
+        .alloc::<$gen>()
+        .unwrap();
+      $body
+    }
+    {
+      let $map = DynBuilder::with($probe)
+        .with_capacity(CAPACITY)
+        .alloc::<$dyn>()
+        .unwrap();
+      $body
+    }
+  }};
+}
+
+/// The key and version of an entry, whichever list it is from.
+macro_rules! id {
+  ($entry:expr) => {{
+    let entry = $entry;
+    let key: &[u8] = entry.key().as_ref();
+    (key.to_vec(), entry.version())
+  }};
+}
+
+macro_rules! key_of {
+  ($entry:expr) => {{
+    let entry = $entry;
+    let key: &[u8] = entry.key().as_ref();
+    key.to_vec()
+  }};
+}
+
+#[test]
+fn a_scan_ends_at_the_bound() {
+  for order in [Order::Ascend, Order::Descend] {
+    for len in [100, LARGE] {
+      let probe = Probe::new(order);
+      both_lists!(
+        (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
+        probe.clone(),
+        |map| {
+          for i in 0..len {
+            map
+              .insert_at_height(even_height(i + 1), key(i).as_slice(), b"v".as_slice())
+              .unwrap();
+          }
+          let (from, to) = match order {
+            Order::Ascend => (key(40), key(50)),
+            _ => (key(49), key(39)),
+          };
+          let range = || map.range(from.as_slice()..to.as_slice());
+          let wanted: Vec<_> = match order {
+            Order::Ascend => (40..50).map(key).collect(),
+            _ => (40..50).rev().map(key).collect(),
+          };
+
+          // Each entry is held against the far bound, and the first one behind it as well.
+          let mut it = range();
+          let mut seen = vec![key_of!(it.next().unwrap())];
+          let ((), calls) = probe.count(|| seen.extend(it.by_ref().map(|ent| key_of!(ent))));
+          assert_eq!(seen, wanted);
+          assert_eq!(calls, 10);
+
+          let mut it = range();
+          let mut seen = vec![key_of!(it.next_back().unwrap())];
+          let ((), calls) = probe.count(|| seen.extend(it.by_ref().rev().map(|ent| key_of!(ent))));
+          seen.reverse();
+          assert_eq!(seen, wanted);
+          assert_eq!(calls, 10);
+
+          // A seek into the range, from either side.
+          let mut it = range();
+          let fifth = wanted[5].as_slice();
+          for seek in [true, false] {
+            let found = if seek {
+              it.seek_lower_bound(Bound::Included(fifth))
+            } else {
+              it.seek_upper_bound(Bound::Included(fifth))
+            };
+            assert_eq!(key_of!(found.unwrap()), fifth);
+            let (rest, calls) =
+              probe.count(|| it.by_ref().map(|ent| key_of!(ent)).collect::<Vec<_>>());
+            assert_eq!(rest, wanted[6..]);
+            assert_eq!(calls, 5);
+          }
+
+          // A seek that begins outside of the range does not walk there.
+          let (before, behind) = match order {
+            Order::Ascend => (key(3), key(len - 3)),
+            _ => (key(len - 3), key(3)),
+          };
+          let (before, behind) = (before.as_slice(), behind.as_slice());
+          for bound in [Bound::Included(before), Bound::Excluded(before)] {
+            let (found, calls) =
+              probe.count(|| range().seek_lower_bound(bound).map(|ent| key_of!(ent)));
+            assert_eq!(found.as_ref(), wanted.first());
+            assert!(calls <= TWO_SEARCHES, "{calls} comparisons");
+            let (found, calls) =
+              probe.count(|| range().seek_upper_bound(bound).map(|ent| key_of!(ent)));
+            assert_eq!(found, None);
+            assert!(calls <= TWO_SEARCHES, "{calls} comparisons");
+          }
+          for bound in [Bound::Included(behind), Bound::Excluded(behind)] {
+            let (found, calls) =
+              probe.count(|| range().seek_upper_bound(bound).map(|ent| key_of!(ent)));
+            assert_eq!(found.as_ref(), wanted.last());
+            assert!(calls <= TWO_SEARCHES, "{calls} comparisons");
+            let (found, calls) =
+              probe.count(|| range().seek_lower_bound(bound).map(|ent| key_of!(ent)));
+            assert_eq!(found, None);
+            assert!(calls <= TWO_SEARCHES, "{calls} comparisons");
+          }
+        }
+      );
+    }
+  }
+}
+
+#[test]
+fn a_scan_of_versions_ends_at_the_bound() {
+  let mut takes = Vec::new();
+  for len in [60, LARGE / 4] {
+    let probe = Probe::new(Order::Ascend);
+    both_lists!(
+      (GenVersions<[u8], [u8], Probe>, DynVersions<Probe>),
+      probe.clone(),
+      |map| {
+        for i in 0..len {
+          for version in [1, 2, 9] {
+            let height = even_height(3 * i + version as usize);
+            map
+              .insert_at_height(version, height, key(i).as_slice(), b"v".as_slice())
+              .unwrap();
+          }
+        }
+        let (from, to) = (key(40), key(50));
+        // Version 9 of every key is not visible. What lies behind the range is not looked at for a
+        // visible one either.
+        let range = || map.range(5, from.as_slice()..to.as_slice());
+        let wanted: Vec<_> = (40..50).map(|i| (key(i), 2)).collect();
+
+        let mut it = range();
+        let first = id!(it.next().unwrap());
+        let (rest, forward) = probe.count(|| it.by_ref().map(|ent| id!(ent)).collect::<Vec<_>>());
+        assert_eq!(first, wanted[0]);
+        assert_eq!(rest, wanted[1..]);
+
+        let mut it = range();
+        let last = id!(it.next_back().unwrap());
+        let (rest, backward) =
+          probe.count(|| it.by_ref().rev().map(|ent| id!(ent)).collect::<Vec<_>>());
+        assert_eq!(last, wanted[9]);
+        assert_eq!(rest, wanted[..9].iter().rev().cloned().collect::<Vec<_>>());
+
+        // Three nodes for each key, and no more than two comparisons for each node.
+        assert!(forward <= 60, "{forward} comparisons");
+        assert!(backward <= 60, "{backward} comparisons");
+        takes.push((forward, backward));
+      }
+    );
+  }
+  assert!(takes.iter().all(|take| *take == takes[0]), "{takes:?}");
+}
+
+#[test]
+fn a_search_compares_no_node_twice() {
+  let probe = Probe::new(Order::Ascend);
+  both_lists!(
+    (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
+    probe.clone(),
+    |map| {
+      let once = |key: &[u8], f: &dyn Fn()| {
+        let mut asked = probe.keys_of(key, f);
+        let all = asked.len();
+        asked.sort();
+        asked.dedup();
+        assert_eq!(asked.len(), all, "a node was compared twice");
+      };
+      for i in 0..LARGE / 10 {
+        let k = key(2 * i);
+        once(&k, &|| {
+          map
+            .insert_at_height(even_height(i + 1), k.as_slice(), b"v".as_slice())
+            .unwrap();
+        });
+      }
+      for i in (0..LARGE / 5).step_by(37) {
+        let k = key(i);
+        once(&k, &|| {
+          assert_eq!(map.get(k.as_slice()).is_some(), i % 2 == 0)
+        });
+      }
+    }
+  );
+
+  // An entry that is older than the version asked for is found without comparing its key again:
+  // there is one new node on each of the eight levels at most.
+  let probe = Probe::new(Order::Ascend);
+  both_lists!(
+    (GenVersions<[u8], [u8], Probe>, DynVersions<Probe>),
+    probe.clone(),
+    |map| {
+      for i in 0..200 {
+        map
+          .insert_at_height(1, even_height(i + 1), key(i).as_slice(), b"v".as_slice())
+          .unwrap();
+      }
+      for i in (0..200).step_by(7) {
+        let k = key(i);
+        let (found, calls) = probe.count(|| map.get(5, k.as_slice()).is_some());
+        assert!(found);
+        assert!(calls <= 8, "{calls} comparisons");
+      }
+    }
+  );
+}
+
+#[test]
+fn an_iterator_that_has_ended_stays_so() {
+  let probe = Probe::new(Order::Ascend);
+  both_lists!(
+    (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
+    probe.clone(),
+    |map| {
+      for i in 0..20 {
+        map.insert(key(i).as_slice(), b"v".as_slice()).unwrap();
+      }
+      let (from, to) = (key(5), key(9));
+
+      macro_rules! check {
+        ($it:expr, $len:expr) => {{
+          let mut it = $it;
+          assert_eq!(it.by_ref().count(), $len);
+          for _ in 0..3 {
+            assert!(it.next().is_none());
+            assert!(it.next_back().is_none());
+          }
+          assert!(it.clone().last().is_none());
+
+          // A seek starts again.
+          let ent = it
+            .seek_lower_bound(Bound::Included(from.as_slice()))
+            .unwrap();
+          assert_eq!(key_of!(ent), from);
+          assert!(it.next().is_some());
+
+          let mut it = $it;
+          assert_eq!(it.by_ref().rev().count(), $len);
+          for _ in 0..3 {
+            assert!(it.next_back().is_none());
+            assert!(it.next().is_none());
+          }
+
+          let mut it = $it;
+          for i in 0..$len {
+            assert!(if i % 2 == 0 {
+              it.next()
+            } else {
+              it.next_back()
+            }
+            .is_some());
+          }
+          for _ in 0..3 {
+            assert!(it.next().is_none());
+            assert!(it.next_back().is_none());
+          }
+        }};
+      }
+      check!(map.iter(), 20);
+      check!(map.iter_with_tombstone(), 20);
+      check!(map.range(from.as_slice()..to.as_slice()), 4);
+      check!(map.range(from.as_slice()..=to.as_slice()), 5);
+
+      // What was used up already is not the first or the last again.
+      let mut it = map.iter();
+      it.next();
+      it.next_back();
+      assert_eq!(key_of!(it.clone().last().unwrap()), key(18));
+      assert_eq!(key_of!(it.next().unwrap()), key(1));
+
+      // An empty range, and one that is upside down.
+      assert!(map.range(from.as_slice()..from.as_slice()).next().is_none());
+      assert!(map.range(to.as_slice()..from.as_slice()).next().is_none());
+      assert!(map
+        .range(to.as_slice()..from.as_slice())
+        .next_back()
+        .is_none());
+    }
+  );
+}
+
+#[test]
+fn both_ends_meet_anywhere() {
+  for order in [Order::Ascend, Order::Descend] {
+    both_lists!(
+      (GenVersions<[u8], [u8], Probe>, DynVersions<Probe>),
+      Probe::new(order),
+      |map| {
+        for i in 0..5 {
+          for version in 1..=4 {
+            map
+              .insert(version, key(i).as_slice(), b"v".as_slice())
+              .unwrap();
+          }
+        }
+        // The newest visible version of one key is a tombstone.
+        map
+          .compare_remove(3, key(2).as_slice(), Atomic::AcqRel, Atomic::Acquire)
+          .unwrap();
+        let (from, to) = match order {
+          Order::Ascend => (key(1), key(3)),
+          _ => (key(3), key(1)),
+        };
+
+        macro_rules! check {
+          ($it:expr, $len:expr) => {{
+            let all: Vec<_> = $it.map(|ent| id!(ent)).collect();
+            assert_eq!(all.len(), $len);
+            for split in 0..=all.len() {
+              let mut it = $it;
+              let mut seen: Vec<_> = it.by_ref().take(split).map(|ent| id!(ent)).collect();
+              let mut rest: Vec<_> = it.rev().map(|ent| id!(ent)).collect();
+              rest.reverse();
+              seen.extend(rest);
+              assert_eq!(seen, all, "the front ends after {split}");
+            }
+          }};
+        }
+        check!(map.iter_all(3), 15);
+        check!(map.range_all(3, from.as_slice()..=to.as_slice()), 9);
+        check!(map.iter(3), 4);
+        check!(map.range(3, from.as_slice()..=to.as_slice()), 2);
+      }
+    );
+  }
+}
+
+#[test]
+fn the_neighbour_of_an_entry_has_another_key() {
+  both_lists!(
+    (GenVersions<[u8], [u8], Probe>, DynVersions<Probe>),
+    Probe::new(Order::Ascend),
+    |map| {
+      for i in 0..4 {
+        for version in 1..=3 {
+          map
+            .insert(version, key(i).as_slice(), b"v".as_slice())
+            .unwrap();
+        }
+      }
+      map
+        .compare_remove(2, key(1).as_slice(), Atomic::AcqRel, Atomic::Acquire)
+        .unwrap();
+
+      let ent = map.get(2, key(0).as_slice()).unwrap();
+      let next = ent.next().unwrap();
+      assert_eq!(id!(&next), (key(2), 2));
+      assert_eq!(id!(next.prev().unwrap()), (key(0), 2));
+      assert_eq!(id!(next.next().unwrap()), (key(3), 2));
+      assert!(next.next().unwrap().next().is_none());
+      assert!(ent.prev().is_none());
+
+      // With all versions, it is the next version.
+      let ent = map.first_with_tombstone(2).unwrap();
+      assert_eq!(id!(ent.next().unwrap()), (key(0), 1));
+    }
+  );
+}
+
+#[test]
+fn a_map_knows_its_oldest_version() {
+  macro_rules! check {
+    ($map:expr) => {{
+      let map = $map;
+      assert_eq!(map.minimum_version(), Version::MAX);
+      assert!(!map.may_contain_version(5));
+      for version in [7, 3, 9] {
+        map
+          .insert(version, b"k".as_slice(), b"v".as_slice())
+          .unwrap();
+      }
+      assert_eq!(map.minimum_version(), 3);
+      assert_eq!(map.maximum_version(), 9);
+      assert!(map.may_contain_version(3));
+      assert!(!map.may_contain_version(2));
+      assert!(map.get(2, b"k".as_slice()).is_none());
+      assert_eq!(map.get(3, b"k".as_slice()).unwrap().version(), 3);
+    }};
+  }
+  both_lists!(
+    (GenVersions<[u8], [u8], Probe>, DynVersions<Probe>),
+    Probe::new(Order::Ascend),
+    |map| { check!(map) }
+  );
+  both_lists!(
+    (
+      GenVersionsUnsync<[u8], [u8], Probe>,
+      DynVersionsUnsync<Probe>
+    ),
+    Probe::new(Order::Ascend),
+    |map| { check!(map) }
+  );
+}
+
+/// A writer remembers its place on every level. Other inserts can change the upper levels and leave
+/// the lowest one as it was.
+#[test]
+fn a_writer_and_its_map_take_turns() {
+  macro_rules! check {
+    ($map:expr) => {{
+      let map = $map;
+      let high = Height::from_u8_unchecked(4);
+      // As high as the list gets: a writer that sees it grow searches from the top.
+      map
+        .insert_at_height(high, key(99_999).as_slice(), b"v".as_slice())
+        .unwrap();
+      let mut writer = map
+        .writer_with_chunk_size(NonZeroU32::new(1024).unwrap())
+        .unwrap();
+      for round in 0..8 {
+        let k = |i: usize| key(100 * round + i);
+        writer
+          .insert_at_height(Height::MIN, k(20).as_slice(), b"v".as_slice())
+          .unwrap();
+        writer
+          .insert_at_height(Height::MIN, k(10).as_slice(), b"v".as_slice())
+          .unwrap();
+        // Behind 20 on the lowest level, and in the gap around the writer's place on the others.
+        map
+          .insert_at_height(high, k(30).as_slice(), b"v".as_slice())
+          .unwrap();
+        writer
+          .insert_at_height(high, k(11).as_slice(), b"v".as_slice())
+          .unwrap();
+        writer
+          .insert_at_height(Height::MIN, k(12).as_slice(), b"v".as_slice())
+          .unwrap();
+        map.as_ref().debug_assert_tower_invariants(true);
+      }
+      drop(writer);
+      assert_eq!(map.iter().count(), 8 * 5 + 1);
+    }};
+  }
+  both_lists!(
+    (GenUniqueUnsync<[u8], [u8], Probe>, DynUniqueUnsync<Probe>),
+    Probe::new(Order::Ascend),
+    |map| { check!(map) }
+  );
+  both_lists!(
+    (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
+    Probe::new(Order::Ascend),
+    |map| { check!(map) }
+  );
+}
+
+/// No order at all must do no more harm than to put entries into the wrong place.
+#[test]
+fn a_comparator_that_lies_stays_inside_the_list() {
+  const N: usize = if cfg!(miri) { 40 } else { 2_000 };
+
+  both_lists!(
+    (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
+    Probe::new(Order::Lies),
+    |map| {
+      std::thread::scope(|s| {
+        for t in 0..2 {
+          let map = &map;
+          s.spawn(move || {
+            let mut writer = map
+              .writer_with_chunk_size(NonZeroU32::new(1024).unwrap())
+              .unwrap();
+            for i in 0..N {
+              let k = key(2 * i + t);
+              let height = even_height(i + 1);
+              if i % 3 == 0 {
+                map
+                  .insert_at_height(height, k.as_slice(), b"v".as_slice())
+                  .unwrap();
+              } else {
+                writer
+                  .insert_at_height(height, k.as_slice(), b"v".as_slice())
+                  .unwrap();
+              }
+              assert!(
+                map.get(k.as_slice()).is_none(),
+                "no two keys are equal here"
+              );
+            }
+          });
+        }
+      });
+
+      assert_eq!(map.len(), 2 * N);
+      assert_eq!(map.iter().count(), 2 * N);
+      let (from, to) = (key(3), key(N));
+      let range = || map.range(from.as_slice()..to.as_slice());
+      assert!(range().count() <= 2 * N);
+      assert!(range().rev().count() <= 2 * N);
+      let _ = range().seek_lower_bound(Bound::Included(to.as_slice()));
+      let _ = range().seek_upper_bound(Bound::Included(from.as_slice()));
+    }
+  );
+}
+
+/// An entry can be removed in place while an iterator looks at it, and a removal can fail because
+/// the value was replaced. Both see one whole value or none.
+#[test]
+fn removals_and_readers_do_not_disturb_each_other() {
+  const ROUNDS: usize = if cfg!(miri) { 60 } else { 20_000 };
+  const VALUE: usize = 24;
+
+  both_lists!(
+    (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
+    Probe::new(Order::Ascend),
+    |map| {
+      for i in 0..3 {
+        map
+          .insert(key(i).as_slice(), [0u8; VALUE].as_slice())
+          .unwrap();
+      }
+      let done = AtomicBool::new(false);
+      let whole = |value: &[u8]| {
+        assert_eq!(value.len(), VALUE);
+        assert!(value.iter().all(|byte| *byte == value[0]), "{value:?}");
+      };
+
+      std::thread::scope(|s| {
+        s.spawn(|| {
+          for round in 0..ROUNDS {
+            map
+              .insert(key(1).as_slice(), [round as u8; VALUE].as_slice())
+              .unwrap();
+          }
+          done.store(true, Atomic::Release);
+        });
+        for _ in 0..2 {
+          s.spawn(|| {
+            while !done.load(Atomic::Acquire) {
+              if let Some(current) = map.remove(key(1).as_slice()).unwrap() {
+                whole(current.value().as_ref());
+              }
+            }
+          });
+        }
+        while !done.load(Atomic::Acquire) {
+          let forward = map
+            .iter()
+            .inspect(|ent| whole(ent.value().as_ref()))
+            .count();
+          assert!((2..=3).contains(&forward));
+          let backward = map
+            .iter()
+            .rev()
+            .inspect(|ent| whole(ent.value().as_ref()))
+            .count();
+          assert!((2..=3).contains(&backward));
+        }
+      });
+    }
+  );
+}
+
+/// Whoever replaces a value gets the one that was there, so no value is reported twice.
+#[test]
+fn an_insert_returns_what_it_replaced() {
+  const THREADS: usize = 3;
+  const ROUNDS: usize = if cfg!(miri) { 20 } else { 5_000 };
+
+  both_lists!(
+    (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
+    Probe::new(Order::Ascend),
+    |map| {
+      let mut seen = Vec::new();
+      std::thread::scope(|s| {
+        let threads: Vec<_> = (0..THREADS)
+          .map(|t| {
+            let map = &map;
+            s.spawn(move || {
+              let mut seen = Vec::new();
+              for round in 0..ROUNDS {
+                let value = ((t * ROUNDS + round) as u32).to_be_bytes();
+                if let Some(old) = map.insert(b"k".as_slice(), value.as_slice()).unwrap() {
+                  let old: &[u8] = &old.value();
+                  seen.push(u32::from_be_bytes(old.try_into().unwrap()));
+                }
+              }
+              seen
+            })
+          })
+          .collect();
+        for thread in threads {
+          seen.extend(thread.join().unwrap());
+        }
+      });
+      let last = map.get(b"k".as_slice()).unwrap();
+      let last: &[u8] = &last.value();
+      seen.push(u32::from_be_bytes(last.try_into().unwrap()));
+
+      seen.sort_unstable();
+      assert_eq!(seen, (0..(THREADS * ROUNDS) as u32).collect::<Vec<_>>());
+    }
+  );
+}

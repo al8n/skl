@@ -1,9 +1,9 @@
-pub use rarena_allocator::sync::Arena;
+pub use rarena_allocator::offset::sync::Arena;
 
 use core::ptr::NonNull;
 use std::sync::Arc;
 
-use crate::internal::{CachePadded, Flags};
+use crate::internal::Flags;
 
 use super::{
   allocator::{Link as ContainerLink, *},
@@ -15,7 +15,7 @@ use super::{
 pub type RefCounter = Arc<AtomicUsize>;
 
 #[derive(Debug)]
-#[repr(C)]
+#[repr(C, align(128))]
 struct VersionedMetaRead {
   /// The minimum MVCC version of the skiplist.
   minimum_version: AtomicU64,
@@ -23,40 +23,45 @@ struct VersionedMetaRead {
   /// Current height. 1 <= height <= 31.
   height: AtomicU8,
   flags: Flags,
+  _pad: [u8; 116],
 }
 
 #[derive(Debug)]
-#[repr(C)]
+#[repr(C, align(128))]
 struct VersionedMetaWrite {
   /// The maximum MVCC version of the skiplist.
   maximum_version: AtomicU64,
   len: AtomicU32,
+  _pad: [u8; 116],
 }
 
 /// Versioned header of the skiplist.
 #[derive(Debug)]
 #[repr(C)]
 pub struct VersionedMeta {
-  // Read-mostly fields (`height`, `minimum_version`) sit on their own cache line
-  // so concurrent writers updating `len`/`maximum_version` do not invalidate readers.
-  read: CachePadded<VersionedMetaRead>,
-  write: CachePadded<VersionedMetaWrite>,
+  // Read-mostly fields (`height`, `minimum_version`) sit on their own 128-byte cache line
+  // with explicit zeroed padding so concurrent writers updating `len`/`maximum_version` do
+  // not invalidate readers and no uninitialized struct padding is written to storage.
+  read: VersionedMetaRead,
+  write: VersionedMetaWrite,
 }
 
 impl crate::allocator::Meta for VersionedMeta {
   #[inline]
   fn new(version: u16) -> Self {
     Self {
-      read: CachePadded::new(VersionedMetaRead {
+      read: VersionedMetaRead {
         minimum_version: AtomicU64::new(0),
         magic_version: version,
         height: AtomicU8::new(1),
         flags: Flags::MULTIPLE_VERSION,
-      }),
-      write: CachePadded::new(VersionedMetaWrite {
+        _pad: [0; 116],
+      },
+      write: VersionedMetaWrite {
         maximum_version: AtomicU64::new(0),
         len: AtomicU32::new(0),
-      }),
+        _pad: [0; 116],
+      },
     }
   }
 
@@ -153,33 +158,45 @@ impl crate::allocator::Meta for VersionedMeta {
 }
 
 #[derive(Debug)]
-#[repr(C)]
+#[repr(C, align(128))]
 struct MetaRead {
   magic_version: u16,
   /// Current height. 1 <= height <= 31.
   height: AtomicU8,
   flags: Flags,
+  _pad: [u8; 124],
+}
+
+#[derive(Debug)]
+#[repr(C, align(128))]
+struct MetaWrite {
+  len: AtomicU32,
+  _pad: [u8; 124],
 }
 
 /// Meta of the skipmap.
 #[derive(Debug)]
 #[repr(C)]
 pub struct Meta {
-  // Isolate read-mostly `height` from writer-contended `len`.
-  read: CachePadded<MetaRead>,
-  len: CachePadded<AtomicU32>,
+  // Isolate read-mostly `height` from writer-contended `len` with explicit zeroed padding.
+  read: MetaRead,
+  write: MetaWrite,
 }
 
 impl crate::allocator::Meta for Meta {
   #[inline]
   fn new(version: u16) -> Self {
     Self {
-      read: CachePadded::new(MetaRead {
+      read: MetaRead {
         magic_version: version,
         height: AtomicU8::new(1),
         flags: Flags::empty(),
-      }),
-      len: CachePadded::new(AtomicU32::new(0)),
+        _pad: [0; 124],
+      },
+      write: MetaWrite {
+        len: AtomicU32::new(0),
+        _pad: [0; 124],
+      },
     }
   }
 
@@ -210,12 +227,12 @@ impl crate::allocator::Meta for Meta {
 
   #[inline]
   fn len(&self) -> u32 {
-    self.len.load(Ordering::Acquire)
+    self.write.len.load(Ordering::Acquire)
   }
 
   #[inline]
   fn increase_len(&self) {
-    self.len.fetch_add(1, Ordering::Release);
+    self.write.len.fetch_add(1, Ordering::Release);
   }
 
   fn update_maximum_version(&self, _: Version) {}
@@ -495,3 +512,48 @@ pub mod multiple_version;
 
 /// A skipmap implementation without version support. See [`SkipMap`](map::SkipMap) for more information.
 pub mod map;
+
+const _: () = {
+  use core::mem::{align_of, offset_of, size_of};
+
+  assert!(size_of::<MetaRead>() == 128);
+  assert!(align_of::<MetaRead>() == 128);
+  assert!(offset_of!(MetaRead, magic_version) == 0);
+  assert!(offset_of!(MetaRead, height) == 2);
+  assert!(offset_of!(MetaRead, flags) == 3);
+  assert!(offset_of!(MetaRead, _pad) == 4);
+
+  assert!(size_of::<MetaWrite>() == 128);
+  assert!(align_of::<MetaWrite>() == 128);
+  assert!(offset_of!(MetaWrite, len) == 0);
+  assert!(offset_of!(MetaWrite, _pad) == 4);
+
+  assert!(size_of::<Meta>() == 256);
+  assert!(align_of::<Meta>() == 128);
+  assert!(offset_of!(Meta, read) == 0);
+  assert!(offset_of!(Meta, write) == 128);
+
+  assert!(size_of::<VersionedMetaRead>() == 128);
+  assert!(align_of::<VersionedMetaRead>() == 128);
+  assert!(offset_of!(VersionedMetaRead, minimum_version) == 0);
+  assert!(offset_of!(VersionedMetaRead, magic_version) == 8);
+  assert!(offset_of!(VersionedMetaRead, height) == 10);
+  assert!(offset_of!(VersionedMetaRead, flags) == 11);
+  assert!(offset_of!(VersionedMetaRead, _pad) == 12);
+
+  assert!(size_of::<VersionedMetaWrite>() == 128);
+  assert!(align_of::<VersionedMetaWrite>() == 128);
+  assert!(offset_of!(VersionedMetaWrite, maximum_version) == 0);
+  assert!(offset_of!(VersionedMetaWrite, len) == 8);
+  assert!(offset_of!(VersionedMetaWrite, _pad) == 12);
+
+  assert!(size_of::<VersionedMeta>() == 256);
+  assert!(align_of::<VersionedMeta>() == 128);
+  assert!(offset_of!(VersionedMeta, read) == 0);
+  assert!(offset_of!(VersionedMeta, write) == 128);
+
+  assert!(size_of::<Link>() == 8);
+  assert!(align_of::<Link>() == 4);
+  assert!(size_of::<AtomicValuePointer>() == 8);
+  assert!(align_of::<AtomicValuePointer>() == 8);
+};

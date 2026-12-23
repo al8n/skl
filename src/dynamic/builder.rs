@@ -5,7 +5,7 @@ use dbutils::equivalentor::{Ascend, BytesComparator};
 use crate::{
   allocator::Sealed,
   error::Error,
-  options::{CompressionPolicy, Freelist},
+  options::{CompressionPolicy, Freelist, RecoveryMode},
   traits::Constructable,
   types::{Height, KeySize},
   Arena, Options,

@@ -90,6 +90,8 @@ pub mod unsync {
     type Allocator = Allocator;
     type RefCounter = RefCounter;
   }
+
+  __define_dynamic_writer!(unsync, __writer_methods_dynamic_mvcc);
 }
 
 /// Implementations for concurrent environments.
@@ -187,6 +189,8 @@ pub mod sync {
     type Allocator = Allocator;
     type RefCounter = RefCounter;
   }
+
+  __define_dynamic_writer!(sync, __writer_methods_dynamic_mvcc);
 }
 
 /// A fast, ARENA based `SkipMap` that supports multiple versions, forward and backward iteration.

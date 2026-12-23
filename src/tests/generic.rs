@@ -31,11 +31,11 @@ pub(crate) const TEST_FULL_OPTIONS: Builder<Ascend> =
 pub(crate) const TEST_OPTIONS_WITH_OPTIMISTIC_FREELIST: Builder<Ascend> =
   Builder::with(Ascend::new())
     .with_capacity(ARENA_SIZE as u32)
-    .with_freelist(rarena_allocator::Freelist::Optimistic);
+    .with_freelist(crate::options::Freelist::Optimistic);
 pub(crate) const TEST_OPTIONS_WITH_PESSIMISTIC_FREELIST: Builder<Ascend> =
   Builder::with(Ascend::new())
     .with_capacity(ARENA_SIZE as u32)
-    .with_freelist(rarena_allocator::Freelist::Pessimistic);
+    .with_freelist(crate::options::Freelist::Pessimistic);
 #[cfg(all(
   all(feature = "std", not(miri)),
   any(

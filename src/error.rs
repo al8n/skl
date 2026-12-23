@@ -1,5 +1,5 @@
 use super::Height;
-pub use rarena_allocator::Error as ArenaError;
+pub use rarena_allocator::offset::Error as ArenaError;
 
 #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
 use crate::types::internal::Flags;
@@ -90,6 +90,13 @@ impl core::error::Error for Error {}
 impl From<ArenaError> for Error {
   fn from(e: ArenaError) -> Self {
     Self::Arena(e)
+  }
+}
+
+impl From<rarena_allocator::offset::LayoutError> for Error {
+  #[inline]
+  fn from(e: rarena_allocator::offset::LayoutError) -> Self {
+    Self::Arena(ArenaError::Layout(e))
   }
 }
 

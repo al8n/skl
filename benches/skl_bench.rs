@@ -13,11 +13,13 @@ use std::{
 use common::{
   build_dynamic_unique_fixture, build_generic_unique_fixture, build_mvcc_fixture,
   build_prefix_keys, fold_bytes, fold_ordered_entry, run_skl_concurrent_rw_mix,
-  run_skl_dynamic_get_hit, run_skl_dynamic_get_miss, run_skl_dynamic_insert,
-  run_skl_dynamic_prefix_insert, run_skl_dynamic_range_scan, run_skl_generic_get_hit,
-  run_skl_generic_get_miss, run_skl_generic_insert, run_skl_generic_prefix_insert,
-  run_skl_generic_range_scan, run_skl_mvcc_concurrent_rw_mix, run_skl_mvcc_get_hit,
-  run_skl_mvcc_insert, ConcurrentData, WorkloadData, KEY_LEN, VAL_LEN,
+  run_skl_concurrent_write_scaling, run_skl_dynamic_get_hit, run_skl_dynamic_get_miss,
+  run_skl_dynamic_insert, run_skl_dynamic_prefix_insert, run_skl_dynamic_range_scan,
+  run_skl_dynamic_writer_insert, run_skl_generic_get_hit, run_skl_generic_get_miss,
+  run_skl_generic_insert, run_skl_generic_prefix_insert, run_skl_generic_range_scan,
+  run_skl_generic_writer_insert, run_skl_mvcc_concurrent_rw_mix, run_skl_mvcc_get_hit,
+  run_skl_mvcc_insert, run_skl_writer_concurrent_rw_mix, run_skl_writer_concurrent_write_scaling,
+  ConcurrentData, ConcurrentWriteScalingData, WorkloadData, KEY_LEN, VAL_LEN,
 };
 use criterion::Criterion;
 use crossbeam_skiplist::SkipMap as CrossbeamSkipMap;
@@ -31,6 +33,8 @@ const RANGE_WIDTH: usize = 64;
 const CONCURRENT_PRELOAD: usize = 2_048;
 const CONCURRENT_WRITES_PER_THREAD: usize = 512;
 const CONCURRENT_READS_PER_THREAD: usize = 2_048;
+const SCALING_WRITERS: usize = 4;
+const SCALING_WRITES_PER_WRITER: usize = 512;
 
 fn build_crossbeam_fixture(data: &WorkloadData) -> CrossbeamSkipMap<[u8; KEY_LEN], [u8; VAL_LEN]> {
   let map = CrossbeamSkipMap::new();
@@ -259,26 +263,70 @@ fn run_rwlock_btree_concurrent_rw_mix(data: &ConcurrentData) -> u64 {
   black_box(checksum)
 }
 
+fn run_crossbeam_concurrent_write_scaling(data: &ConcurrentWriteScalingData) -> u64 {
+  let map = Arc::new(CrossbeamSkipMap::new());
+  let barrier = Barrier::new(data.writer_keys.len());
+
+  thread::scope(|s| {
+    for (wk, wv) in data.writer_keys.iter().zip(data.writer_vals.iter()) {
+      let m = Arc::clone(&map);
+      let b = &barrier;
+      s.spawn(move || {
+        b.wait();
+        for (k, v) in wk.iter().zip(wv.iter()) {
+          m.insert(*k, *v);
+        }
+      });
+    }
+  });
+
+  let total_writes: usize = data.writer_keys.iter().map(Vec::len).sum();
+  assert_eq!(map.len(), total_writes);
+  let first = map
+    .get(&data.first_key)
+    .expect("first scaling key must exist");
+  let last = map
+    .get(&data.last_key)
+    .expect("last scaling key must exist");
+  let checksum = (map.len() as u64)
+    ^ fold_bytes(first.value()).rotate_left(11)
+    ^ fold_bytes(last.value()).rotate_left(23);
+  black_box(checksum)
+}
+
 fn verify_workloads() {
   let data = WorkloadData::generate(256, 256, 16, 32);
   let prefix_keys = build_prefix_keys(256);
   let conc = ConcurrentData::generate(256, 128, 256);
+  let scaling = ConcurrentWriteScalingData::generate(4, 128);
 
   // Sequential insert parity across all contenders.
   let c_seq_skl = run_skl_generic_insert(&data.seq_keys, &data.values, CompressionPolicy::None);
+  let c_seq_writer =
+    run_skl_generic_writer_insert(&data.seq_keys, &data.values, CompressionPolicy::None);
   let c_seq_dyn = run_skl_dynamic_insert(&data.seq_keys, &data.values, CompressionPolicy::None);
+  let c_seq_dyn_writer =
+    run_skl_dynamic_writer_insert(&data.seq_keys, &data.values, CompressionPolicy::None);
   let c_seq_cb = run_crossbeam_insert(&data.seq_keys, &data.values);
   let c_seq_bt = run_rwlock_btree_insert(&data.seq_keys, &data.values);
+  assert_eq!(c_seq_skl, c_seq_writer);
   assert_eq!(c_seq_skl, c_seq_dyn);
+  assert_eq!(c_seq_skl, c_seq_dyn_writer);
   assert_eq!(c_seq_skl, c_seq_cb);
   assert_eq!(c_seq_skl, c_seq_bt);
 
   // Random insert parity across all contenders.
   let c_rand_skl = run_skl_generic_insert(&data.rand_keys, &data.values, CompressionPolicy::None);
+  let c_rand_writer =
+    run_skl_generic_writer_insert(&data.rand_keys, &data.values, CompressionPolicy::None);
   let c_rand_dyn = run_skl_dynamic_insert(&data.rand_keys, &data.values, CompressionPolicy::None);
+  let c_rand_dyn_writer =
+    run_skl_dynamic_writer_insert(&data.rand_keys, &data.values, CompressionPolicy::None);
   let c_rand_cb = run_crossbeam_insert(&data.rand_keys, &data.values);
   let c_rand_bt = run_rwlock_btree_insert(&data.rand_keys, &data.values);
+  assert_eq!(c_rand_skl, c_rand_writer);
   assert_eq!(c_rand_skl, c_rand_dyn);
+  assert_eq!(c_rand_skl, c_rand_dyn_writer);
   assert_eq!(c_rand_skl, c_rand_cb);
   assert_eq!(c_rand_skl, c_rand_bt);
 
@@ -337,6 +385,13 @@ fn verify_workloads() {
     &conc.writer_vals,
     &conc.reader_queries,
   );
+  let cw_writer = run_skl_writer_concurrent_rw_mix(
+    &conc.pre_keys,
+    &conc.pre_vals,
+    &conc.writer_keys,
+    &conc.writer_vals,
+    &conc.reader_queries,
+  );
   let cw_mvcc = run_skl_mvcc_concurrent_rw_mix(
     &conc.pre_keys,
     &conc.pre_vals,
@@ -346,13 +401,21 @@ fn verify_workloads() {
   );
   let cw_cb = run_crossbeam_concurrent_rw_mix(&conc);
   let cw_bt = run_rwlock_btree_concurrent_rw_mix(&conc);
+  assert_eq!(cw_skl, cw_writer);
   assert_eq!(cw_skl, cw_mvcc);
   assert_eq!(cw_skl, cw_cb);
   assert_eq!(cw_skl, cw_bt);
 
+  // Concurrent 4-writer scaling parity across all contenders.
+  let sc_skl = run_skl_concurrent_write_scaling(&scaling);
+  let sc_writer = run_skl_writer_concurrent_write_scaling(&scaling);
+  let sc_cb = run_crossbeam_concurrent_write_scaling(&scaling);
+  assert_eq!(sc_skl, sc_writer);
+  assert_eq!(sc_skl, sc_cb);
+
   println!(
     "skl_bench verify ok: seq={c_seq_skl:#018x} rand={c_rand_skl:#018x} \
-     hit={h_skl:#018x} range={r_skl:#018x} conc={cw_skl:#018x}"
+     hit={h_skl:#018x} range={r_skl:#018x} conc={cw_skl:#018x} scale={sc_skl:#018x}"
   );
 }
 
@@ -366,14 +429,25 @@ fn run_criterion() {
     CONCURRENT_WRITES_PER_THREAD,
     CONCURRENT_READS_PER_THREAD,
   );
+  let scaling = ConcurrentWriteScalingData::generate(SCALING_WRITERS, SCALING_WRITES_PER_WRITER);
 
   {
     let mut g = c.benchmark_group("seq_insert");
     g.bench_function("skl", |b| {
       b.iter(|| run_skl_generic_insert(&data.seq_keys, &data.values, CompressionPolicy::None))
     });
+    g.bench_function("skl_writer", |b| {
+      b.iter(|| {
+        run_skl_generic_writer_insert(&data.seq_keys, &data.values, CompressionPolicy::None)
+      })
+    });
     g.bench_function("skl_dynamic", |b| {
       b.iter(|| run_skl_dynamic_insert(&data.seq_keys, &data.values, CompressionPolicy::None))
+    });
+    g.bench_function("skl_dynamic_writer", |b| {
+      b.iter(|| {
+        run_skl_dynamic_writer_insert(&data.seq_keys, &data.values, CompressionPolicy::None)
+      })
     });
     g.bench_function("crossbeam_skiplist", |b| {
       b.iter(|| run_crossbeam_insert(&data.seq_keys, &data.values))
@@ -389,8 +463,18 @@ fn run_criterion() {
     g.bench_function("skl", |b| {
       b.iter(|| run_skl_generic_insert(&data.rand_keys, &data.values, CompressionPolicy::None))
     });
+    g.bench_function("skl_writer", |b| {
+      b.iter(|| {
+        run_skl_generic_writer_insert(&data.rand_keys, &data.values, CompressionPolicy::None)
+      })
+    });
     g.bench_function("skl_dynamic", |b| {
       b.iter(|| run_skl_dynamic_insert(&data.rand_keys, &data.values, CompressionPolicy::None))
+    });
+    g.bench_function("skl_dynamic_writer", |b| {
+      b.iter(|| {
+        run_skl_dynamic_writer_insert(&data.rand_keys, &data.values, CompressionPolicy::None)
+      })
     });
     g.bench_function("crossbeam_skiplist", |b| {
       b.iter(|| run_crossbeam_insert(&data.rand_keys, &data.values))
@@ -495,6 +579,17 @@ fn run_criterion() {
         )
       })
     });
+    g.bench_function("skl_writer", |b| {
+      b.iter(|| {
+        run_skl_writer_concurrent_rw_mix(
+          &conc.pre_keys,
+          &conc.pre_vals,
+          &conc.writer_keys,
+          &conc.writer_vals,
+          &conc.reader_queries,
+        )
+      })
+    });
     g.bench_function("skl_mvcc", |b| {
       b.iter(|| {
         run_skl_mvcc_concurrent_rw_mix(
@@ -511,6 +606,20 @@ fn run_criterion() {
     });
     g.bench_function("rwlock_btreemap", |b| {
       b.iter(|| run_rwlock_btree_concurrent_rw_mix(&conc))
+    });
+    g.finish();
+  }
+
+  {
+    let mut g = c.benchmark_group("concurrent_write_scaling");
+    g.bench_function("skl", |b| {
+      b.iter(|| run_skl_concurrent_write_scaling(&scaling))
+    });
+    g.bench_function("skl_writer", |b| {
+      b.iter(|| run_skl_writer_concurrent_write_scaling(&scaling))
+    });
+    g.bench_function("crossbeam_skiplist", |b| {
+      b.iter(|| run_crossbeam_concurrent_write_scaling(&scaling))
     });
     g.finish();
   }

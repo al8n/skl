@@ -20,6 +20,9 @@ mod allocator;
 
 pub use allocator::GenericAllocator;
 
+#[macro_use]
+mod writer;
+
 /// The dynamic key-value type `SkipMap`s.
 pub mod dynamic;
 
@@ -43,6 +46,7 @@ pub use types::*;
 #[cfg(any(
   all(test, not(miri)),
   all_skl_tests,
+  skl_msan_neg,
   test_generic_unsync_map,
   test_generic_unsync_versioned,
   test_generic_sync_map,
@@ -68,61 +72,47 @@ mod tests;
 
 pub use among;
 pub use either;
-pub use rarena_allocator::Allocator;
+pub use rarena_allocator::offset::{Allocator, OffsetStats, ReadOnlyView, SubBumpStats};
 
 const MAX_HEIGHT: usize = 1 << 5;
 const MIN_VERSION: Version = Version::MIN;
 /// The tombstone value size, if a node's value size is equal to this value, then it is a tombstone.
 const REMOVE: u32 = u32::MAX;
 
-/// A helper struct for caching splice information
-pub struct Inserter<'a, P> {
-  spl: [Splice<P>; crate::MAX_HEIGHT],
-  height: u32,
-  _m: core::marker::PhantomData<&'a ()>,
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OffsetSplice {
+  pub(crate) prev: u32,
+  pub(crate) next: u32,
 }
 
-impl<P: allocator::NodePointer> Default for Inserter<'_, P> {
+/// A helper struct for caching splice information.
+pub struct Inserter<'a, P> {
+  spl: [core::mem::MaybeUninit<OffsetSplice>; crate::MAX_HEIGHT],
+  // Strictly initialized, monotonically nested prefix: `spl[0..height as usize]` are valid.
+  height: u32,
+  _m: core::marker::PhantomData<(&'a (), fn() -> P)>,
+}
+
+impl<P> Default for Inserter<'_, P> {
   #[inline]
   fn default() -> Self {
     Self {
-      spl: [
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-        Splice::default(),
-      ],
+      spl: [const { core::mem::MaybeUninit::uninit() }; crate::MAX_HEIGHT],
       height: 0,
       _m: core::marker::PhantomData,
     }
+  }
+}
+
+impl<P> Inserter<'_, P> {
+  #[inline]
+  pub(crate) const fn height(&self) -> u32 {
+    self.height
+  }
+
+  #[inline]
+  pub(crate) fn reset(&mut self) {
+    self.height = 0;
   }
 }
 
@@ -130,16 +120,6 @@ impl<P: allocator::NodePointer> Default for Inserter<'_, P> {
 struct Splice<P> {
   prev: P,
   next: P,
-}
-
-impl<P: allocator::NodePointer> Default for Splice<P> {
-  #[inline]
-  fn default() -> Self {
-    Self {
-      prev: P::NULL,
-      next: P::NULL,
-    }
-  }
 }
 
 struct FindResult<P> {
@@ -284,12 +264,6 @@ macro_rules! node {
 
         type Pointer = $pointer:ty;
 
-        fn set_version(&mut self, version: Version) {
-          $(
-            self.$version_setter:ident = version;
-          )?
-        }
-
         $($tt:tt)*
       }
     }
@@ -335,7 +309,7 @@ macro_rules! node {
           .field("key_offset", &self.key_offset)
           .field("key_size", &key_size)
           .field("height", &height)
-          $(.field("version", &self.$version_setter))?
+          $(.field(stringify!($field), &self.$field))*
           .finish()
       }
     }
@@ -358,33 +332,27 @@ macro_rules! node {
       }
 
       #[inline]
+      fn new_entry(
+        value_offset: u32,
+        value_size: u32,
+        key_offset: u32,
+        key_size_and_height: u32,
+        _version: Version,
+      ) -> Self {
+        Self {
+          value: <$value_pointer>::new(value_offset, value_size),
+          key_offset,
+          key_size_and_height,
+          $($field: {
+            let _ = $default;
+            _version
+          },)*
+        }
+      }
+
+      #[inline]
       fn flags() -> crate::types::internal::Flags {
         $flags
-      }
-
-      #[inline]
-      fn value_pointer(&self) -> &Self::ValuePointer {
-        &self.value
-      }
-
-      #[inline]
-      fn set_value_pointer(&mut self, offset: u32, size: u32) {
-        self.value = <$value_pointer>::new(offset, size);
-      }
-
-      #[inline]
-      fn set_key_size_and_height(&mut self, key_size_and_height: u32) {
-        self.key_size_and_height = key_size_and_height;
-      }
-
-      #[inline]
-      fn set_key_offset(&mut self, key_offset: u32) {
-        self.key_offset = key_offset;
-      }
-
-      #[inline]
-      fn set_version(&mut self, _version: Version) {
-        $(self.$version_setter = _version)?
       }
     }
 

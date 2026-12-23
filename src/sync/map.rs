@@ -14,8 +14,6 @@ node!(
       type ValuePointer = AtomicValuePointer;
       type Pointer = NodePointer;
 
-      fn set_version(&mut self, version: Version) {}
-
       impl WithoutVersion for RawNode {}
 
       node_pointer!(RawNode {{
@@ -26,3 +24,10 @@ node!(
     }
   }
 );
+
+const _: () = {
+  use core::mem::{align_of, size_of};
+
+  assert!(size_of::<RawNode>() == 16);
+  assert!(align_of::<RawNode>() == 8);
+};

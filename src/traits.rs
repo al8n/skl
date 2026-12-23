@@ -1,7 +1,7 @@
 use core::{mem, ptr::NonNull, sync::atomic::Ordering};
-use rarena_allocator::Allocator as ArenaAllocator;
+use rarena_allocator::offset::Allocator as ArenaAllocator;
 
-use crate::Header;
+use crate::{Header, OffsetStats, ReadOnlyView};
 
 use super::{
   allocator::{Allocator, AllocatorExt, Link, Meta, Node, NodePointer, Sealed as AllocatorSealed},
@@ -66,8 +66,34 @@ pub trait List: Sized + From<Self::Constructable> {
     let opts = arena.options();
     let max_height: u8 = opts.max_height().into();
     if arena.read_only() || exist {
-      let header = arena.calculate_header(max_height)?;
+      let header = arena.calculate_header(max_height, true)?;
       let (meta, head, tail) = arena.get_pointers(header);
+
+      let raw_h = unsafe { meta.as_ref().height() };
+      if raw_h == 0 || raw_h > max_height {
+        #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+        return Err(Error::IO(std::io::Error::new(
+          std::io::ErrorKind::InvalidData,
+          std::format!("corrupt skiplist height {raw_h} (expected 1..={max_height})"),
+        )));
+        #[cfg(not(all(feature = "memmap", not(target_family = "wasm"))))]
+        return Err(Error::Arena(crate::error::ArenaError::OutOfBounds {
+          offset: raw_h as usize,
+          allocated: max_height as usize,
+        }));
+      }
+
+      if crate::decode_key_size_and_height(head.key_size_and_height()) != (0, max_height)
+        || crate::decode_key_size_and_height(tail.key_size_and_height()) != (0, max_height)
+      {
+        #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+        return Err(Error::IO(std::io::Error::new(
+          std::io::ErrorKind::InvalidData,
+          "corrupt or mismatched sentinel node height",
+        )));
+        #[cfg(not(all(feature = "memmap", not(target_family = "wasm"))))]
+        return Err(Error::ArenaTooSmall);
+      }
 
       return Ok(Self::from(
         <Self::Constructable as Constructable>::construct(
@@ -86,11 +112,14 @@ pub trait List: Sized + From<Self::Constructable> {
         .allocate_header(opts.magic_version())
         .map(|(header_offset, meta)| (Some(header_offset as u32), meta))?
     } else {
-      unsafe {
-        (None, NonNull::new_unchecked(Box::into_raw(Box::new(
-          <<<Self::Constructable as Constructable>::Allocator as AllocatorSealed>::Meta as Meta>::new(opts.magic_version()),
-        ))))
-      }
+      (
+        None,
+        Box::into_non_null(Box::new(
+          <<<Self::Constructable as Constructable>::Allocator as AllocatorSealed>::Meta as Meta>::new(
+            opts.magic_version(),
+          ),
+        )),
+      )
     };
 
     let head = arena.allocate_full_node(max_height)?;
@@ -153,11 +182,14 @@ pub trait List: Sized + From<Self::Constructable> {
         .allocate_header(opts.magic_version())
         .map(|(header_offset, meta)| (Some(header_offset as u32), meta))?
     } else {
-      unsafe {
-        (None, NonNull::new_unchecked(Box::into_raw(Box::new(
-          <<<L::Constructable as Constructable>::Allocator as AllocatorSealed>::Meta as Meta>::new(opts.magic_version()),
-        ))))
-      }
+      (
+        None,
+        Box::into_non_null(Box::new(
+          <<<L::Constructable as Constructable>::Allocator as AllocatorSealed>::Meta as Meta>::new(
+            opts.magic_version(),
+          ),
+        )),
+      )
     };
 
     let head = arena.allocate_full_node(max_height)?;
@@ -189,7 +221,16 @@ pub trait List: Sized + From<Self::Constructable> {
   }
 }
 
-/// The wrapper trait over a underlying [`Allocator`](rarena_allocator::Allocator).
+/// The wrapper trait over an underlying [`Allocator`](rarena_allocator::offset::Allocator).
+///
+/// # Whole-Arena Slice Safety
+///
+/// Writable `skl` arenas default to uninitialized backing storage (`zeroed = false`), so
+/// inter-node alignment padding and active sub-bump chunks may contain uninitialized bytes.
+/// Do not call `unsafe` whole-arena slice methods on the underlying
+/// [`Allocator`](rarena_allocator::offset::Allocator) (`allocated_memory`, `data`, `memory`,
+/// `checksum`) against a writable arena; use [`Arena::as_read_only`] on read-only file-backed
+/// mappings instead.
 pub trait Arena: List {
   /// Returns how many bytes are reserved by the ARENA.
   #[inline]
@@ -303,6 +344,29 @@ pub trait Arena: List {
     self.as_ref().allocator().discarded()
   }
 
+  /// Returns a consistent point-in-time [`OffsetStats`] snapshot of the underlying arena.
+  #[inline]
+  fn offset_stats(&self) -> OffsetStats {
+    self.as_ref().allocator().stats()
+  }
+
+  /// Returns a safe [`ReadOnlyView`] when the underlying arena is read-only.
+  ///
+  /// Succeeds only on read-only file-backed mappings; writable arenas return
+  /// `Err(Error::Arena(ArenaError::NotReadOnly))`.
+  #[inline]
+  fn as_read_only(
+    &self,
+  ) -> Result<
+    ReadOnlyView<
+      '_,
+      <<Self::Constructable as Constructable>::Allocator as AllocatorSealed>::Allocator,
+    >,
+    Error,
+  > {
+    self.as_ref().allocator().as_read_only().map_err(Into::into)
+  }
+
   /// Returns `true` if the Arena is using unify memory layout.
   #[inline]
   fn unify(&self) -> bool {
@@ -370,6 +434,35 @@ pub trait Arena: List {
   #[inline]
   fn flush_async(&self) -> std::io::Result<()> {
     self.as_ref().allocator().flush_async()
+  }
+
+  /// Flushes `[0 .. self.allocated())` to durable storage, skipping unallocated tail pages.
+  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[inline]
+  fn flush_allocated(&self) -> std::io::Result<()> {
+    let allocated = self.allocated();
+    self.as_ref().allocator().flush_range(0, allocated)
+  }
+
+  /// Asynchronously flushes `[0 .. self.allocated())` to durable storage, skipping unallocated tail pages.
+  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[inline]
+  fn flush_async_allocated(&self) -> std::io::Result<()> {
+    let allocated = self.allocated();
+    self.as_ref().allocator().flush_async_range(0, allocated)
+  }
+
+  /// Flushes both the arena metadata prefix and `[offset .. offset + len)` to durable storage.
+  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+  #[inline]
+  fn flush_header_and_range(&self, offset: usize, len: usize) -> std::io::Result<()> {
+    self
+      .as_ref()
+      .allocator()
+      .flush_header_and_range(offset, len)
   }
 }
 

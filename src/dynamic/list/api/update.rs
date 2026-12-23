@@ -1,12 +1,18 @@
-use super::{
-  super::{Inserter, Key, RefCounter},
-  Allocator, EntryRef, Error, Height, RemoveValueBuilder, SkipList, ValueBuilder, Version,
-};
-use crate::{Active, KeyBuilder};
-use among::Among;
 use core::sync::atomic::Ordering;
+
+use among::Among;
 use dbutils::{buffer::VacantBuffer, equivalentor::BytesComparator};
 use either::Either;
+
+use crate::{
+  allocator::{no_value, slice_value, AllocSource, Node, ValueInput},
+  Active, KeyBuilder, ValueBuilder,
+};
+
+use super::{
+  super::{Inserter, Key, RefCounter},
+  Allocator, EntryRef, Error, Height, SkipList, Version,
+};
 
 impl<C, A, R> SkipList<C, A, R>
 where
@@ -14,6 +20,290 @@ where
   C: BytesComparator,
   R: RefCounter,
 {
+  #[inline]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn insert_or_get_at_height_with_source<'a, S>(
+    &'a self,
+    src: &mut S,
+    ins: &mut Inserter<'_, <A::Node as Node>::Pointer>,
+    version: Version,
+    height: Height,
+    key: &[u8],
+    value: &[u8],
+    upsert: bool,
+  ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Error>
+  where
+    S: AllocSource<A::Allocator>,
+  {
+    self.validate(height, key.len(), value.len())?;
+
+    self
+      .update_with_source(
+        src,
+        version,
+        height.into(),
+        Key::Occupied(key),
+        Some(slice_value::<()>(value)),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        ins,
+        upsert,
+      )
+      .map(|old| {
+        old.expect_left("insert must get InsertOk").and_then(|old| {
+          if old.tombstone() {
+            None
+          } else {
+            Some(old.into_active())
+          }
+        })
+      })
+      .map_err(Either::unwrap_right)
+  }
+
+  #[inline]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn insert_or_get_at_height_with_value_builder_with_source<'a, E, S>(
+    &'a self,
+    src: &mut S,
+    ins: &mut Inserter<'_, <A::Node as Node>::Pointer>,
+    version: Version,
+    height: Height,
+    key: &[u8],
+    value_builder: ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>>,
+    upsert: bool,
+  ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Either<E, Error>>
+  where
+    S: AllocSource<A::Allocator>,
+  {
+    self
+      .validate(height, key.len(), value_builder.size())
+      .map_err(Either::Right)?;
+
+    let (val_size, vf) = value_builder.into_components();
+
+    self
+      .update_with_source(
+        src,
+        version,
+        height.into(),
+        Key::Occupied(key),
+        Some(ValueInput::Builder {
+          max_size: val_size as u32,
+          fill: vf,
+        }),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        ins,
+        upsert,
+      )
+      .map(|old| {
+        old.expect_left("insert must get InsertOk").and_then(|old| {
+          if old.tombstone() {
+            None
+          } else {
+            Some(old.into_active())
+          }
+        })
+      })
+  }
+
+  #[inline]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn insert_or_get_at_height_with_builders_with_source<'a, KE, VE, S>(
+    &'a self,
+    src: &mut S,
+    ins: &mut Inserter<'_, <A::Node as Node>::Pointer>,
+    version: Version,
+    height: Height,
+    key_builder: KeyBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, KE>>,
+    value_builder: ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, VE>>,
+    upsert: bool,
+  ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Among<KE, VE, Error>>
+  where
+    S: AllocSource<A::Allocator>,
+  {
+    self
+      .validate(height, key_builder.size(), value_builder.size())
+      .map_err(Among::Right)?;
+
+    let (key_size, key) = key_builder.into_components();
+    let vk = self
+      .arena
+      .fetch_vacant_key(src, key_size as u32, key)
+      .map_err(Among::from_either_to_left_right)?;
+
+    let (val_size, vf) = value_builder.into_components();
+
+    self
+      .update_with_source(
+        src,
+        version,
+        height.into(),
+        Key::Vacant(vk),
+        Some(ValueInput::Builder {
+          max_size: val_size as u32,
+          fill: vf,
+        }),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        ins,
+        upsert,
+      )
+      .map(|old| {
+        old.expect_left("insert must get InsertOk").and_then(|old| {
+          if old.tombstone() {
+            None
+          } else {
+            Some(old.into_active())
+          }
+        })
+      })
+      .map_err(Among::from_either_to_middle_right)
+  }
+
+  #[inline]
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn compare_remove_at_height_with_source<'a, S>(
+    &'a self,
+    src: &mut S,
+    ins: &mut Inserter<'_, <A::Node as Node>::Pointer>,
+    version: Version,
+    height: Height,
+    key: &[u8],
+    success: Ordering,
+    failure: Ordering,
+  ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Error>
+  where
+    S: AllocSource<A::Allocator>,
+  {
+    self.validate(height, key.len(), 0)?;
+
+    self
+      .update_with_source(
+        src,
+        version,
+        height.into(),
+        Key::Remove(key),
+        no_value::<()>(),
+        success,
+        failure,
+        ins,
+        true,
+      )
+      .map(|res| match res {
+        Either::Left(_) => None,
+        Either::Right(res) => match res {
+          Ok(old) => {
+            if old.tombstone() {
+              None
+            } else {
+              Some(old.into_active())
+            }
+          }
+          Err(current) => {
+            if current.tombstone() {
+              None
+            } else {
+              Some(current.into_active())
+            }
+          }
+        },
+      })
+      .map_err(Either::unwrap_right)
+  }
+
+  #[inline]
+  pub(crate) fn get_or_remove_at_height_with_source<'a, S>(
+    &'a self,
+    src: &mut S,
+    ins: &mut Inserter<'_, <A::Node as Node>::Pointer>,
+    version: Version,
+    height: Height,
+    key: &[u8],
+  ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Error>
+  where
+    S: AllocSource<A::Allocator>,
+  {
+    self.validate(height, key.len(), 0)?;
+
+    self
+      .update_with_source(
+        src,
+        version,
+        height.into(),
+        Key::Remove(key),
+        no_value::<()>(),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        ins,
+        false,
+      )
+      .map(|res| match res {
+        Either::Left(old) => match old {
+          Some(old) => {
+            if old.tombstone() {
+              None
+            } else {
+              Some(old.into_active())
+            }
+          }
+          None => None,
+        },
+        _ => unreachable!("get_or_remove does not use CAS, so it must return `Either::Left`"),
+      })
+      .map_err(Either::unwrap_right)
+  }
+
+  #[inline]
+  pub(crate) fn get_or_remove_at_height_with_builder_with_source<'a, E, S>(
+    &'a self,
+    src: &mut S,
+    ins: &mut Inserter<'_, <A::Node as Node>::Pointer>,
+    version: Version,
+    height: Height,
+    key_builder: KeyBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>>,
+  ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Either<E, Error>>
+  where
+    S: AllocSource<A::Allocator>,
+  {
+    self
+      .validate(height, key_builder.size(), 0)
+      .map_err(Either::Right)?;
+
+    let (key_size, key) = key_builder.into_components();
+    let vk = self.arena.fetch_vacant_key(src, key_size as u32, key)?;
+    self
+      .update_with_source(
+        src,
+        version,
+        height.into(),
+        Key::RemoveVacant(vk),
+        no_value::<()>(),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        ins,
+        false,
+      )
+      .map(|res| match res {
+        Either::Left(old) => match old {
+          Some(old) => {
+            if old.tombstone() {
+              None
+            } else {
+              Some(old.into_active())
+            }
+          }
+          None => None,
+        },
+        _ => unreachable!("get_or_remove does not use CAS, so it must return `Either::Left`"),
+      })
+      .map_err(|e| match e {
+        Either::Right(e) => Either::Right(e),
+        _ => unreachable!(),
+      })
+  }
+
   /// Upserts a new key-value pair if it does not yet exist, if the key with the given version already exists, it will update the value.
   /// Unlike [`get_or_insert`](SkipList::get_or_insert), this method will update the value if the key with the given version already exists.
   ///
@@ -41,35 +331,9 @@ where
     key: &'b [u8],
     value: &'b [u8],
   ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Error> {
-    self.validate(height, key.len(), value.len())?;
-
-    let val_len = value.len();
-    let copy = |buf: &mut VacantBuffer<'_>| {
-      buf.put_slice(value)?;
-      Result::<_, dbutils::error::InsufficientBuffer>::Ok(val_len)
-    };
-
-    self
-      .update(
-        version,
-        height.into(),
-        Key::Occupied(key),
-        Some(ValueBuilder::new(val_len, copy)),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-        Inserter::default(),
-        true,
-      )
-      .map(|old| {
-        old.expect_left("insert must get InsertOk").and_then(|old| {
-          if old.tombstone() {
-            None
-          } else {
-            Some(old.into_active())
-          }
-        })
-      })
-      .map_err(Either::unwrap_right)
+    let mut src = self.arena.arena();
+    let mut ins = Inserter::default();
+    self.insert_or_get_at_height_with_source(&mut src, &mut ins, version, height, key, value, true)
   }
 
   /// Upserts a new key if it does not yet exist, if the key with the given version already exists, it will update the value.
@@ -91,30 +355,17 @@ where
     key: &'b [u8],
     value_builder: ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>>,
   ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Either<E, Error>> {
-    self
-      .validate(height, key.len(), value_builder.size())
-      .map_err(Either::Right)?;
-
-    self
-      .update(
-        version,
-        height.into(),
-        Key::Occupied(key),
-        Some(value_builder),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-        Inserter::default(),
-        true,
-      )
-      .map(|old| {
-        old.expect_left("insert must get InsertOk").and_then(|old| {
-          if old.tombstone() {
-            None
-          } else {
-            Some(old.into_active())
-          }
-        })
-      })
+    let mut src = self.arena.arena();
+    let mut ins = Inserter::default();
+    self.insert_or_get_at_height_with_value_builder_with_source(
+      &mut src,
+      &mut ins,
+      version,
+      height,
+      key,
+      value_builder,
+      true,
+    )
   }
 
   /// Inserts a new key-value pair at height if it does not yet exist.
@@ -130,35 +381,9 @@ where
     key: &'b [u8],
     value: &'b [u8],
   ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Error> {
-    self.validate(height, key.len(), value.len())?;
-
-    let val_len = value.len();
-    let copy = |buf: &mut VacantBuffer<'_>| {
-      buf.put_slice(value)?;
-      Result::<_, dbutils::error::InsufficientBuffer>::Ok(val_len)
-    };
-
-    self
-      .update(
-        version,
-        height.into(),
-        Key::Occupied(key),
-        Some(ValueBuilder::new(val_len, copy)),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-        Inserter::default(),
-        false,
-      )
-      .map(|old| {
-        old.expect_left("insert must get InsertOk").and_then(|old| {
-          if old.tombstone() {
-            None
-          } else {
-            Some(old.into_active())
-          }
-        })
-      })
-      .map_err(Either::unwrap_right)
+    let mut src = self.arena.arena();
+    let mut ins = Inserter::default();
+    self.insert_or_get_at_height_with_source(&mut src, &mut ins, version, height, key, value, false)
   }
 
   /// Inserts a new key if it does not yet exist.
@@ -181,30 +406,17 @@ where
     key: &'b [u8],
     value_builder: ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>>,
   ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Either<E, Error>> {
-    self
-      .validate(height, key.len(), value_builder.size())
-      .map_err(Either::Right)?;
-
-    self
-      .update(
-        version,
-        height.into(),
-        Key::Occupied(key),
-        Some(value_builder),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-        Inserter::default(),
-        false,
-      )
-      .map(|old| {
-        old.expect_left("insert must get InsertOk").and_then(|old| {
-          if old.tombstone() {
-            None
-          } else {
-            Some(old.into_active())
-          }
-        })
-      })
+    let mut src = self.arena.arena();
+    let mut ins = Inserter::default();
+    self.insert_or_get_at_height_with_value_builder_with_source(
+      &mut src,
+      &mut ins,
+      version,
+      height,
+      key,
+      value_builder,
+      false,
+    )
   }
 
   /// Upserts a new key if it does not yet exist, if the key with the given version already exists, it will update the value.
@@ -225,37 +437,17 @@ where
     key_builder: KeyBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, KE>>,
     value_builder: ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, VE>>,
   ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Among<KE, VE, Error>> {
-    self
-      .validate(height, key_builder.size(), value_builder.size())
-      .map_err(Among::Right)?;
-
-    let (key_size, key) = key_builder.into_components();
-    let (offset, vk) = self
-      .arena
-      .fetch_vacant_key(key_size as u32, key)
-      .map_err(Among::from_either_to_left_right)?;
-
-    self
-      .update(
-        version,
-        height.into(),
-        Key::Vacant { offset, buf: vk },
-        Some(value_builder),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-        Inserter::default(),
-        true,
-      )
-      .map(|old| {
-        old.expect_left("insert must get InsertOk").and_then(|old| {
-          if old.tombstone() {
-            None
-          } else {
-            Some(old.into_active())
-          }
-        })
-      })
-      .map_err(Among::from_either_to_middle_right)
+    let mut src = self.arena.arena();
+    let mut ins = Inserter::default();
+    self.insert_or_get_at_height_with_builders_with_source(
+      &mut src,
+      &mut ins,
+      version,
+      height,
+      key_builder,
+      value_builder,
+      true,
+    )
   }
 
   /// Inserts a new key if it does not yet exist.
@@ -274,37 +466,17 @@ where
     key_builder: KeyBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, KE>>,
     value_builder: ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, VE>>,
   ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Among<KE, VE, Error>> {
-    self
-      .validate(height, key_builder.size(), value_builder.size())
-      .map_err(Among::Right)?;
-
-    let (key_size, key) = key_builder.into_components();
-    let (offset, vk) = self
-      .arena
-      .fetch_vacant_key(key_size as u32, key)
-      .map_err(Among::from_either_to_left_right)?;
-
-    self
-      .update(
-        version,
-        height.into(),
-        Key::Vacant { offset, buf: vk },
-        Some(value_builder),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-        Inserter::default(),
-        false,
-      )
-      .map(|old| {
-        old.expect_left("insert must get InsertOk").and_then(|old| {
-          if old.tombstone() {
-            None
-          } else {
-            Some(old.into_active())
-          }
-        })
-      })
-      .map_err(Among::from_either_to_middle_right)
+    let mut src = self.arena.arena();
+    let mut ins = Inserter::default();
+    self.insert_or_get_at_height_with_builders_with_source(
+      &mut src,
+      &mut ins,
+      version,
+      height,
+      key_builder,
+      value_builder,
+      false,
+    )
   }
 
   /// Removes the key-value pair if it exists. A CAS operation will be used to ensure the operation is atomic.
@@ -313,7 +485,7 @@ where
   ///
   /// - Returns `Ok(None)`:
   ///   - if the remove operation is successful or the key is marked in remove status by other threads.
-  /// - Returns `Ok(Either::Right(current))` if the key with the given version already exists
+  /// - Returns `Ok(Some(current))` if the key with the given version already exists
   ///   and the entry is not successfully removed because of an update on this entry happens in another thread.
   #[allow(single_use_lifetimes)]
   pub fn compare_remove_at_height<'a, 'b: 'a>(
@@ -324,39 +496,11 @@ where
     success: Ordering,
     failure: Ordering,
   ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Error> {
-    self.validate(height, key.len(), 0)?;
-
-    self
-      .update(
-        version,
-        height.into(),
-        Key::Remove(key),
-        Option::<RemoveValueBuilder<()>>::None,
-        success,
-        failure,
-        Inserter::default(),
-        true,
-      )
-      .map(|res| match res {
-        Either::Left(_) => None,
-        Either::Right(res) => match res {
-          Ok(old) => {
-            if old.tombstone() {
-              None
-            } else {
-              Some(old.into_active())
-            }
-          }
-          Err(current) => {
-            if current.tombstone() {
-              None
-            } else {
-              Some(current.into_active())
-            }
-          }
-        },
-      })
-      .map_err(Either::unwrap_right)
+    let mut src = self.arena.arena();
+    let mut ins = Inserter::default();
+    self.compare_remove_at_height_with_source(
+      &mut src, &mut ins, version, height, key, success, failure,
+    )
   }
 
   /// Gets or removes the key-value pair if it exists.
@@ -371,33 +515,9 @@ where
     height: Height,
     key: &'b [u8],
   ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Error> {
-    self.validate(height, key.len(), 0)?;
-
-    self
-      .update(
-        version,
-        height.into(),
-        Key::Remove(key),
-        Option::<RemoveValueBuilder<()>>::None,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-        Inserter::default(),
-        false,
-      )
-      .map(|res| match res {
-        Either::Left(old) => match old {
-          Some(old) => {
-            if old.tombstone() {
-              None
-            } else {
-              Some(old.into_active())
-            }
-          }
-          None => None,
-        },
-        _ => unreachable!("get_or_remove does not use CAS, so it must return `Either::Left`"),
-      })
-      .map_err(Either::unwrap_right)
+    let mut src = self.arena.arena();
+    let mut ins = Inserter::default();
+    self.get_or_remove_at_height_with_source(&mut src, &mut ins, version, height, key)
   }
 
   /// Gets or removes the key-value pair if it exists.
@@ -417,40 +537,14 @@ where
     height: Height,
     key_builder: KeyBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>>,
   ) -> Result<Option<EntryRef<'a, Active, C, A, R>>, Either<E, Error>> {
-    self
-      .validate(height, key_builder.size(), 0)
-      .map_err(Either::Right)?;
-
-    let (key_size, key) = key_builder.into_components();
-    let (offset, vk) = self.arena.fetch_vacant_key(key_size as u32, key)?;
-    let key = Key::RemoveVacant { offset, buf: vk };
-    self
-      .update(
-        version,
-        height.into(),
-        key,
-        Option::<RemoveValueBuilder<()>>::None,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-        Inserter::default(),
-        false,
-      )
-      .map(|res| match res {
-        Either::Left(old) => match old {
-          Some(old) => {
-            if old.tombstone() {
-              None
-            } else {
-              Some(old.into_active())
-            }
-          }
-          None => None,
-        },
-        _ => unreachable!("get_or_remove does not use CAS, so it must return `Either::Left`"),
-      })
-      .map_err(|e| match e {
-        Either::Right(e) => Either::Right(e),
-        _ => unreachable!(),
-      })
+    let mut src = self.arena.arena();
+    let mut ins = Inserter::default();
+    self.get_or_remove_at_height_with_builder_with_source(
+      &mut src,
+      &mut ins,
+      version,
+      height,
+      key_builder,
+    )
   }
 }

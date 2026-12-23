@@ -102,6 +102,8 @@ pub mod unsync {
     type Allocator = Allocator;
     type RefCounter = RefCounter;
   }
+
+  __define_generic_writer!(unsync, __writer_methods_generic_mvcc);
 }
 
 /// Implementations for concurrent environments.
@@ -206,6 +208,8 @@ pub mod sync {
     type Allocator = Allocator;
     type RefCounter = RefCounter;
   }
+
+  __define_generic_writer!(sync, __writer_methods_generic_mvcc);
 }
 
 /// A fast, ARENA based `SkipMap` that supports multiple versions, forward and backward iteration.

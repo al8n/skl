@@ -3,19 +3,21 @@ use core::{cmp, ptr::NonNull, sync::atomic::Ordering};
 use among::Among;
 use dbutils::{buffer::VacantBuffer, equivalentor::BytesComparator};
 use either::Either;
-use rarena_allocator::Allocator as _;
+use rarena_allocator::offset::Allocator as _;
 
 use crate::{
-  allocator::{Allocator, Deallocator, Meta, Node, NodePointer, Pointer, ValuePointer},
-  encode_key_size_and_height,
+  allocator::{
+    slice_key, AllocSource, Allocator, Meta, Node, NodePointer, Pointer, UnlinkedNodeGuard,
+    VacantKeyGuard, ValueInput,
+  },
   error::Error,
   internal::RefMeta,
   options::CompressionPolicy,
   random_height,
   ref_counter::RefCounter,
   traits::Constructable,
-  types::{internal::ValuePointer as ValuePointerType, Height, KeyBuilder, ValueBuilder},
-  FindResult, Header, Inserter, MaybeTombstone, Splice, Transfer, Version,
+  types::{internal::ValuePointer as ValuePointerType, Height},
+  FindResult, Header, Inserter, MaybeTombstone, OffsetSplice, Splice, Transfer, Version,
 };
 
 mod entry;
@@ -24,7 +26,7 @@ pub use entry::EntryRef;
 mod api;
 pub(super) mod iterator;
 
-type UpdateOk<'a, 'b, C, A, RC> = Either<
+type UpdateOk<'a, C, A, RC> = Either<
   Option<EntryRef<'a, MaybeTombstone, C, A, RC>>,
   Result<EntryRef<'a, MaybeTombstone, C, A, RC>, EntryRef<'a, MaybeTombstone, C, A, RC>>,
 >;
@@ -98,6 +100,153 @@ where
   #[inline]
   pub(crate) fn meta(&self) -> &A::Meta {
     &self.meta
+  }
+
+  #[cfg(all(test, feature = "std"))]
+  #[allow(dead_code)]
+  pub(crate) fn set_yield_now(&mut self, yes: bool) {
+    self.yield_now = yes;
+  }
+
+  #[cfg(test)]
+  #[allow(dead_code)]
+  pub(crate) fn debug_live_bytes(&self) -> u32 {
+    use std::collections::BTreeSet;
+
+    let allocated = self.arena.allocated() as u32;
+    let mut seen_keys = BTreeSet::new();
+    let mut live = 0u32;
+
+    unsafe {
+      let mut curr = self.get_next(self.head, 0);
+      while !curr.is_null() && curr.offset() != self.tail.offset() {
+        let (klen, h) = crate::decode_key_size_and_height(curr.key_size_and_height());
+        live += <A::Node as Node>::size(h) as u32;
+        if klen > 0 && seen_keys.insert(curr.key_offset()) {
+          live += klen;
+        }
+        let vp = curr.get_value_pointer::<A>();
+        if vp.value_len == 0 {
+          assert!(
+            vp.value_offset <= allocated,
+            "empty value offset {} exceeds allocated {}",
+            vp.value_offset,
+            allocated
+          );
+        } else if vp.value_len != crate::REMOVE {
+          live += vp.value_len;
+        }
+        curr = self.get_next(curr, 0);
+      }
+    }
+    live
+  }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl<C, A, R> SkipList<C, A, R>
+where
+  A: Allocator,
+  C: BytesComparator,
+  R: RefCounter,
+{
+  pub(crate) fn debug_key_offset(&self, version: Version, key: &[u8]) -> Option<u32> {
+    unsafe {
+      let mut curr = self.get_next(self.head, 0);
+      while !curr.is_null() && curr.offset() != self.tail.offset() {
+        let k = curr.get_key(&self.arena);
+        if self.cmp.compare(k, key) == cmp::Ordering::Equal && curr.version() == version {
+          return Some(curr.key_offset());
+        }
+        curr = self.get_next(curr, 0);
+      }
+    }
+    None
+  }
+
+  pub(crate) fn debug_assert_tower_invariants(&self, unique: bool) {
+    use std::vec::Vec;
+
+    let max_h = self.meta().height() as usize;
+    let mut level0_offsets = Vec::new();
+    unsafe {
+      let mut prev = self.head;
+      let mut curr = self.get_next(self.head, 0);
+      while !curr.is_null() && curr.offset() != self.tail.offset() {
+        assert_eq!(
+          self.get_prev(curr, 0).offset(),
+          prev.offset(),
+          "level 0 prev link mismatch"
+        );
+        if prev.offset() != self.head.offset() {
+          let pk = prev.get_key(&self.arena);
+          let ck = curr.get_key(&self.arena);
+          let ord = self.cmp.compare(pk, ck);
+          if unique {
+            assert_eq!(ord, cmp::Ordering::Less, "duplicate or unsorted unique key");
+          } else {
+            assert!(
+              ord == cmp::Ordering::Less
+                || (ord == cmp::Ordering::Equal && prev.version() > curr.version()),
+              "unsorted or duplicate MVCC entry at level 0"
+            );
+          }
+        }
+        level0_offsets.push(curr.offset());
+        prev = curr;
+        curr = self.get_next(curr, 0);
+      }
+      assert_eq!(
+        curr.offset(),
+        self.tail.offset(),
+        "level 0 did not terminate at tail"
+      );
+      assert_eq!(
+        self.get_prev(self.tail, 0).offset(),
+        prev.offset(),
+        "tail level 0 prev link mismatch"
+      );
+
+      for lvl in 1..max_h {
+        let mut prev_l = self.head;
+        let mut curr_l = self.get_next(self.head, lvl);
+        let mut l0_pos = 0usize;
+        while !curr_l.is_null() && curr_l.offset() != self.tail.offset() {
+          assert_eq!(
+            self.get_prev(curr_l, lvl).offset(),
+            prev_l.offset(),
+            "level {lvl} prev link mismatch"
+          );
+          let target = curr_l.offset();
+          let mut matched = false;
+          while l0_pos < level0_offsets.len() {
+            if level0_offsets[l0_pos] == target {
+              l0_pos += 1;
+              matched = true;
+              break;
+            }
+            l0_pos += 1;
+          }
+          assert!(
+            matched,
+            "level {lvl} node {target} is not a strictly-ordered subsequence of level 0"
+          );
+          prev_l = curr_l;
+          curr_l = self.get_next(curr_l, lvl);
+        }
+        assert_eq!(
+          curr_l.offset(),
+          self.tail.offset(),
+          "level {lvl} did not terminate at tail"
+        );
+        assert_eq!(
+          self.get_prev(self.tail, lvl).offset(),
+          prev_l.offset(),
+          "tail level {lvl} prev link mismatch"
+        );
+      }
+    }
   }
 }
 
@@ -174,65 +323,72 @@ where
   R: RefCounter,
 {
   #[inline]
-  const fn comparator(&self) -> &C {
+  pub(crate) const fn comparator(&self) -> &C {
     &self.cmp
   }
 
-  fn new_node<'a, E>(
+  fn new_node<'a, E, S, VF>(
     &'a self,
+    src: &mut S,
     version: Version,
     height: u32,
-    key: &Key<'a, '_, A>,
-    value_builder: Option<ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>>>,
-  ) -> Result<(<A::Node as Node>::Pointer, Deallocator), Either<E, Error>> {
+    key: Key<'a, '_, A>,
+    value_input: Option<ValueInput<'_, VF>>,
+  ) -> Result<(<A::Node as Node>::Pointer, UnlinkedNodeGuard<'a, A>), Either<E, Error>>
+  where
+    S: AllocSource<A::Allocator>,
+    VF: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
+  {
     let (nd, deallocator) = match key {
-      Key::Occupied(key) => {
-        let klen = key.len();
-        let kb = KeyBuilder::new(klen, |buf: &mut VacantBuffer<'_>| {
-          buf.put_slice_unchecked(key);
-          Ok(klen)
-        });
-        let vb = value_builder.unwrap();
-        self
-          .arena
-          .allocate_entry_node::<(), E>(version, height, kb, vb)
-          .map_err(Among::into_middle_right)?
-      }
-      Key::Vacant { buf: key, offset } => self.arena.allocate_value_node::<E>(
-        version,
-        height,
-        key.len(),
-        *offset,
-        value_builder.unwrap(),
-      )?,
-      Key::Pointer { offset, len, .. } => self.arena.allocate_value_node::<E>(
-        version,
-        height,
-        *len as usize,
-        *offset,
-        value_builder.unwrap(),
-      )?,
-      Key::Remove(key) => {
-        let klen = key.len();
-        self
-          .arena
-          .allocate_tombstone_node_with_key_builder::<()>(version, height, klen, |buf| {
-            buf
-              .put_slice(key)
-              .expect("buffer must be large enough for key");
-            Ok(klen)
-          })
-          .map_err(|e| Either::Right(e.unwrap_right()))?
-      }
-      Key::RemoveVacant { buf: key, offset } => self
+      Key::Occupied(key) => self
         .arena
-        .allocate_tombstone_node::<()>(version, height, *offset, key.len())
+        .allocate_entry_node::<(), E, _, _, _>(
+          src,
+          version,
+          height,
+          slice_key::<()>(key),
+          value_input.unwrap(),
+        )
+        .map_err(Among::into_middle_right)?,
+      Key::Vacant(guard) => {
+        let span = guard.span();
+        self.arena.allocate_value_node::<E, _, _>(
+          src,
+          version,
+          height,
+          span.offset,
+          span.len,
+          Some(guard),
+          value_input.unwrap(),
+        )?
+      }
+      Key::Pointer { offset, len, .. } => self.arena.allocate_value_node::<E, _, _>(
+        src,
+        version,
+        height,
+        offset,
+        len,
+        None,
+        value_input.unwrap(),
+      )?,
+      Key::Remove(key) => self
+        .arena
+        .allocate_tombstone_node_with_key::<(), _, _>(src, version, height, slice_key::<()>(key))
         .map_err(|e| Either::Right(e.unwrap_right()))?,
+      Key::RemoveVacant(guard) => {
+        let span = guard.span();
+        self
+          .arena
+          .allocate_tombstone_node(src, version, height, span.offset, span.len, Some(guard))
+          .map_err(Either::Right)?
+      }
       Key::RemovePointer { offset, len, .. } => self
         .arena
-        .allocate_tombstone_node::<()>(version, height, *offset, *len as usize)
-        .map_err(|e| Either::Right(e.unwrap_right()))?,
+        .allocate_tombstone_node(src, version, height, offset, len, None)
+        .map_err(Either::Right)?,
     };
+
+    let guard = UnlinkedNodeGuard::new(&self.arena, deallocator);
 
     // Try to increase self.height via CAS.
     // Head/tail towers are pre-allocated to `max_height` before the list is shared;
@@ -251,7 +407,7 @@ where
         Err(h) => list_height = h,
       }
     }
-    Ok((nd, deallocator))
+    Ok((nd, guard))
   }
 }
 
@@ -260,6 +416,23 @@ where
   A: Allocator,
   R: RefCounter,
 {
+  #[inline]
+  unsafe fn node_from_offset(&self, offset: u32) -> <A::Node as Node>::Pointer {
+    if offset == 0 {
+      return <A::Node as Node>::Pointer::NULL;
+    }
+    if offset == self.head.offset() {
+      return self.head;
+    }
+    if offset == self.tail.offset() {
+      return self.tail;
+    }
+    <A::Node as Node>::Pointer::new(
+      offset,
+      NonNull::new_unchecked(self.arena.raw_mut_ptr().add(offset as usize)),
+    )
+  }
+
   /// ## Safety
   ///
   /// - The caller must ensure that the node is allocated by the arena.
@@ -615,60 +788,74 @@ where
 
   /// Find the place to insert the key.
   ///
-  /// ## Safety:
-  /// - All of splices in the inserter must be contains node ptrs are allocated by the current skip map.
-  unsafe fn find_splice<'a>(
-    &'a self,
+  /// ## Safety
+  /// - All initialized offsets in `ins` (`0..ins.height`) must belong to this skiplist's arena.
+  unsafe fn find_splice(
+    &self,
     version: Version,
-    key: Either<&'a [u8], &'a [u8]>,
-    ins: &mut Inserter<'a, <A::Node as Node>::Pointer>,
+    key: &[u8],
+    ins: &mut Inserter<'_, <A::Node as Node>::Pointer>,
     returned_when_found: bool,
   ) -> (bool, Option<Pointer>, Option<<A::Node as Node>::Pointer>) {
     let list_height = self.meta().height() as u32;
-    let mut level = 0;
+    let cached_height = ins.height;
+    // Unconditionally invalidate the cached prefix before any link check, comparison,
+    // or descent so an early return or comparator panic never leaves a torn splice cache.
+    ins.height = 0;
+
+    let fast_compress = !matches!(
+      self.arena.options().compression_policy(),
+      CompressionPolicy::None
+    );
 
     let mut prev = self.head;
-    if ins.height < list_height {
-      // Our cached height is less than the list height, which means there were
-      // inserts that increased the height of the list. Recompute the splice from
-      // scratch.
-      ins.height = list_height;
-      level = ins.height as usize;
-    } else {
-      // Our cached height is equal to the list height.
-      while level < list_height as usize {
-        let spl = &ins.spl[level];
-        if self.get_next(spl.prev, level).offset() != spl.next.offset() {
-          level += 1;
-          // One or more nodes have been inserted between the splice at this
-          // level.
+    let mut level = list_height as usize;
+    let mut prev_found_key = None;
+
+    if cached_height == list_height {
+      let mut lvl = 0usize;
+      while lvl < list_height as usize {
+        let spl = ins.spl[lvl].assume_init();
+        let spl_prev = self.node_from_offset(spl.prev);
+        if self.get_next(spl_prev, lvl).offset() != spl.next {
+          lvl += 1;
           continue;
         }
 
-        if spl.prev.offset() != self.head.offset()
-          && !self.key_is_after_node(spl.prev, version, key)
-        {
-          // Key lies before splice.
-          level = list_height as usize;
-          break;
+        if spl.prev != self.head.offset() {
+          let (is_after, same_key) = self.key_is_after_node(spl_prev, version, key);
+          if !is_after {
+            level = list_height as usize;
+            prev = self.head;
+            prev_found_key = None;
+            break;
+          }
+          if same_key && fast_compress {
+            prev_found_key = Some(Pointer::new(spl_prev.key_offset(), spl_prev.key_size()));
+          }
         }
 
-        if spl.next.offset() != self.tail.offset()
-          && !self.key_is_after_node(spl.next, version, key)
-        {
-          // Key lies after splice.
-          level = list_height as usize;
-          break;
+        if spl.next != self.tail.offset() {
+          let spl_next = self.node_from_offset(spl.next);
+          if !self.key_is_before_node(spl_next, version, key) {
+            level = list_height as usize;
+            prev = self.head;
+            prev_found_key = None;
+            break;
+          }
         }
 
-        // The splice brackets the key!
-        prev = spl.prev;
+        // `spl_prev < (key, version) < spl_next` strictly brackets the target at `lvl`.
+        // Always run level 0 so duplicate keys and Fast-compression key reuse at `spl.next`
+        // are caught while sequential tail appends do 0 extra key comparisons.
+        prev = spl_prev;
+        level = lvl.max(1);
         break;
       }
     }
 
     let mut found = false;
-    let mut found_key = None;
+    let mut found_key = prev_found_key;
     for lvl in (0..level).rev() {
       let mut fr = self.find_splice_for_level(version, key, lvl, prev);
       if fr.splice.next.is_null() {
@@ -676,15 +863,20 @@ where
       }
 
       found = fr.found;
-      if let Some(key) = fr.found_key {
-        found_key.get_or_insert(key);
+      if let Some(fk) = fr.found_key {
+        found_key.get_or_insert(fk);
       }
       if found && returned_when_found {
         return (found, found_key, fr.curr);
       }
-      ins.spl[lvl] = fr.splice;
+      ins.spl[lvl].write(OffsetSplice {
+        prev: fr.splice.prev.offset(),
+        next: fr.splice.next.offset(),
+      });
+      prev = fr.splice.prev;
     }
 
+    ins.height = list_height;
     (found, found_key, None)
   }
 
@@ -693,31 +885,36 @@ where
   /// ## Safety
   /// - `level` is less than `MAX_HEIGHT`.
   /// - `start` must be allocated by self's arena.
-  unsafe fn find_splice_for_level<'a>(
-    &'a self,
+  unsafe fn find_splice_for_level(
+    &self,
     version: Version,
-    key: Either<&'a [u8], &'a [u8]>,
+    key: &[u8],
     level: usize,
     start: <A::Node as Node>::Pointer,
   ) -> FindResult<<A::Node as Node>::Pointer> {
     let mut prev = start;
+    let mut found_key = None;
+    let fast_compress = !matches!(
+      self.arena.options().compression_policy(),
+      CompressionPolicy::None
+    );
 
     loop {
       // Assume prev.key < key.
       let next = self.get_next(prev, level);
-      if next.offset() == self.tail.offset() {
+      if next.is_null() || next.offset() == self.tail.offset() {
         // Tail node, so done.
         return FindResult {
           splice: Splice { prev, next },
           found: false,
-          found_key: None,
+          found_key,
           curr: None,
         };
       }
 
       // offset is not zero, so we can safely dereference the next node ptr.
       let next_key = next.get_key(&self.arena);
-      let cmp = Key::<'a, '_, A>::compare(key, next_key, &self.cmp);
+      let cmp = self.cmp.compare(key, next_key);
 
       match cmp {
         // Keep moving right on this level.
@@ -727,21 +924,21 @@ where
           return FindResult {
             splice: Splice { prev, next },
             found: false,
-            found_key: None,
+            found_key,
             curr: None,
           };
         }
         cmp::Ordering::Equal => match next.version().cmp(&version) {
-          cmp::Ordering::Greater => prev = next,
+          cmp::Ordering::Greater => {
+            if fast_compress && found_key.is_none() {
+              found_key = Some(Pointer::new(next.key_offset(), next.key_size()));
+            }
+            prev = next;
+          }
           cmp::Ordering::Less => {
-            let found_key = if matches!(
-              self.arena.options().compression_policy(),
-              CompressionPolicy::None
-            ) {
-              None
-            } else {
-              Some(Pointer::new(next.key_offset(), next.key_size()))
-            };
+            if fast_compress && found_key.is_none() {
+              found_key = Some(Pointer::new(next.key_offset(), next.key_size()));
+            }
             return FindResult {
               splice: Splice { prev, next },
               found: false,
@@ -762,24 +959,47 @@ where
     }
   }
 
+  /// Returns `(is_strictly_after, same_key)` relative to `nd` under skiplist ordering
+  /// `(k1, v1) < (k2, v2)` iff `k1 < k2 || (k1 == k2 && v1 > v2)`.
+  ///
   /// ## Safety
-  /// - The caller must ensure that the node is allocated by the arena.
-  /// - The caller must ensure that the node is not null.
-  unsafe fn key_is_after_node<'a>(
-    &'a self,
+  /// - The caller must ensure that the node is allocated by the arena and is not null.
+  unsafe fn key_is_after_node(
+    &self,
     nd: <A::Node as Node>::Pointer,
     version: Version,
-    key: Either<&'a [u8], &'a [u8]>,
+    key: &[u8],
+  ) -> (bool, bool) {
+    let nd_key = self
+      .arena
+      .get_bytes(nd.key_offset() as usize, nd.key_size() as usize);
+    match self.cmp.compare(key, nd_key) {
+      cmp::Ordering::Less => (false, false),
+      cmp::Ordering::Greater => (true, false),
+      cmp::Ordering::Equal => (
+        matches!(version.cmp(&nd.version()), cmp::Ordering::Less),
+        true,
+      ),
+    }
+  }
+
+  /// Returns `true` iff `(key, version)` strictly precedes `nd` under skiplist ordering.
+  ///
+  /// ## Safety
+  /// - The caller must ensure that the node is allocated by the arena and is not null.
+  unsafe fn key_is_before_node(
+    &self,
+    nd: <A::Node as Node>::Pointer,
+    version: Version,
+    key: &[u8],
   ) -> bool {
     let nd_key = self
       .arena
       .get_bytes(nd.key_offset() as usize, nd.key_size() as usize);
-    match Key::<'a, '_, A>::compare(key, nd_key, &self.cmp) {
-      cmp::Ordering::Less => false,
-      cmp::Ordering::Greater => true,
-      cmp::Ordering::Equal => {
-        matches!(version.cmp(&nd.version()), cmp::Ordering::Less)
-      }
+    match self.cmp.compare(key, nd_key) {
+      cmp::Ordering::Less => true,
+      cmp::Ordering::Greater => false,
+      cmp::Ordering::Equal => matches!(version.cmp(&nd.version()), cmp::Ordering::Greater),
     }
   }
 
@@ -799,12 +1019,6 @@ where
       return Err(Error::invalid_key_size(klen, max_key_size));
     }
 
-    let vlen = if vlen == <<A::Node as Node>::ValuePointer as ValuePointer>::REMOVE as usize {
-      0
-    } else {
-      vlen
-    };
-
     let max_value_size = self.arena.max_value_size();
     if vlen > max_value_size {
       return Err(Error::invalid_value_size(vlen, max_value_size));
@@ -819,53 +1033,50 @@ where
   }
 
   #[allow(clippy::too_many_arguments)]
-  fn update<'a, 'b: 'a, E>(
+  fn update_with_source<'a, E, S, VF>(
     &'a self,
+    src: &mut S,
     version: Version,
     height: u32,
-    key: Key<'a, 'b, A>,
-    value_builder: Option<ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>>>,
+    key: Key<'a, '_, A>,
+    value_input: Option<ValueInput<'_, VF>>,
     success: Ordering,
     failure: Ordering,
-    mut ins: Inserter<'a, <A::Node as Node>::Pointer>,
+    ins: &mut Inserter<'_, <A::Node as Node>::Pointer>,
     upsert: bool,
-  ) -> Result<UpdateOk<'a, 'b, C, A, R>, Either<E, Error>> {
+  ) -> Result<UpdateOk<'a, C, A, R>, Either<E, Error>>
+  where
+    S: AllocSource<A::Allocator>,
+    VF: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
+  {
     let is_remove = key.is_remove();
+    // SAFETY: `key` remains alive across `find_splice`, and any initialized offsets in `ins`
+    // belong to this skiplist's arena.
+    let (found, found_key, ptr) = unsafe { self.find_splice(version, key.as_slice(), ins, true) };
 
-    // Safety: a fresh new Inserter, so safe here
-    let found_key = unsafe {
-      let (found, found_key, ptr) = self.find_splice(version, key.as_slice(), &mut ins, true);
-      if found_key.is_some() {
-        key.on_fail(&self.arena);
-      }
+    if found {
+      drop(key);
+      let node_ptr = ptr.expect("the NodePtr cannot be `None` when we found");
+      let (value, _) = unsafe { node_ptr.get_value_with_pointer(&self.arena) };
+      let old = EntryRef::from_node(version, node_ptr, self, None, value);
 
-      if found {
-        let node_ptr = ptr.expect("the NodePtr cannot be `None` when we found");
-        let k = found_key.expect("the key cannot be `None` when we found");
-        let (value, _) = node_ptr.get_value_with_pointer(&self.arena);
-        let old = EntryRef::from_node(version, node_ptr, self, None, value);
-
-        if upsert {
-          return self.upsert(
+      if upsert {
+        return unsafe {
+          self.upsert_existing(
+            src,
             version,
             old,
             node_ptr,
-            &if is_remove {
-              Key::remove_pointer(&self.arena, k)
-            } else {
-              Key::pointer(&self.arena, k)
-            },
-            value_builder,
+            is_remove,
+            value_input,
             success,
             failure,
-          );
-        }
-
-        return Ok(Either::Left(if old.tombstone() { None } else { Some(old) }));
+          )
+        };
       }
 
-      found_key
-    };
+      return Ok(Either::Left(if old.tombstone() { None } else { Some(old) }));
+    }
 
     #[cfg(all(test, feature = "std"))]
     if self.yield_now {
@@ -878,6 +1089,7 @@ where
     let k = match found_key {
       None => key,
       Some(k) => {
+        drop(key);
         if is_remove {
           Key::remove_pointer(&self.arena, k)
         } else {
@@ -886,31 +1098,28 @@ where
       }
     };
 
-    let (unlinked_node, mut deallocator) = self
-      .new_node(version, height, &k, value_builder)
-      .inspect_err(|_| {
-        k.on_fail(&self.arena);
-      })?;
+    let (unlinked_node, mut guard) = self.new_node(src, version, height, k, value_input)?;
 
-    let tombstone = unsafe { unlinked_node.get_value(&self.arena).is_none() };
+    let valid_spl_height = ins.height as usize;
+    // Clear cached splice height before linking so any early return or comparator unwind
+    // during CAS retries never leaves a partially advanced multi-level finger.
+    ins.height = 0;
 
     // We always insert from the base level and up. After you add a node in base
     // level, we cannot create a node in the level above because it would have
     // discovered the node in the base level.
-    for (i, spl) in ins.spl.iter().enumerate().take(height as usize) {
-      let mut prev = spl.prev;
-      let mut next = spl.next;
-
-      if prev.is_null() {
-        // New node increased the height of the skiplist, so assume that the
-        // new level has not yet been populated.
-        if !next.is_null() {
-          panic!("next is expected to be nil, since prev is nil");
+    for (i, spl_slot) in ins.spl.iter_mut().enumerate().take(height as usize) {
+      let (mut prev, mut next) = if i < valid_spl_height {
+        let spl = unsafe { spl_slot.assume_init() };
+        unsafe {
+          (
+            self.node_from_offset(spl.prev),
+            self.node_from_offset(spl.next),
+          )
         }
-
-        prev = self.head;
-        next = self.tail;
-      }
+      } else {
+        (self.head, self.tail)
+      };
 
       // +----------------+     +------------+     +----------------+
       // |      prev      |     |     nd     |     |      next      |
@@ -964,12 +1173,16 @@ where
           match prev.cas_next_offset(
             &self.arena,
             i,
-            next.offset(),
+            next_offset,
             unlinked_node.offset(),
             Ordering::Release,
             Ordering::Relaxed,
           ) {
             Ok(_) => {
+              if i == 0 {
+                guard.disarm_published();
+              }
+
               // Managed to insert nd between prev and next, so update the next
               // node's prev link and go to the next level.
               #[cfg(all(test, feature = "std"))]
@@ -991,22 +1204,23 @@ where
                 Ordering::Relaxed,
               );
 
+              spl_slot.write(OffsetSplice {
+                prev: unlinked_node.offset(),
+                next: next_offset,
+              });
               break;
             }
 
             Err(_) => {
-              // let unlinked_node = nd;
-
               // CAS failed. We need to recompute prev and next. It is unlikely to
               // be helpful to try to use a different level as we redo the search,
               // because it is unlikely that lots of nodes are inserted between prev
               // and next.
-              let fr = self.find_splice_for_level(
-                version,
-                Either::Left(unlinked_node.get_key(&self.arena)),
-                i,
-                prev,
-              );
+              let mut fr =
+                self.find_splice_for_level(version, unlinked_node.get_key(&self.arena), i, prev);
+              if fr.splice.next.is_null() {
+                fr.splice.next = self.tail;
+              }
               if fr.found {
                 if i != 0 {
                   panic!("how can another thread have inserted a node at a non-base level?");
@@ -1019,41 +1233,28 @@ where
                 let old = EntryRef::from_node(version, node_ptr, self, None, value);
 
                 if upsert {
-                  // let curr = nd.as_ref(&self.arena);
-                  let (new_value_offset, new_value_size) = unlinked_node.value_pointer().load();
-                  deallocator.dealloc_node_and_key(&self.arena);
-
-                  return self
-                    .upsert_value(
-                      version,
-                      old,
-                      node_ptr,
-                      &if tombstone {
-                        Key::<A>::remove_pointer(&self.arena, fr.found_key.unwrap())
-                      } else {
-                        Key::<A>::pointer(&self.arena, fr.found_key.unwrap())
-                      },
-                      new_value_offset,
-                      new_value_size,
-                      success,
-                      failure,
-                    )
-                    .map_err(Either::Right);
+                  if is_remove {
+                    guard.dealloc_all();
+                    return Ok(self.clear_existing_value(version, node_ptr, success, failure));
+                  } else if guard.inline_value().is_some() {
+                    let (new_val_off, new_val_len) = guard.dealloc_prefix_keep_value();
+                    node_ptr.update_value(&self.arena, new_val_off, new_val_len);
+                    return Ok(Either::Left(if old.tombstone() { None } else { Some(old) }));
+                  } else {
+                    guard.dealloc_all();
+                    node_ptr.update_value(&self.arena, node_ptr.offset(), 0);
+                    return Ok(Either::Left(if old.tombstone() { None } else { Some(old) }));
+                  }
                 }
 
-                deallocator.dealloc(&self.arena);
+                guard.dealloc_all();
                 return Ok(Either::Left(if old.tombstone() { None } else { Some(old) }));
               }
 
               if i == 0 {
                 if let Some(p) = fr.found_key {
                   // Only safe before level-0 publication while `unlinked_node` is not yet reachable.
-                  if deallocator.key.is_some() {
-                    unlinked_node.set_key_offset(p.offset);
-                    unlinked_node
-                      .set_key_size_and_height(encode_key_size_and_height(p.size, height as u8));
-                    deallocator.dealloc_key_by_ref(&self.arena)
-                  }
+                  guard.reuse_key(&unlinked_node, p, height as u8);
                 }
               }
 
@@ -1065,6 +1266,8 @@ where
       }
     }
 
+    ins.height = (valid_spl_height as u32).max(height);
+
     let meta = self.meta();
     meta.increase_len();
     meta.update_maximum_version(version);
@@ -1073,155 +1276,88 @@ where
     Ok(Either::Left(None))
   }
 
-  #[allow(clippy::too_many_arguments)]
-  unsafe fn upsert_value<'a, 'b: 'a>(
+  #[inline]
+  unsafe fn clear_existing_value<'a>(
     &'a self,
     version: Version,
-    old: EntryRef<'a, MaybeTombstone, C, A, R>,
     old_node: <A::Node as Node>::Pointer,
-    key: &Key<'a, 'b, A>,
-    value_offset: u32,
-    value_size: u32,
     success: Ordering,
     failure: Ordering,
-  ) -> Result<UpdateOk<'a, 'b, C, A, R>, Error> {
-    match key {
-      Key::Occupied(_) | Key::Vacant { .. } | Key::Pointer { .. } => {
-        old_node.update_value(&self.arena, value_offset, value_size);
-
-        Ok(Either::Left(if old.tombstone() { None } else { Some(old) }))
-      }
-      Key::Remove(_) | Key::RemoveVacant { .. } | Key::RemovePointer { .. } => {
-        match old_node.clear_value(&self.arena, success, failure) {
-          Ok(_) => Ok(Either::Left(None)),
-          Err((offset, len)) => {
-            let pointer = ValuePointerType::new(offset, len);
-            let value = old_node.get_value_by_value_offset(
-              &self.arena,
-              pointer.value_offset,
-              pointer.value_len,
-            );
-            Ok(Either::Right(Err(EntryRef::from_node_with_pointer(
-              version, old_node, self, None, value,
-            ))))
-          }
-        }
+  ) -> UpdateOk<'a, C, A, R> {
+    match old_node.clear_value(&self.arena, success, failure) {
+      Ok(_) => Either::Left(None),
+      Err((offset, len)) => {
+        let pointer = ValuePointerType::new(offset, len);
+        let value =
+          old_node.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
+        Either::Right(Err(EntryRef::from_node_with_pointer(
+          version, old_node, self, None, value,
+        )))
       }
     }
   }
 
   #[allow(clippy::too_many_arguments)]
-  unsafe fn upsert<'a, 'b: 'a, E>(
+  unsafe fn upsert_existing<'a, E, S, VF>(
     &'a self,
+    src: &mut S,
     version: Version,
     old: EntryRef<'a, MaybeTombstone, C, A, R>,
     old_node: <A::Node as Node>::Pointer,
-    key: &Key<'a, 'b, A>,
-    value_builder: Option<ValueBuilder<impl FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>>>,
+    is_remove: bool,
+    value_input: Option<ValueInput<'_, VF>>,
     success: Ordering,
     failure: Ordering,
-  ) -> Result<UpdateOk<'a, 'b, C, A, R>, Either<E, Error>> {
-    match key {
-      Key::Occupied(_) | Key::Vacant { .. } | Key::Pointer { .. } => self
+  ) -> Result<UpdateOk<'a, C, A, R>, Either<E, Error>>
+  where
+    S: AllocSource<A::Allocator>,
+    VF: FnOnce(&mut VacantBuffer<'a>) -> Result<usize, E>,
+  {
+    if is_remove {
+      Ok(self.clear_existing_value(version, old_node, success, failure))
+    } else {
+      self
         .arena
-        .allocate_and_update_value(&old_node, value_builder.unwrap())
-        .map(|_| Either::Left(if old.tombstone() { None } else { Some(old) })),
-      Key::Remove(_) | Key::RemoveVacant { .. } | Key::RemovePointer { .. } => {
-        match old_node.clear_value(&self.arena, success, failure) {
-          Ok(_) => Ok(Either::Left(None)),
-          Err((offset, len)) => {
-            let pointer = ValuePointerType::new(offset, len);
-            let value = old_node.get_value_by_value_offset(
-              &self.arena,
-              pointer.value_offset,
-              pointer.value_len,
-            );
-            Ok(Either::Right(Err(EntryRef::from_node_with_pointer(
-              version, old_node, self, None, value,
-            ))))
-          }
-        }
-      }
+        .allocate_and_update_value(src, &old_node, value_input.unwrap())
+        .map(|_| Either::Left(if old.tombstone() { None } else { Some(old) }))
     }
   }
 }
 
-pub(crate) enum Key<'a, 'b: 'a, A> {
+pub(crate) enum Key<'a, 'b, A: Allocator> {
   Occupied(&'b [u8]),
-  Vacant {
-    buf: VacantBuffer<'a>,
-    offset: u32,
-  },
-  Pointer {
-    arena: &'a A,
-    offset: u32,
-    len: u32,
-  },
+  Vacant(VacantKeyGuard<'a, A>),
+  Pointer { arena: &'a A, offset: u32, len: u32 },
   Remove(&'b [u8]),
-  #[allow(dead_code)]
-  RemoveVacant {
-    buf: VacantBuffer<'a>,
-    offset: u32,
-  },
-  RemovePointer {
-    arena: &'a A,
-    offset: u32,
-    len: u32,
-  },
+  RemoveVacant(VacantKeyGuard<'a, A>),
+  RemovePointer { arena: &'a A, offset: u32, len: u32 },
 }
 
 impl<A: Allocator> Key<'_, '_, A> {
   #[inline]
-  pub(crate) fn on_fail(&self, arena: &A) {
+  fn as_slice(&self) -> &[u8] {
     match self {
-      Self::Occupied(_) | Self::Remove(_) | Self::Pointer { .. } | Self::RemovePointer { .. } => {}
-      Self::Vacant { buf, offset } | Self::RemoveVacant { buf, offset } => unsafe {
-        arena.dealloc(*offset, buf.capacity() as u32);
-      },
-    }
-  }
-}
-
-impl<'a, 'b: 'a, A: Allocator> Key<'a, 'b, A> {
-  #[inline]
-  fn as_slice(&self) -> Either<&'a [u8], &'b [u8]> {
-    match self {
-      Self::Occupied(key) | Self::Remove(key) => Either::Right(key),
-      Self::Vacant { buf, .. } | Self::RemoveVacant { buf, .. } => Either::Left(buf.as_slice()),
+      Self::Occupied(key) | Self::Remove(key) => key,
+      Self::Vacant(guard) | Self::RemoveVacant(guard) => guard.as_bytes(),
       Self::Pointer { arena, offset, len } | Self::RemovePointer { arena, offset, len } => unsafe {
-        Either::Left(arena.get_bytes(*offset as usize, *len as usize))
+        arena.get_bytes(*offset as usize, *len as usize)
       },
     }
   }
 }
 
-impl<'a, 'b: 'a, A> Key<'a, 'b, A>
-where
-  A: Allocator,
-{
-  #[inline]
-  fn compare<C>(this: Either<&'a [u8], &'b [u8]>, other: &'a [u8], cmp: &C) -> cmp::Ordering
-  where
-    C: BytesComparator,
-  {
-    match this {
-      Either::Left(key) | Either::Right(key) => cmp.compare(key, other),
-    }
-  }
-}
-
-impl<A> Key<'_, '_, A> {
+impl<A: Allocator> Key<'_, '_, A> {
   /// Returns `true` if the key is a remove operation.
   #[inline]
   pub(crate) fn is_remove(&self) -> bool {
     matches!(
       self,
-      Self::Remove(_) | Self::RemoveVacant { .. } | Self::RemovePointer { .. }
+      Self::Remove(_) | Self::RemoveVacant(_) | Self::RemovePointer { .. }
     )
   }
 }
 
-impl<'a, A> Key<'a, '_, A> {
+impl<'a, A: Allocator> Key<'a, '_, A> {
   #[inline]
   const fn pointer(arena: &'a A, pointer: Pointer) -> Self {
     Self::Pointer {

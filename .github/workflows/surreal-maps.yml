@@ -1,0 +1,115 @@
+name: Surreal maps
+
+on:
+  push:
+    branches:
+      - 'spike/surreal-maps'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+  PYTHONDONTWRITEBYTECODE: 1
+  # One row for every work that one thread does.
+  ONE_THREAD: '^(insert_random|insert_ordered|get_hit|get_miss|scan|scan_back|range|range_short)/'
+
+jobs:
+  numbers:
+    name: numbers (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: x86_64
+          - os: ubuntu-24.04-arm
+            label: aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          rustup update stable --no-self-update && rustup default stable && rustc -vV
+          lscpu | tee "$RUNNER_TEMP/out/lscpu.txt"
+
+      - name: Build
+        run: |
+          cargo bench --bench memtable --no-run 2>&1 | tee "$RUNNER_TEMP/out/build.txt"
+          cargo tree --depth 1 -e normal,dev | tee "$RUNNER_TEMP/out/tree.txt"
+
+      - name: Run every row once
+        timeout-minutes: 15
+        run: |
+          cargo bench --bench memtable -- --test 2>&1 | tee "$RUNNER_TEMP/out/test.txt"
+
+      - name: Measure 2,048 and 65,536 entries
+        timeout-minutes: 55
+        env:
+          SKL_BENCH_ENTRIES: '2048 65536'
+        run: |
+          cargo bench --bench memtable -- --noplot --warm-up-time 1 --measurement-time 2 2>&1 |
+            tee "$RUNNER_TEMP/out/measure-small.txt"
+
+      - name: Table of the first sizes
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I spike/table.py target/criterion "$RUNNER_TEMP/out/results.csv" |
+            tee "$RUNNER_TEMP/out/table.md"
+
+      - name: Upload the first sizes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: surreal-maps-${{ matrix.label }}
+          path: ${{ runner.temp }}/out
+
+      - name: Measure 1,048,576 entries, the rows with one thread
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        env:
+          SKL_BENCH_ENTRIES: '1048576'
+        run: |
+          cargo bench --bench memtable -- --noplot --quick "$ONE_THREAD" 2>&1 |
+            tee "$RUNNER_TEMP/out/measure-large.txt"
+
+      - name: Table of all sizes
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I spike/table.py target/criterion "$RUNNER_TEMP/out/results.csv" |
+            tee "$RUNNER_TEMP/out/table.md"
+          cat "$RUNNER_TEMP/out/table.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload all sizes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: surreal-maps-all-${{ matrix.label }}
+          path: ${{ runner.temp }}/out
+
+      - name: Warnings are errors where the pull request is checked
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: |
+          cargo check --all-features --bench memtable
+
+      - name: The benchmark without the maps of 64-bit machines
+        if: ${{ !cancelled() && matrix.label == 'x86_64' }}
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: |
+          rustup target add i686-unknown-linux-gnu
+          cargo check --all-features --bench memtable --target i686-unknown-linux-gnu

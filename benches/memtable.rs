@@ -576,6 +576,9 @@ mod list;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[path = "memtable/others.rs"]
 mod others;
+#[cfg(all(feature = "memmap", target_os = "linux"))]
+#[path = "memtable/pages.rs"]
+mod pages;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[path = "memtable/surreal.rs"]
 mod surreal;
@@ -835,10 +838,16 @@ type IradixSync = others::IradixSync<1>;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 type IradixSync64 = others::IradixSync<64>;
 
-/// Whether `SKL_BENCH_MAPS`, a list of names, has this name. If it has none, it has every map.
+/// Whether `SKL_BENCH_MAPS`, a list of names, has this name.
+fn named(name: &str) -> bool {
+  let names = std::env::var("SKL_BENCH_MAPS").unwrap_or_default();
+  names.split_whitespace().any(|named| named == name)
+}
+
+/// Whether this map has its rows. A list without names chooses every map.
 fn chosen(name: &str) -> bool {
   let names = std::env::var("SKL_BENCH_MAPS").unwrap_or_default();
-  names.trim().is_empty() || names.split_whitespace().any(|chosen| chosen == name)
+  names.trim().is_empty() || named(name)
 }
 
 /// Calls a method of `Bench` for every map that can hold the keys.
@@ -884,6 +893,12 @@ fn main() {
         // These publish for readers, and have only the row with readers beside the writer.
         every_table!(bench.write_and_read: IradixSync, IradixSync64);
         engine::rows(&mut bench);
+      }
+      #[cfg(all(feature = "memmap", target_os = "linux"))]
+      {
+        if name == "random16" && named("pages") {
+          pages::rows(&mut bench);
+        }
       }
     }
   }

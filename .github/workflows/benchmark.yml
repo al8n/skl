@@ -1,17 +1,42 @@
 name: Benchmarks
 
+# Unified anti-regression benchmark lane ported from `al8n/template-rs` (`ci/bench/`).
+#
+#   bench-check      4 platforms: fail-fast script & Python selftests before compiling, bench builds,
+#                    Criterion `--bench --test` smoke, `skl_bench --verify` contender parity,
+#                    and `icount --list / --check / --alloc --check`
+#   icount           dual-arch Linux (x86_64 + aarch64): single-CGU shared-lock Valgrind Callgrind
+#                    (`Ir, Dr, Dw, D1mr, DLmr, Bc, Bcm`) via two-point k1/k2 differencing plus
+#                    exact zero-noise allocation counts across all 9 `skl` workloads
+#   ab               dual-arch Linux (x86_64 + aarch64): same-runner alternating ABBA Criterion
+#                    comparison across `skl_bench`, optional A/A noise control (`control=true`) and
+#                    binary SHA-256 + `llvm-nm`/`llvm-objdump` capture (`disasm=true`)
+#   matrix-dispatch  5 platforms (Linux/macOS/Windows, x86_64 + aarch64) when `matrix=true`
+#   matrix-summary   cross-platform overview table, combined CSV, and JSON for `matrix-dispatch`
+
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'benches/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'ci/bench/**'
+      - '.github/workflows/benchmark.yml'
   pull_request:
     paths:
       - 'src/**'
       - 'benches/**'
       - 'Cargo.toml'
-      - 'ci/**'
+      - 'Cargo.lock'
+      - 'ci/bench/**'
       - '.github/workflows/benchmark.yml'
   workflow_dispatch:
     inputs:
       base:
-        description: 'Base revision for A/B comparison (empty = merge-base with origin/main)'
+        description: 'Base git ref/SHA for A/B and icount comparisons (empty = --self)'
         required: false
         default: ''
         type: string
@@ -21,26 +46,52 @@ on:
         default: ''
         type: string
       rounds:
-        description: 'Number of alternating ABBA rounds (each round runs base + head; 2 = A B B A)'
+        description: 'Number of alternating ABBA or control rounds per runner (default: 2)'
         required: false
         default: '2'
         type: string
+      control:
+        description: "Run A/A noise control beside A/B (base -> head1 -> head2): 'true' or 'false'"
+        required: false
+        default: 'false'
+        type: string
+      disasm:
+        description: "Verify timed binary SHA-256 and capture llvm-nm/llvm-objdump: 'true' or 'false'"
+        required: false
+        default: 'false'
+        type: string
+      matrix:
+        description: "Run full 5-platform Criterion matrix and cross-platform summary: 'true' or 'false'"
+        required: false
+        default: 'false'
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || format('{0}-{1}', github.ref, (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '') }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   PYTHONDONTWRITEBYTECODE: 1
-
-permissions:
-  contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
-  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+  BENCH_PACKAGE: 'skl'
+  ICOUNT_K1: '16'
+  ICOUNT_K2: '32'
+  ICOUNT_MAX_IR_REGRESSION_PCT: '2.0'
+  ICOUNT_MAX_ALLOC_COUNT_DELTA: '0'
+  ICOUNT_ENFORCE_GATE: 'true'
 
 jobs:
+  # ── Job 1: cross-platform bench compile, smoke, and fail-fast script selftests ─────────────
   bench-check:
-    name: bench-check-${{ matrix.label }}
+    name: bench-check (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
@@ -56,56 +107,90 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Rust
-        shell: bash
-        run: rustup update stable --no-self-update && rustup default stable
+      - name: Selftest benchmark scripts before compiling
+        run: |
+          set -euo pipefail
+          bash -n ci/bench/resolve_base_rev.sh ci/bench/cargo_artifacts.sh ci/bench/ab_bench.sh
+          bash ci/bench/cargo_artifacts.sh --selftest
+          if bash ci/bench/resolve_base_rev.sh 'origin/--all' >/dev/null 2>&1; then
+            echo "::error::resolve_base_rev.sh failed to reject flag-like origin/--all"
+            exit 1
+          fi
+          pyc="$(git ls-files '*.pyc' '*__pycache__*')"
+          if [ -n "$pyc" ]; then
+            echo "::error::tracked Python bytecode found: $pyc"
+            exit 1
+          fi
+          source ci/bench/cargo_artifacts.sh
+          py="$(detect_python)"
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" "$py" -B -m py_compile \
+            ci/bench/ab_compare.py \
+            ci/bench/icount_run.py \
+            ci/bench/summarize_matrix.py
+          "$py" -B ci/bench/ab_compare.py --selftest
+          "$py" -B ci/bench/icount_run.py --selftest
+          "$py" -B ci/bench/summarize_matrix.py --selftest
 
       - name: Cache cargo build and registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-bench-check-${{ hashFiles('**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-bench-check-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-bench-check-
 
-      - name: Compile benchmarks (default features)
-        shell: bash
-        env:
-          RUSTFLAGS: -Dwarnings
-        run: cargo bench --benches --no-run
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
 
-      - name: Compile benchmarks (all features)
-        shell: bash
-        env:
-          RUSTFLAGS: -Dwarnings
-        run: cargo bench --benches --all-features --no-run
-
-      - name: Verify deterministic checksums and smoke-test icount
-        shell: bash
+      - name: Compile all benchmarks
         env:
           RUSTFLAGS: -Dwarnings
         run: |
           set -euo pipefail
-          cargo bench --bench skl_bench -- --verify
-          cargo bench --bench icount -- --verify
-          cargo test --bench icount
+          pkg="${BENCH_PACKAGE:-${ICOUNT_PACKAGE:-${AB_PACKAGE:-}}}"
+          pkg_args=()
+          if [ -n "$pkg" ]; then
+            pkg_args=(-p "$pkg")
+          fi
+          cargo bench "${pkg_args[@]+"${pkg_args[@]}"}" --all-features --benches --no-run \
+            --message-format=json-render-diagnostics \
+            > "$RUNNER_TEMP/bench-build.jsonl"
 
-      - name: Selftest benchmark Python evaluators
-        if: matrix.label == 'ubuntu-x86_64'
-        shell: bash
+      - name: Run Criterion smoke test and contender parity check
         run: |
           set -euo pipefail
-          python3 -B -m py_compile ci/ab_compare.py ci/ab_icount.py
-          python3 -B ci/ab_compare.py --selftest
-          python3 -B ci/ab_icount.py --selftest
+          source ci/bench/cargo_artifacts.sh
+          skl_bench_bin="$(cargo_json "$RUNNER_TEMP/bench-build.jsonl" exe skl_bench | tail -n 1)"
+          if [ -z "$skl_bench_bin" ]; then
+            echo "::error::could not locate built skl_bench executable"
+            exit 1
+          fi
+          skl_bench_bin="$(normalize_exe_path "$skl_bench_bin")"
+          "$skl_bench_bin" --verify
+          "$skl_bench_bin" --bench --test
 
-  ab:
-    name: ab-${{ matrix.label }}
+      - name: Verify icount harness (--list, --check, --alloc --check)
+        run: |
+          set -euo pipefail
+          source ci/bench/cargo_artifacts.sh
+          icount_bin="$(cargo_json "$RUNNER_TEMP/bench-build.jsonl" exe icount | tail -n 1)"
+          if [ -z "$icount_bin" ]; then
+            echo "::error::could not locate built icount bench executable"
+            exit 1
+          fi
+          icount_bin="$(normalize_exe_path "$icount_bin")"
+          "$icount_bin" --list
+          "$icount_bin" --check
+          "$icount_bin" --alloc --check
+
+  # ── Job 2: deterministic dual-arch Valgrind Callgrind + zero-noise allocation gate ─────────
+  icount:
+    name: icount (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
@@ -117,173 +202,265 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
-      - name: Resolve base revision and runner metadata
-        shell: bash
+      - name: Selftest icount tooling before compiling
+        run: |
+          set -euo pipefail
+          bash -n ci/bench/resolve_base_rev.sh
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -B -m py_compile ci/bench/icount_run.py
+          python3 -B ci/bench/icount_run.py --selftest
+
+      - name: Resolve icount comparison mode and base revision
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_INPUT: ${{ inputs.base || '' }}
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base_rev="$(bash ci/bench/resolve_base_rev.sh "" "$BASE_REF")"
+            echo "ICOUNT_MODE=ab" >> "$GITHUB_ENV"
+            echo "ICOUNT_BASE_REV=$base_rev" >> "$GITHUB_ENV"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$BASE_INPUT" ]; then
+            base_rev="$(bash ci/bench/resolve_base_rev.sh "$BASE_INPUT" "$BASE_REF")"
+            echo "ICOUNT_MODE=ab" >> "$GITHUB_ENV"
+            echo "ICOUNT_BASE_REV=$base_rev" >> "$GITHUB_ENV"
+          else
+            echo "ICOUNT_MODE=self" >> "$GITHUB_ENV"
+            echo "ICOUNT_BASE_REV=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cache cargo registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-icount-reg-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-icount-reg-
+
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustc --version
+
+      - name: Install Valgrind
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+          valgrind --version
+
+      - name: Run Valgrind Callgrind + zero-noise allocation gate
+        env:
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/icount"
+          summary_md="$RUNNER_TEMP/icount/icount-summary.md"
+          results_json="$RUNNER_TEMP/icount/icount-results.json"
+          results_csv="$RUNNER_TEMP/icount/icount-results.csv"
+          args=(
+            --head-tree "$PWD"
+            --work-dir "$RUNNER_TEMP/icount/work"
+            --label "$LABEL"
+            --json-out "$results_json"
+            --csv-out "$results_csv"
+          )
+          if [ "$ICOUNT_MODE" = "self" ]; then
+            args+=(--self)
+          else
+            args+=(--base-rev "$ICOUNT_BASE_REV")
+          fi
+          status=0
+          python3 -B ci/bench/icount_run.py "${args[@]}" | tee "$summary_md" || status=$?
+          if [ -s "$summary_md" ]; then
+            cat "$summary_md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if ! grep -q '^|' "$summary_md"; then
+            echo "::error::ci/bench/icount_run.py produced no Markdown table"
+            exit 1
+          fi
+          exit "$status"
+
+      - name: Upload icount artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: icount-${{ matrix.label }}
+          path: |
+            ${{ runner.temp }}/icount/icount-summary.md
+            ${{ runner.temp }}/icount/icount-results.json
+            ${{ runner.temp }}/icount/icount-results.csv
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ── Job 3: same-runner alternating ABBA Criterion comparison (dual-arch Linux) ──────────────
+  ab:
+    name: ab (${{ matrix.label }})
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: ubuntu-x86_64
+          - os: ubuntu-24.04-arm
+            label: ubuntu-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Selftest A/B tooling before compiling
+        run: |
+          set -euo pipefail
+          bash -n ci/bench/resolve_base_rev.sh ci/bench/cargo_artifacts.sh ci/bench/ab_bench.sh
+          bash ci/bench/cargo_artifacts.sh --selftest
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -B -m py_compile ci/bench/ab_compare.py
+          python3 -B ci/bench/ab_compare.py --selftest
+
+      - name: Resolve base revision and runner metadata
+        env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE_INPUT: ${{ inputs.base || '' }}
           BASE_REF: ${{ github.base_ref || 'main' }}
           FILTER_INPUT: ${{ inputs.filter || '' }}
           ROUNDS_INPUT: ${{ inputs.rounds || '2' }}
+          CONTROL_INPUT: ${{ inputs.control || 'false' }}
+          DISASM_INPUT: ${{ inputs.disasm || 'false' }}
         run: |
           set -euo pipefail
           if ! [[ "$ROUNDS_INPUT" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::rounds must be a positive integer (got: '$ROUNDS_INPUT')"
             exit 1
           fi
+          if [ "$CONTROL_INPUT" != "true" ] && [ "$CONTROL_INPUT" != "false" ]; then
+            echo "::error::control must be 'true' or 'false' (got: '$CONTROL_INPUT')"
+            exit 1
+          fi
+          if [ "$DISASM_INPUT" != "true" ] && [ "$DISASM_INPUT" != "false" ]; then
+            echo "::error::disasm must be 'true' or 'false' (got: '$DISASM_INPUT')"
+            exit 1
+          fi
+          case "$FILTER_INPUT" in
+            -* | *$'\n'* | *$'\r'*)
+              echo "::error::filter must be single-line and must not start with '-'"
+              exit 1
+              ;;
+          esac
 
-          base_rev="$(bash ci/resolve_base_rev.sh "$BASE_INPUT" "$BASE_REF")"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base_rev="$(bash ci/bench/resolve_base_rev.sh "" "$BASE_REF")"
+          elif [ -n "$BASE_INPUT" ]; then
+            base_rev="$(bash ci/bench/resolve_base_rev.sh "$BASE_INPUT" "$BASE_REF")"
+          else
+            base_rev="$(bash ci/bench/resolve_base_rev.sh --self)"
+          fi
           head_rev="$(git rev-parse HEAD)"
 
           lscpu_out="$(lscpu 2>/dev/null || true)"
-          cpu="$(printf '%s\n' "$lscpu_out" | awk -F: '/^Model name:/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}')"
-          arch="$(printf '%s\n' "$lscpu_out" | awk -F: '/^Architecture:/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}')"
-          cpus="$(printf '%s\n' "$lscpu_out" | awk -F: '/^CPU\(s\):/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}')"
-          cpu="${cpu:-unknown}"
-          arch="${arch:-$(uname -m)}"
-          cpus="${cpus:-unknown}"
-          host="${cpu} (${arch}, ${cpus} vCPUs)"
+          cpu="$(printf '%s\n' "$lscpu_out" | awk -F: '/^Model name:/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}' | tr '\r\n' '  ' | xargs || true)"
+          if [ -z "$cpu" ] || [ "$cpu" = "-" ]; then
+            cpu="$(uname -m)"
+          fi
+          host="${cpu} ($(uname -m))"
 
           {
             echo "AB_BASE_REV=$base_rev"
             echo "AB_HEAD_REV=$head_rev"
             echo "AB_ROUNDS=$ROUNDS_INPUT"
             echo "AB_FILTER=$FILTER_INPUT"
+            echo "AB_CONTROL=$CONTROL_INPUT"
+            echo "AB_DISASM=$DISASM_INPUT"
             echo "AB_HOST=$host"
           } >> "$GITHUB_ENV"
 
-          {
-            echo "## ab-${{ matrix.label }} runner"
-            echo ""
-            echo "- base \`${base_rev}\`, head \`${head_rev}\`"
-            echo "- host: \`${host}\`"
-            echo "- rounds: \`${ROUNDS_INPUT}\`, filter: \`${FILTER_INPUT:-<all>}\`"
-            echo "- target flags: \`-C llvm-args=-align-all-functions=6 -C symbol-mangling-version=v0\` (scoped via \`CARGO_TARGET_*_RUSTFLAGS\`)"
-            echo ""
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Install Rust
-        shell: bash
-        run: |
-          rustup update stable --no-self-update && rustup default stable
-          rustc_ver="$(rustc --version)"
-          echo "toolchain: ${rustc_ver}"
-          echo "- toolchain: \`${rustc_ver}\`" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Run selftest for ab_compare.py
-        shell: bash
-        run: python3 -B ci/ab_compare.py --selftest
-
-      - name: Run alternating ABBA benchmarks
-        shell: bash
-        run: |
-          AB_ROUNDS="$AB_ROUNDS" AB_FILTER="$AB_FILTER" \
-            AB_TARGET_RUSTFLAGS="-C llvm-args=-align-all-functions=6" \
-            bash ci/ab_bench.sh "$AB_BASE_REV" "$RUNNER_TEMP/ab"
-
-      - name: Render benchmark comparison table
-        shell: bash
-        run: |
-          set -euo pipefail
-          mode="$(cat "$RUNNER_TEMP/ab/mode.txt")"
-          wall_table="$RUNNER_TEMP/ab/wall-table.md"
-          python3 -B ci/ab_compare.py \
-            --criterion-home "$RUNNER_TEMP/ab/criterion" \
-            --base-rev "$AB_BASE_REV" \
-            --head-rev "$AB_HEAD_REV" \
-            --rounds "$AB_ROUNDS" \
-            --mode "$mode" \
-            --host "$AB_HOST" \
-            | tee "$wall_table"
-          if ! grep -q '^|' "$wall_table"; then
-            echo "::error::ci/ab_compare.py produced an empty table"
-            exit 1
-          fi
-          cat "$wall_table" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload A/B benchmark results
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+      - name: Cache cargo registry
+        uses: actions/cache@v6
         with:
-          name: ab-bench-${{ matrix.label }}
           path: |
-            ${{ runner.temp }}/ab/wall-table.md
-            ${{ runner.temp }}/ab/criterion/
-          retention-days: 30
-
-  icount-x86_64:
-    name: icount-x86_64
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-
-      - name: Resolve base revision
-        shell: bash
-        env:
-          BASE_INPUT: ${{ inputs.base || '' }}
-          BASE_REF: ${{ github.base_ref || 'main' }}
-        run: |
-          set -euo pipefail
-          base_rev="$(bash ci/resolve_base_rev.sh "$BASE_INPUT" "$BASE_REF")"
-          head_rev="$(git rev-parse HEAD)"
-          {
-            echo "AB_BASE_REV=$base_rev"
-            echo "AB_HEAD_REV=$head_rev"
-          } >> "$GITHUB_ENV"
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-ab-reg-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ab-reg-
 
       - name: Install Rust
-        shell: bash
-        run: |
-          rustup update stable --no-self-update && rustup default stable
-          rustc --version
+        run: rustup update stable --no-self-update && rustup default stable && rustc --version
 
-      - name: Install Valgrind
-        shell: bash
-        run: |
-          sudo apt-get update && sudo apt-get install -y valgrind
-          valgrind --version
-
-      - name: Run selftest for ab_icount.py
-        shell: bash
-        run: python3 -B ci/ab_icount.py --selftest
-
-      - name: Count instructions and cache misses under Callgrind
-        shell: bash
+      - name: Run same-runner Criterion A/B
         run: |
           set -euo pipefail
-          icount_table="$RUNNER_TEMP/icount/icount-table.md"
-          mkdir -p "$RUNNER_TEMP/icount"
-          python3 -B ci/ab_icount.py \
-            --base-rev "$AB_BASE_REV" \
-            --head-tree "$PWD" \
-            --work-dir "$RUNNER_TEMP/icount" \
-            --base-n 16 \
-            | tee "$icount_table"
-          if ! grep -q '^|' "$icount_table"; then
-            echo "::error::ci/ab_icount.py produced an empty table"
+          args=(--rounds "$AB_ROUNDS")
+          if [ -n "$AB_FILTER" ]; then
+            args+=(--filter "$AB_FILTER")
+          fi
+          if [ "$AB_CONTROL" = "true" ]; then
+            args+=(--control)
+          fi
+          if [ "$AB_DISASM" = "true" ]; then
+            args+=(--disasm)
+          fi
+          args+=("$AB_BASE_REV" "$RUNNER_TEMP/ab")
+          bash ci/bench/ab_bench.sh "${args[@]}"
+
+      - name: Compare timings and publish summary
+        env:
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          summary_md="$RUNNER_TEMP/ab/ab-summary.md"
+          results_csv="$RUNNER_TEMP/ab/ab-results.csv"
+          results_json="$RUNNER_TEMP/ab/ab-results.json"
+          python3 -B ci/bench/ab_compare.py \
+            --criterion-home "$RUNNER_TEMP/ab/criterion" \
+            --meta "$RUNNER_TEMP/ab/ab-meta.json" \
+            --host "$AB_HOST" \
+            --label "$LABEL" \
+            --csv "$results_csv" \
+            --json-out "$results_json" \
+            | tee "$summary_md"
+          if ! grep -q '^|' "$summary_md"; then
+            echo "::error::ci/bench/ab_compare.py produced no Markdown table"
             exit 1
           fi
-          cat "$icount_table" >> "$GITHUB_STEP_SUMMARY"
+          cat "$summary_md" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Callgrind summary
+      - name: Upload A/B artifacts
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: icount-x86_64
-          path: ${{ runner.temp }}/icount/icount-table.md
+          name: ab-${{ matrix.label }}
+          path: |
+            ${{ runner.temp }}/ab/ab-summary.md
+            ${{ runner.temp }}/ab/ab-results.csv
+            ${{ runner.temp }}/ab/ab-results.json
+            ${{ runner.temp }}/ab/ab-meta.json
+            ${{ runner.temp }}/ab/criterion/**/estimates.json
+            ${{ runner.temp }}/ab/criterion/**/benchmark.json
+          if-no-files-found: warn
           retention-days: 30
 
+      - name: Upload timed binaries and disassembly
+        if: ${{ !cancelled() && env.AB_DISASM == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ab-timed-${{ matrix.label }}
+          path: ${{ runner.temp }}/ab/timed
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ── Job 4: opt-in 5-platform Criterion matrix (workflow_dispatch with matrix=true) ─────────
   matrix-dispatch:
-    name: matrix-${{ matrix.label }}
-    if: github.event_name == 'workflow_dispatch'
+    name: matrix (${{ matrix.label }})
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.matrix == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -300,137 +477,211 @@ jobs:
           - os: windows-latest
             arch: x86_64
             label: windows-x86_64
+          - os: windows-11-arm
+            arch: aarch64
+            label: windows-aarch64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install Rust
-        shell: bash
-        run: rustup update stable --no-self-update && rustup default stable
-
-      - name: Collect CPU info (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
         run: |
-          lscpu_out="$(lscpu 2>/dev/null || true)"
-          printf '%s\n' "$lscpu_out"
-          cpu="$(printf '%s\n' "$lscpu_out" | awk -F: '/^Model name:/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}')"
-          echo "MATRIX_HOST=${cpu:-unknown} ($(uname -m))" >> "$GITHUB_ENV"
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            # windows-11-arm runners may not preinstall rustup.
+            curl --proto '=https' --tlsv1.2 -sSf -o rustup-init.exe https://win.rustup.rs/aarch64
+            ./rustup-init.exe -y --default-toolchain none --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+            cygpath -w "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
 
-      - name: Collect CPU info (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          sysctl machdep.cpu || true
-          cpu="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo apple-silicon)"
-          echo "MATRIX_HOST=${cpu} ($(uname -m))" >> "$GITHUB_ENV"
-
-      - name: Collect CPU info (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name).Trim()
-          Write-Output "CPU: $cpu"
-          "MATRIX_HOST=$cpu (x86_64)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Cache cargo build and registry
-        uses: actions/cache@v4
+      - name: Cache cargo registry
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ matrix.label }}-bench-matrix-${{ hashFiles('**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-matrix-reg-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
           restore-keys: |
-            ${{ matrix.label }}-bench-matrix-
+            ${{ runner.os }}-${{ runner.arch }}-matrix-reg-
 
-      - name: Run Criterion benchmarks
-        shell: bash
+      - name: Resolve base revision and record machine metadata
         env:
-          CRITERION_HOME: ${{ github.workspace }}/criterion-matrix
+          BASE_INPUT: ${{ inputs.base || '' }}
           FILTER_INPUT: ${{ inputs.filter || '' }}
-          MSYS2_ARG_CONV_EXCL: '*'
+          ROUNDS_INPUT: ${{ inputs.rounds || '2' }}
+          CONTROL_INPUT: ${{ inputs.control || 'false' }}
+          DISASM_INPUT: ${{ inputs.disasm || 'false' }}
+          LABEL: ${{ matrix.label }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          rm -rf "$CRITERION_HOME"
-          args=(--quick --save-baseline head)
-          if [ -n "$FILTER_INPUT" ]; then
-            args+=("$FILTER_INPUT")
+          if ! [[ "$ROUNDS_INPUT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::rounds must be a positive integer (got: '$ROUNDS_INPUT')"
+            exit 1
           fi
-          cargo bench --bench skl_bench -- "${args[@]}" | tee "benchmark-${{ matrix.label }}.txt"
+          if [ "$CONTROL_INPUT" != "true" ] && [ "$CONTROL_INPUT" != "false" ]; then
+            echo "::error::control must be 'true' or 'false' (got: '$CONTROL_INPUT')"
+            exit 1
+          fi
+          if [ "$DISASM_INPUT" != "true" ] && [ "$DISASM_INPUT" != "false" ]; then
+            echo "::error::disasm must be 'true' or 'false' (got: '$DISASM_INPUT')"
+            exit 1
+          fi
+          case "$FILTER_INPUT" in
+            -* | *$'\n'* | *$'\r'*)
+              echo "::error::filter must be single-line and must not start with '-'"
+              exit 1
+              ;;
+          esac
+          if [ -n "$BASE_INPUT" ]; then
+            base_rev="$(bash ci/bench/resolve_base_rev.sh "$BASE_INPUT" main)"
+          else
+            base_rev="$(bash ci/bench/resolve_base_rev.sh --self)"
+          fi
+          head_rev="$(git rev-parse HEAD)"
 
-      - name: Export benchmark medians JSON
-        shell: bash
+          case "$RUNNER_OS" in
+            Linux)
+              cpu="$(lscpu 2>/dev/null | awk -F: '/^Model name:/ && !found {sub(/^[ \t]+/, "", $2); print $2; found=1}' || true)"
+              ;;
+            macOS)
+              cpu="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+              ;;
+            Windows)
+              cpu="$(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)' 2>/dev/null | tr -d '\r' || true)"
+              ;;
+            *)
+              cpu=""
+              ;;
+          esac
+          cpu="$(printf '%s' "${cpu:-}" | tr '\r\n' '  ' | xargs || true)"
+          if [ -z "$cpu" ] || [ "$cpu" = "-" ]; then
+            cpu="$MATRIX_ARCH"
+          fi
+
+          mkdir -p "$RUNNER_TEMP/matrix-out"
+          {
+            printf 'label=%s\n' "$LABEL"
+            printf 'runner=%s\n' "${{ matrix.os }}"
+            printf 'os=%s\n' "$RUNNER_OS"
+            printf 'arch=%s\n' "$MATRIX_ARCH"
+            printf 'cpu=%s\n' "$cpu"
+            printf 'rustc=%s\n' "$(rustc --version | tr '\r\n' '  ' | xargs)"
+            printf 'head=%s\n' "$head_rev"
+            printf 'base=%s\n' "$base_rev"
+          } > "$RUNNER_TEMP/matrix-out/machine.txt"
+          cat "$RUNNER_TEMP/matrix-out/machine.txt"
+
+          {
+            echo "AB_BASE_REV=$base_rev"
+            echo "AB_ROUNDS=$ROUNDS_INPUT"
+            echo "AB_FILTER=$FILTER_INPUT"
+            echo "AB_CONTROL=$CONTROL_INPUT"
+            echo "AB_DISASM=$DISASM_INPUT"
+          } >> "$GITHUB_ENV"
+
+      - name: Run Criterion A/B on ${{ matrix.label }}
         run: |
           set -euo pipefail
-          py="python3"
-          if ! "$py" --version >/dev/null 2>&1; then
-            py="python"
+          args=(--rounds "$AB_ROUNDS")
+          if [ -n "$AB_FILTER" ]; then
+            args+=(--filter "$AB_FILTER")
           fi
-          rev="$(git rev-parse --short=12 HEAD)"
-          "$py" -B ci/ab_compare.py \
-            --export-json "summary-${{ matrix.label }}.json" \
-            --criterion-home "${{ github.workspace }}/criterion-matrix" \
-            --baseline head \
-            --label "${{ matrix.label }}" \
-            --host "${MATRIX_HOST:-unknown}" \
-            --head-rev "$rev"
+          if [ "$AB_CONTROL" = "true" ]; then
+            args+=(--control)
+          fi
+          if [ "$AB_DISASM" = "true" ]; then
+            args+=(--disasm)
+          fi
+          args+=("$AB_BASE_REV" "$RUNNER_TEMP/matrix-work")
+          bash ci/bench/ab_bench.sh "${args[@]}"
+          cp "$RUNNER_TEMP/matrix-work/ab-meta.json" "$RUNNER_TEMP/matrix-out/ab-meta.json"
+          cp -R "$RUNNER_TEMP/matrix-work/criterion" "$RUNNER_TEMP/matrix-out/criterion"
 
       - name: Upload matrix leg results
-        uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
         with:
           name: matrix-bench-${{ matrix.label }}
           path: |
-            summary-${{ matrix.label }}.json
-            benchmark-${{ matrix.label }}.txt
+            ${{ runner.temp }}/matrix-out/machine.txt
+            ${{ runner.temp }}/matrix-out/ab-meta.json
+            ${{ runner.temp }}/matrix-out/criterion/**/estimates.json
+            ${{ runner.temp }}/matrix-out/criterion/**/benchmark.json
+          if-no-files-found: warn
           retention-days: 30
 
+      - name: Upload matrix timed binaries and disassembly
+        if: ${{ !cancelled() && env.AB_DISASM == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: matrix-timed-${{ matrix.label }}
+          path: ${{ runner.temp }}/matrix-work/timed
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ── Job 5: unified cross-platform summary for matrix-dispatch ──────────────────────────────
   matrix-summary:
     name: matrix-summary
-    if: ${{ always() && github.event_name == 'workflow_dispatch' }}
     needs: [matrix-dispatch]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.matrix == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Download matrix leg summaries
-        uses: actions/download-artifact@v4
+      - name: Download matrix leg artifacts
+        uses: actions/download-artifact@v8
         with:
-          path: matrix-results
           pattern: matrix-bench-*
-          merge-multiple: true
+          path: matrix-artifacts
+          merge-multiple: false
 
-      - name: Render merged cross-OS benchmark summary
-        shell: bash
+      - name: Selftest matrix summarizer
+        run: python3 -B ci/bench/summarize_matrix.py --selftest
+
+      - name: Render cross-platform summary
         env:
           MATRIX_RESULT: ${{ needs.matrix-dispatch.result }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          files=(matrix-results/summary-*.json)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::error::no matrix summary JSON artifacts found"
-            exit 1
-          fi
-          merge_args=(
-            --merge-matrix "${files[@]}"
-            --expected-labels ubuntu-x86_64 ubuntu-aarch64 macos-aarch64 windows-x86_64
+          args=(
+            --artifacts-dir matrix-artifacts
+            --expect ubuntu-x86_64 ubuntu-aarch64 macos-aarch64 windows-x86_64 windows-aarch64
+            --csv matrix-summary.csv
+            --json-out matrix-summary.json
           )
           if [ "$MATRIX_RESULT" != "success" ]; then
-            merge_args+=(--allow-partial)
+            args+=(--allow-partial)
           fi
-          python3 -B ci/ab_compare.py "${merge_args[@]}" | tee matrix-summary.md
+          python3 -B ci/bench/summarize_matrix.py "${args[@]}" | tee matrix-summary.md
           if ! grep -q '^|' matrix-summary.md; then
-            echo "::error::merged matrix summary is empty"
+            echo "::error::ci/bench/summarize_matrix.py produced no Markdown table"
             exit 1
           fi
           cat matrix-summary.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Verify all matrix legs succeeded
+      - name: Upload combined matrix summary
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: matrix-summary
+          path: |
+            matrix-summary.md
+            matrix-summary.csv
+            matrix-summary.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Require all matrix legs to succeed
         if: ${{ needs.matrix-dispatch.result != 'success' }}
-        shell: bash
         run: |
           echo "::error::one or more matrix-dispatch legs failed (result: ${{ needs.matrix-dispatch.result }})"
           exit 1

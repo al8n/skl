@@ -46,6 +46,8 @@ use crate::{
 enum Order {
   Ascend,
   Descend,
+  /// As `Ascend`, but keys are equivalent if they begin with the same byte.
+  FirstByte,
   /// Something else for every call.
   Lies,
 }
@@ -54,8 +56,11 @@ enum Order {
 #[derive(Debug, Clone)]
 struct Probe {
   order: Order,
+  /// Every question.
   calls: Arc<AtomicUsize>,
-  /// The keys of every comparison, while [`Probe::keys_of`] runs.
+  /// Those whether two keys are equivalent.
+  equal: Arc<AtomicUsize>,
+  /// The keys that were put in an order, while [`Probe::keys_of`] runs.
   log: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
 }
 
@@ -64,21 +69,35 @@ impl Probe {
     Self {
       order,
       calls: Arc::new(AtomicUsize::new(0)),
+      equal: Arc::new(AtomicUsize::new(0)),
       log: Arc::new(Mutex::new(None)),
     }
   }
 
   fn order(&self, a: &[u8], b: &[u8]) -> Ordering {
-    let call = self.calls.fetch_add(1, Atomic::Relaxed);
     if let Some(log) = self.log.lock().unwrap().as_mut() {
       log.push(a.to_vec());
       log.push(b.to_vec());
     }
+    self.answer(a, b)
+  }
+
+  fn answer(&self, a: &[u8], b: &[u8]) -> Ordering {
+    let call = self.calls.fetch_add(1, Atomic::Relaxed);
     match self.order {
-      Order::Ascend => a.cmp(b),
+      Order::Ascend | Order::FirstByte => a.cmp(b),
       Order::Descend => b.cmp(a),
       Order::Lies if crate::splitmix64(call as u64 + 1) % 2 == 0 => Ordering::Less,
       Order::Lies => Ordering::Greater,
+    }
+  }
+
+  fn same(&self, a: &[u8], b: &[u8]) -> bool {
+    self.equal.fetch_add(1, Atomic::Relaxed);
+    let equal = self.answer(a, b).is_eq();
+    match self.order {
+      Order::FirstByte => a.first() == b.first(),
+      _ => equal,
     }
   }
 
@@ -89,7 +108,7 @@ impl Probe {
     (out, self.calls.load(Atomic::Relaxed) - before)
   }
 
-  /// Returns the keys that `key` was compared with while `f` ran.
+  /// Returns the keys that `key` was put in an order with while `f` ran.
   fn keys_of(&self, key: &[u8], f: impl FnOnce()) -> Vec<Vec<u8>> {
     *self.log.lock().unwrap() = Some(Vec::new());
     f();
@@ -100,7 +119,7 @@ impl Probe {
 
 impl BytesEquivalentor for Probe {
   fn equivalent(&self, a: &[u8], b: &[u8]) -> bool {
-    self.order(a, b).is_eq()
+    self.same(a, b)
   }
 }
 
@@ -112,7 +131,7 @@ impl BytesComparator for Probe {
 
 impl Equivalentor<[u8]> for Probe {
   fn equivalent(&self, a: &[u8], b: &[u8]) -> bool {
-    self.order(a, b).is_eq()
+    self.same(a, b)
   }
 }
 
@@ -124,11 +143,11 @@ impl Comparator<[u8]> for Probe {
 
 impl<'a> TypeRefEquivalentor<'a, [u8]> for Probe {
   fn equivalent_ref(&self, a: &[u8], b: &<[u8] as Type>::Ref<'a>) -> bool {
-    self.order(a, b).is_eq()
+    self.same(a, b)
   }
 
   fn equivalent_refs(&self, a: &<[u8] as Type>::Ref<'a>, b: &<[u8] as Type>::Ref<'a>) -> bool {
-    self.order(a, b).is_eq()
+    self.same(a, b)
   }
 }
 
@@ -147,7 +166,7 @@ where
   Q: ?Sized + AsRef<[u8]>,
 {
   fn query_equivalent_ref(&self, a: &<[u8] as Type>::Ref<'a>, b: &Q) -> bool {
-    self.order(a, b.as_ref()).is_eq()
+    self.same(a, b.as_ref())
   }
 }
 
@@ -372,9 +391,12 @@ fn a_search_compares_no_node_twice() {
       }
       for i in (0..LARGE / 5).step_by(37) {
         let k = key(i);
+        let equal = probe.equal.load(Atomic::Relaxed);
         once(&k, &|| {
           assert_eq!(map.get(k.as_slice()).is_some(), i % 2 == 0)
         });
+        // A key that the order does not find can still be equivalent to the one behind its place.
+        assert_eq!(probe.equal.load(Atomic::Relaxed) - equal, i % 2);
       }
     }
   );
@@ -860,6 +882,58 @@ fn a_removed_entry_can_be_inserted_again() {
       assert!(map.get_or_insert(3, k, new).unwrap().is_none());
       assert_eq!(value!(map.get(3, k)).as_deref(), Some(new));
       assert_eq!(map.len(), 1);
+    }
+  );
+}
+
+/// A comparator can call keys equivalent that it puts in an order. A lookup finds the first of them
+/// from its place on, and an iterator that gets one entry for each key gets one for all of them.
+#[test]
+fn equivalent_keys_need_not_be_equal() {
+  both_lists!(
+    (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
+    Probe::new(Order::FirstByte),
+    |map| {
+      for key in ["1bob", "1carl", "2ann"] {
+        map.insert(key.as_bytes(), b"v".as_slice()).unwrap();
+      }
+      for (key, found) in [
+        ("1", Some("1bob")),
+        ("1bob", Some("1bob")),
+        ("1bz", Some("1carl")),
+        ("1zoe", None),
+        ("2", Some("2ann")),
+        ("3", None),
+      ] {
+        let entry = map.get(key.as_bytes()).map(|ent| key_of!(ent));
+        assert_eq!(entry.as_deref(), found.map(str::as_bytes), "{key}");
+      }
+    }
+  );
+
+  both_lists!(
+    (GenVersions<[u8], [u8], Probe>, DynVersions<Probe>),
+    Probe::new(Order::FirstByte),
+    |map| {
+      for (key, version) in [("1ann", 5), ("1ann", 2), ("1bob", 9), ("1bob", 3), ("2", 9)] {
+        map
+          .insert(version, key.as_bytes(), b"v".as_slice())
+          .unwrap();
+      }
+      for (key, version, found) in [
+        ("1", 9, Some(("1ann", 5))),
+        ("1", 4, Some(("1ann", 2))),
+        ("1", 1, None),
+        ("1b", 4, Some(("1bob", 3))),
+        ("1bob", 2, None),
+        ("2", 8, None),
+      ] {
+        let entry = map.get(version, key.as_bytes()).map(|ent| id!(ent));
+        let found = found.map(|(key, version)| (key.as_bytes().to_vec(), version));
+        assert_eq!(entry, found, "{key} at {version}");
+      }
+      let all: Vec<_> = map.iter(4).map(|ent| id!(ent)).collect();
+      assert_eq!(all, [(b"1ann".to_vec(), 2)]);
     }
   );
 }

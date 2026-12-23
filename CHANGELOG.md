@@ -143,6 +143,7 @@
 - Fix: a range ends at its last bound, in both directions. It went on to the end of the map and compared every key. A seek that begins outside of the range does not walk there either.
 - Fix: an iterator that has ended stays so, and `last`, `max` and `min` of one that was used already leave out what it yielded. All iterators are `FusedIterator`.
 - A search compares no node twice, and `get` does not compare the key that it has found again.
+- Fix: with a comparator that calls keys equivalent although it puts them in an order, `get` finds the first visible version. It gave up if the first version was too new.
 - Fix: where both ends of `iter_all` or `range_all` meet within one key, no version is lost. The dynamic iterators order both ends with the comparator of the map, not by bytes.
 - Fix: `EntryRef::next` and `EntryRef::prev` of a map with versions lead to another key, not to an older version of the same one. They lead to the next version only from an entry of `iter_all` or `range_all`.
 - Fix: iterating no longer panics if an entry is removed at the same time, a failed `remove` no longer races with the insert that it lost to, and concurrent inserts of one key no longer report the same old value twice.

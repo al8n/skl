@@ -218,15 +218,34 @@ where
   }
 
   /// Finds the newest version of `key` that is visible at `version`, and where its value lies.
+  ///
+  /// The comparator can call keys equivalent that it puts in an order. Then it is the first visible
+  /// entry, from the place of `key` on, that is equivalent to it.
   #[inline]
   fn find(
     &self,
     version: Version,
     key: &[u8],
   ) -> Option<(<A::Node as Node>::Pointer, ValuePointer)> {
-    // SAFETY: The comparator of the list decides, as it did when the nodes were linked.
-    let (node, same_key) = unsafe { self.find_ge(version, key) };
-    same_key.then(|| (node, node.get_value_pointer()))
+    // SAFETY: The comparator of the list decides, as it did when the nodes were linked. A node that
+    // is not the tail has a key and a next node.
+    unsafe {
+      let (mut node, same_key) = self.find_ge(version, key);
+      if !same_key {
+        loop {
+          if node.offset() == self.tail.offset()
+            || !self.cmp.equivalent(node.get_key(&self.arena), key)
+          {
+            return None;
+          }
+          if node.version() <= version {
+            break;
+          }
+          node = self.get_next(node, 0);
+        }
+      }
+      Some((node, node.get_value_pointer()))
+    }
   }
 
   /// Returns an `EntryRef` pointing to the highest element whose key is below the given bound.

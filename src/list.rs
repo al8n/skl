@@ -14,6 +14,7 @@ use core::{
 
 use rarena_allocator::offset::{Allocator, Error as ArenaError};
 
+mod check;
 mod memory;
 mod node;
 mod order;
@@ -22,6 +23,7 @@ mod search;
 pub use node::Direction;
 pub use order::{Ascend, Descend, Order};
 
+pub(crate) use check::Damage;
 pub(crate) use memory::{Local, Memory, Shared, Space};
 pub(crate) use node::{Code, MAX_HEIGHT, MAX_KEY};
 pub(crate) use order::{Key, Probe};

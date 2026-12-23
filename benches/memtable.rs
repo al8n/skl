@@ -568,6 +568,9 @@ impl Table for ArenaSkiplistInserter {
   }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[path = "memtable/engine.rs"]
+mod engine;
 #[path = "memtable/list.rs"]
 mod list;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -880,6 +883,7 @@ fn main() {
         every_table!(bench.read: IradixUnsync);
         // These publish for readers, and have only the row with readers beside the writer.
         every_table!(bench.write_and_read: IradixSync, IradixSync64);
+        engine::rows(&mut bench);
       }
     }
   }

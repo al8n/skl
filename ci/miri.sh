@@ -3,6 +3,7 @@
 #
 # Runs one of `parts` shares of the unit tests under Miri, with one interpreter per core. All shares
 # together run every test once under the aliasing model: Stacked Borrows (sb) or Tree Borrows (tb).
+# The first share also runs the list's tests with threads many times, each time in another order.
 set -euo pipefail
 
 model="${1:?no aliasing model: sb or tb}"
@@ -78,4 +79,9 @@ for ((w = 0; w < workers; w++)); do
     status=1
   fi
 done
+
+if [ "$part" -eq 1 ]; then
+  export MIRIFLAGS="$MIRIFLAGS -Zmiri-many-seeds=0..32"
+  cargo "${args[@]}" -- list::tests::threads || status=1
+fi
 exit "$status"

@@ -24,6 +24,8 @@ where
   /// The entries that the two ends yielded last, `None` if there was none yet.
   pub(super) head: Option<EntryRef<'a, K, V, S, C, A, R>>,
   pub(super) tail: Option<EntryRef<'a, K, V, S, C, A, R>>,
+  /// Where the back goes on, if there is a `tail`.
+  before_tail: <A::Node as Node>::Pointer,
   /// Everything was yielded. Without this, an end that came to its limit would start over.
   finished: bool,
 }
@@ -43,6 +45,7 @@ where
       version: self.version,
       head: self.head.clone(),
       tail: self.tail.clone(),
+      before_tail: self.before_tail,
       finished: self.finished,
     }
   }
@@ -63,6 +66,7 @@ where
       version,
       head: None,
       tail: None,
+      before_tail: map.head,
       finished: false,
     }
   }
@@ -112,7 +116,8 @@ where
       Some(tail) => self.map.walk_next(nd, self.version, last, |key, version| {
         let order = self.map.cmp.compare_refs(key, tail.key());
         if S::ALWAYS_VALID {
-          order.is_ge()
+          // The back has settled all keys that are equivalent to that of the tail.
+          order.is_ge() || self.map.cmp.equivalent_refs(key, tail.key())
         } else {
           order.then_with(|| tail.version.cmp(&version)).is_ge()
         }
@@ -141,28 +146,31 @@ where
       return None;
     }
 
-    let (nd, last) = match &self.tail {
-      Some(tail) => (self.map.get_prev(tail.ptr, 0), Some(*tail.key())),
-      None => (last(), None),
+    let mut nd = match &self.tail {
+      Some(_) => self.before_tail,
+      None => last(),
     };
     let next = match &self.head {
       None => self
         .map
-        .walk_prev(nd, self.version, last, |key, _| beyond(key)),
-      Some(head) => self.map.walk_prev(nd, self.version, last, |key, version| {
-        let order = self.map.cmp.compare_refs(key, head.key());
-        if S::ALWAYS_VALID {
-          order.is_le()
-        } else {
-          order.then_with(|| head.version.cmp(&version)).is_le()
-        }
-      }),
+        .walk_prev(&mut nd, self.version, None, |key, _| beyond(key)),
+      Some(head) => self
+        .map
+        .walk_prev(&mut nd, self.version, None, |key, version| {
+          let order = self.map.cmp.compare_refs(key, head.key());
+          if S::ALWAYS_VALID {
+            order.is_le() || self.map.cmp.equivalent_refs(key, head.key())
+          } else {
+            order.then_with(|| head.version.cmp(&version)).is_le()
+          }
+        }),
     };
 
     if next.is_none() {
       self.finish();
     } else {
       self.tail = next.clone();
+      self.before_tail = nd;
     }
     next
   }
@@ -191,13 +199,13 @@ where
   /// `nd` must be a node of the list.
   pub(super) unsafe fn start_at_or_before(
     &mut self,
-    nd: <A::Node as Node>::Pointer,
+    mut nd: <A::Node as Node>::Pointer,
     beyond: impl Fn(&K::Ref<'a>) -> bool,
   ) -> Option<EntryRef<'a, K, V, S, C, A, R>> {
     self.reset();
     self.head = self
       .map
-      .walk_prev(nd, self.version, None, |key, _| beyond(key));
+      .walk_prev(&mut nd, self.version, None, |key, _| beyond(key));
     self.head.clone()
   }
 

@@ -146,10 +146,10 @@ where
   pub fn prev(&self) -> Option<Self> {
     // SAFETY: An entry is never the head, and it has a bottom level.
     unsafe {
-      let nd = self.list.get_prev(self.ptr, 0);
+      let mut nd = self.list.get_prev(self.ptr, 0);
       self
         .list
-        .walk_prev(nd, self.query_version, Some(self.key), |_, _| false)
+        .walk_prev(&mut nd, self.query_version, Some(self.key), |_, _| false)
     }
   }
 }

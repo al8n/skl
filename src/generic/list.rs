@@ -506,6 +506,9 @@ where
   /// A state that knows no tombstones wants one entry for each key: its newest visible version,
   /// unless that is a tombstone. It gets nothing for the key `last`, which it had before.
   ///
+  /// The comparator can call keys equivalent that it puts in an order. They are one key here, and of
+  /// all their entries in the range the first visible one counts.
+  ///
   /// `beyond` is asked about every node on the way, visible or not, and ends the walk. So nothing
   /// but the first node behind a range is ever looked at.
   ///
@@ -524,8 +527,7 @@ where
     S: Transfer<'a, LazyRef<'a, V>>,
     C: TypeRefEquivalentor<'a, K>,
   {
-    let one_per_key = S::ALWAYS_VALID && <A::Node as Node>::versioned();
-    // The newest visible version of this key was met already. What follows of it is older.
+    // The first visible entry of this key was met already.
     let mut settled = last;
 
     while nd.offset() != self.tail.offset() {
@@ -535,7 +537,7 @@ where
       }
 
       if nd.version() <= version
-        && !(one_per_key && settled.is_some_and(|k| self.cmp.equivalent_refs(&k, &key)))
+        && !(S::ALWAYS_VALID && settled.is_some_and(|k| self.cmp.equivalent_refs(&k, &key)))
       {
         // Loaded once: another thread can remove the entry at any time.
         let value = nd.get_value_pointer();
@@ -550,7 +552,8 @@ where
     None
   }
 
-  /// Walks backward from `nd`, as [`walk_next`](Self::walk_next) does forward.
+  /// Walks backward from `nd`, as [`walk_next`](Self::walk_next) does forward. Leaves in `nd` where
+  /// the next walk goes on: before everything that has the key of the entry.
   ///
   /// ## Safety
   ///
@@ -558,7 +561,7 @@ where
   #[inline]
   unsafe fn walk_prev<'a, S>(
     &'a self,
-    mut nd: <A::Node as Node>::Pointer,
+    nd: &mut <A::Node as Node>::Pointer,
     version: Version,
     last: Option<K::Ref<'a>>,
     beyond: impl Fn(&K::Ref<'a>, Version) -> bool,
@@ -567,40 +570,39 @@ where
     S: Transfer<'a, LazyRef<'a, V>>,
     C: TypeRefEquivalentor<'a, K>,
   {
-    let one_per_key = S::ALWAYS_VALID && <A::Node as Node>::versioned();
-
     while nd.offset() != self.head.offset() {
-      let mut key = self.key_of(nd);
-      if beyond(&key, nd.version()) {
+      let mut found = *nd;
+      let mut key = self.key_of(found);
+      if beyond(&key, found.version()) {
         return None;
       }
+      *nd = self.get_prev(found, 0);
 
-      if nd.version() <= version
-        && !(one_per_key && last.is_some_and(|k| self.cmp.equivalent_refs(&k, &key)))
+      if found.version() <= version
+        && !(S::ALWAYS_VALID && last.is_some_and(|k| self.cmp.equivalent_refs(&k, &key)))
       {
-        if one_per_key {
-          // The versions of a key come oldest first this way.
-          loop {
-            let newer = self.get_prev(nd, 0);
-            if newer.offset() == self.head.offset() || newer.version() > version {
-              break;
-            }
-            let newer_key = self.key_of(newer);
-            if !self.cmp.equivalent_refs(&newer_key, &key) {
-              break;
-            }
-            nd = newer;
-            key = newer_key;
+        // The entries of a key come last first this way. One that is not visible can stand anywhere
+        // among equivalent keys, and some of them can stand before the range.
+        while S::ALWAYS_VALID && nd.offset() != self.head.offset() {
+          let earlier = self.key_of(*nd);
+          if !self.cmp.equivalent_refs(&earlier, &key) {
+            break;
           }
+          if nd.version() <= version {
+            if beyond(&earlier, nd.version()) {
+              break;
+            }
+            found = *nd;
+            key = earlier;
+          }
+          *nd = self.get_prev(*nd, 0);
         }
 
-        let value = nd.get_value_pointer();
+        let value = found.get_value_pointer();
         if !S::ALWAYS_VALID || value.value_len != REMOVE {
-          return Some(EntryRef::new(version, nd, self, value, Some(key)));
+          return Some(EntryRef::new(version, found, self, value, Some(key)));
         }
       }
-
-      nd = self.get_prev(nd, 0);
     }
     None
   }

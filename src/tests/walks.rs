@@ -4,7 +4,7 @@
 use core::{
   cmp::Ordering,
   num::NonZeroU32,
-  ops::Bound,
+  ops::{Bound, RangeBounds},
   sync::atomic::{AtomicBool, AtomicUsize, Ordering as Atomic},
 };
 use std::{
@@ -259,19 +259,20 @@ fn a_scan_ends_at_the_bound() {
             _ => (40..50).rev().map(key).collect(),
           };
 
-          // Each entry is held against the far bound, and the first one behind it as well.
+          // Each entry is held against the far bound, and the first one behind it as well. And each is
+          // asked whether it is equivalent to its neighbour, where one of the two came before.
           let mut it = range();
           let mut seen = vec![key_of!(it.next().unwrap())];
           let ((), calls) = probe.count(|| seen.extend(it.by_ref().map(|ent| key_of!(ent))));
           assert_eq!(seen, wanted);
-          assert_eq!(calls, 10);
+          assert_eq!(calls, 10 + 9);
 
           let mut it = range();
           let mut seen = vec![key_of!(it.next_back().unwrap())];
           let ((), calls) = probe.count(|| seen.extend(it.by_ref().rev().map(|ent| key_of!(ent))));
           seen.reverse();
           assert_eq!(seen, wanted);
-          assert_eq!(calls, 10);
+          assert_eq!(calls, 10 + 9);
 
           // A seek into the range, from either side.
           let mut it = range();
@@ -286,7 +287,7 @@ fn a_scan_ends_at_the_bound() {
             let (rest, calls) =
               probe.count(|| it.by_ref().map(|ent| key_of!(ent)).collect::<Vec<_>>());
             assert_eq!(rest, wanted[6..]);
-            assert_eq!(calls, 5);
+            assert_eq!(calls, 5 + 4);
           }
 
           // A seek that begins outside of the range does not walk there.
@@ -886,10 +887,17 @@ fn a_removed_entry_can_be_inserted_again() {
   );
 }
 
-/// A comparator can call keys equivalent that it puts in an order. A lookup finds the first of them
-/// from its place on, and an iterator that gets one entry for each key gets one for all of them.
+/// A comparator can call keys equivalent that it puts in an order. They are one key for a lookup and
+/// for an iterator that yields one entry for each key.
 #[test]
 fn equivalent_keys_need_not_be_equal() {
+  let bytes = |keys: &[&str]| -> Vec<_> {
+    keys
+      .iter()
+      .map(|key| key.as_bytes().to_vec())
+      .collect::<Vec<_>>()
+  };
+
   both_lists!(
     (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
     Probe::new(Order::FirstByte),
@@ -908,6 +916,17 @@ fn equivalent_keys_need_not_be_equal() {
         let entry = map.get(key.as_bytes()).map(|ent| key_of!(ent));
         assert_eq!(entry.as_deref(), found.map(str::as_bytes), "{key}");
       }
+      let forward: Vec<_> = map.iter().map(|ent| key_of!(ent)).collect();
+      assert_eq!(forward, bytes(&["1bob", "2ann"]));
+      let backward: Vec<_> = map.iter().rev().map(|ent| key_of!(ent)).collect();
+      assert_eq!(backward, bytes(&["2ann", "1bob"]));
+
+      // What comes in front of an entry that the back has yielded is not yielded as well.
+      let mut it = map.iter();
+      let backward: Vec<_> = it.by_ref().rev().take(2).map(|ent| key_of!(ent)).collect();
+      assert_eq!(backward, bytes(&["2ann", "1bob"]));
+      map.insert(b"1ann".as_slice(), b"v".as_slice()).unwrap();
+      assert!(it.next().is_none());
     }
   );
 
@@ -932,8 +951,375 @@ fn equivalent_keys_need_not_be_equal() {
         let found = found.map(|(key, version)| (key.as_bytes().to_vec(), version));
         assert_eq!(entry, found, "{key} at {version}");
       }
-      let all: Vec<_> = map.iter(4).map(|ent| id!(ent)).collect();
-      assert_eq!(all, [(b"1ann".to_vec(), 2)]);
+      // Version 9 of "1bob" stands between the two that are visible.
+      let forward: Vec<_> = map.iter(4).map(|ent| id!(ent)).collect();
+      assert_eq!(forward, [(b"1ann".to_vec(), 2)]);
+      let backward: Vec<_> = map.iter(4).rev().map(|ent| id!(ent)).collect();
+      assert_eq!(backward, forward);
     }
   );
+}
+
+/// A key, its version, and whether it is removed.
+type Row = (Vec<u8>, Version, bool);
+
+/// What an iterator has to yield, of rows in their order. Of those that `version` sees and `inside`
+/// admits, it is every one, or the first of those with equivalent keys. If that one is removed, it is
+/// none of them.
+fn yields(
+  rows: &[Row],
+  order: Order,
+  version: Version,
+  every: bool,
+  inside: impl Fn(&[u8]) -> bool,
+) -> Vec<(Vec<u8>, Version)> {
+  let mut all = Vec::new();
+  let mut settled: Option<&[u8]> = None;
+  for (key, its, removed) in rows {
+    if *its > version || !inside(key) {
+      continue;
+    }
+    if !every {
+      if settled.is_some_and(|k| equivalent(order, k, key)) {
+        continue;
+      }
+      settled = Some(key);
+    }
+    if every || !removed {
+      all.push((key.clone(), *its));
+    }
+  }
+  all
+}
+
+fn equivalent(order: Order, a: &[u8], b: &[u8]) -> bool {
+  match order {
+    Order::FirstByte => a.first() == b.first(),
+    _ => a == b,
+  }
+}
+
+fn is_between(key: &[u8], start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
+  RangeBounds::<[u8]>::contains(&(start, end), key)
+}
+
+struct Random(u64);
+
+impl Random {
+  fn below(&mut self, n: usize) -> usize {
+    self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    (crate::splitmix64(self.0) % n as u64) as usize
+  }
+
+  /// Half of all entries that a map with these versions can have. The newest version stands first.
+  fn rows(&mut self, versions: &[Version]) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for key in ["1a", "1b", "1c", "2a", "2b", "2c", "3a", "3b", "3c"] {
+      for version in versions {
+        if self.below(2) == 0 {
+          rows.push((key.as_bytes().to_vec(), *version, self.below(4) == 0));
+        }
+      }
+    }
+    rows
+  }
+
+  fn bound<'a>(&mut self, keys: &'a [Vec<u8>]) -> Bound<&'a [u8]> {
+    let key = keys[self.below(keys.len())].as_slice();
+    match self.below(9) {
+      0 => Bound::Unbounded,
+      1..=4 => Bound::Included(key),
+      _ => Bound::Excluded(key),
+    }
+  }
+}
+
+/// Every iterator yields the same from the front, from the back, from both ends until they meet, and
+/// after a seek, wherever its bounds stand among keys that are equivalent.
+#[test]
+fn an_iterator_yields_the_first_of_equivalent_keys() {
+  const ROUNDS: usize = if cfg!(miri) { 2 } else { 100 };
+
+  /// `$make` makes the iterator over the rows, order and version `$of`. `$every` says whether it
+  /// yields all entries, and `$inside` which keys its range has.
+  macro_rules! check {
+    ($make:expr, $id:ident, $of:expr, $every:expr, $inside:expr, $keys:expr, $random:expr) => {{
+      let (rows, order, version) = $of;
+      let (rows, every, inside) = (&rows[..], $every, $inside);
+      let what = || format!("{order:?} at {version}, every: {every}, of {rows:?}");
+      let wanted = yields(rows, order, version, every, &inside);
+
+      let forward: Vec<_> = $make.map(|ent| $id!(ent)).collect();
+      assert_eq!(forward, wanted, "forward, {}", what());
+      let mut backward: Vec<_> = $make.rev().map(|ent| $id!(ent)).collect();
+      backward.reverse();
+      assert_eq!(backward, wanted, "backward, {}", what());
+
+      let mut it = $make;
+      let (mut front, mut back) = (Vec::new(), Vec::new());
+      loop {
+        let (next, side) = if $random.below(2) == 0 {
+          (it.next(), &mut front)
+        } else {
+          (it.next_back(), &mut back)
+        };
+        let Some(ent) = next else { break };
+        side.push($id!(ent));
+      }
+      assert!(it.next().is_none() && it.next_back().is_none());
+      back.reverse();
+      front.append(&mut back);
+      assert_eq!(front, wanted, "from both ends, {}", what());
+
+      for _ in 0..3 {
+        let to = $random.bound($keys);
+        let from_there = yields(rows, order, version, every, |key| {
+          inside(key) && is_between(key, to, Bound::Unbounded)
+        });
+        let mut it = $make;
+        let found = it.seek_lower_bound(to).map(|ent| $id!(ent));
+        assert_eq!(found.as_ref(), from_there.first(), "{to:?}, {}", what());
+        if found.is_some() {
+          let forward: Vec<_> = it.map(|ent| $id!(ent)).collect();
+          assert_eq!(forward, from_there[1..], "behind {to:?}, {}", what());
+          let mut it = $make;
+          it.seek_lower_bound(to);
+          let mut backward: Vec<_> = it.rev().map(|ent| $id!(ent)).collect();
+          backward.reverse();
+          assert_eq!(backward, from_there[1..], "back to {to:?}, {}", what());
+        }
+
+        // This moves the back, and the front stays where it is.
+        if to == Bound::Unbounded {
+          continue;
+        }
+        let up_to_there = yields(rows, order, version, every, |key| {
+          inside(key) && is_between(key, Bound::Unbounded, to)
+        });
+        let mut it = $make;
+        let found = it.seek_upper_bound(to).map(|ent| $id!(ent));
+        assert_eq!(found.as_ref(), up_to_there.last(), "{to:?}, {}", what());
+        if let Some(found) = found {
+          let at = wanted.iter().position(|id| *id == found).unwrap();
+          let forward: Vec<_> = it.map(|ent| $id!(ent)).collect();
+          assert_eq!(forward, wanted[at + 1..], "behind {to:?}, {}", what());
+          let mut it = $make;
+          it.seek_upper_bound(to);
+          let mut backward: Vec<_> = it.rev().map(|ent| $id!(ent)).collect();
+          backward.reverse();
+          assert_eq!(backward, wanted[at + 1..], "back to {to:?}, {}", what());
+        }
+      }
+    }};
+  }
+
+  /// The neighbours of an entry are those that an iterator over the whole map yields.
+  macro_rules! check_neighbours {
+    ($make:expr, $id:ident) => {{
+      let all: Vec<_> = $make.collect();
+      let ids: Vec<_> = $make.map(|ent| $id!(ent)).collect();
+      for (i, ent) in all.iter().enumerate() {
+        assert_eq!(ent.next().map(|ent| $id!(ent)).as_ref(), ids.get(i + 1));
+        let before = i.checked_sub(1).map(|i| &ids[i]);
+        assert_eq!(ent.prev().map(|ent| $id!(ent)).as_ref(), before);
+      }
+    }};
+  }
+
+  macro_rules! id_without_version {
+    ($entry:expr) => {{
+      (key_of!($entry), Version::MIN)
+    }};
+  }
+
+  let mut random = Random(1);
+  let mut keys = Vec::new();
+  for first in ["0", "1", "2", "3"] {
+    for second in ["", "a", "ab", "b", "c", "z"] {
+      keys.push([first, second].concat().into_bytes());
+    }
+  }
+  let get = |rows: &[Row], order, version, key: &[u8]| {
+    let same = |k: &[u8]| k >= key && equivalent(order, k, key);
+    yields(rows, order, version, false, same).pop()
+  };
+
+  for _ in 0..ROUNDS {
+    for order in [Order::Ascend, Order::FirstByte] {
+      let rows = random.rows(&[0]);
+      both_lists!(
+        (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
+        Probe::new(order),
+        |map| {
+          for (i, (key, _, removed)) in rows.iter().enumerate() {
+            map
+              .insert_at_height(even_height(i + 1), key.as_slice(), b"v".as_slice())
+              .unwrap();
+            if *removed {
+              map.remove(key.as_slice()).unwrap();
+            }
+          }
+          let of = (&rows, order, Version::MIN);
+          for key in &keys {
+            let found = map.get(key.as_slice()).map(|ent| id_without_version!(ent));
+            assert_eq!(
+              found,
+              get(&rows, order, Version::MIN, key),
+              "{key:?} in {rows:?}"
+            );
+          }
+          let all = |_: &[u8]| true;
+          check!(
+            map.iter(),
+            id_without_version,
+            of,
+            false,
+            all,
+            &keys,
+            random
+          );
+          check!(
+            map.iter_with_tombstone(),
+            id_without_version,
+            of,
+            true,
+            all,
+            &keys,
+            random
+          );
+          check_neighbours!(map.iter(), id_without_version);
+          check_neighbours!(map.iter_with_tombstone(), id_without_version);
+          for _ in 0..6 {
+            let (start, end) = (random.bound(&keys), random.bound(&keys));
+            let inside = |key: &[u8]| is_between(key, start, end);
+            let range = || map.range::<[u8], _>((start, end));
+            check!(
+              range(),
+              id_without_version,
+              of,
+              false,
+              inside,
+              &keys,
+              random
+            );
+            let range = || map.range_with_tombstone::<[u8], _>((start, end));
+            check!(range(), id_without_version, of, true, inside, &keys, random);
+          }
+        }
+      );
+
+      let rows = random.rows(&[4, 3, 2, 1]);
+      both_lists!(
+        (GenVersions<[u8], [u8], Probe>, DynVersions<Probe>),
+        Probe::new(order),
+        |map| {
+          for (i, (key, version, removed)) in rows.iter().enumerate() {
+            let height = even_height(i + 1);
+            map
+              .insert_at_height(*version, height, key.as_slice(), b"v".as_slice())
+              .unwrap();
+            if *removed {
+              map
+                .compare_remove(*version, key.as_slice(), Atomic::AcqRel, Atomic::Acquire)
+                .unwrap();
+            }
+          }
+          let version = random.below(5) as Version;
+          let of = (&rows, order, version);
+          for key in &keys {
+            let found = map.get(version, key.as_slice()).map(|ent| id!(ent));
+            let wanted = get(&rows, order, version, key);
+            assert_eq!(found, wanted, "{key:?} at {version} in {rows:?}");
+          }
+          let all = |_: &[u8]| true;
+          check!(map.iter(version), id, of, false, all, &keys, random);
+          check!(map.iter_all(version), id, of, true, all, &keys, random);
+          check_neighbours!(map.iter(version), id);
+          check_neighbours!(map.iter_all(version), id);
+          for _ in 0..6 {
+            let (start, end) = (random.bound(&keys), random.bound(&keys));
+            let inside = |key: &[u8]| is_between(key, start, end);
+            let range = || map.range::<[u8], _>(version, (start, end));
+            check!(range(), id, of, false, inside, &keys, random);
+            let range = || map.range_all::<[u8], _>(version, (start, end));
+            check!(range(), id, of, true, inside, &keys, random);
+          }
+        }
+      );
+    }
+  }
+}
+
+/// Entries that are there all the time are yielded while other threads insert between them. All come in
+/// their order, and of those with equivalent keys only one.
+#[test]
+fn others_insert_while_an_iterator_walks() {
+  const GROUPS: usize = if cfg!(miri) { 8 } else { 200 };
+  const INSERTS: usize = if cfg!(miri) { 30 } else { 20_000 };
+
+  for order in [Order::Ascend, Order::FirstByte] {
+    both_lists!(
+      (GenUnique<[u8], [u8], Probe>, DynUnique<Probe>),
+      Probe::new(order),
+      |map| {
+        // One of every second group. Others come before and behind it.
+        let from_the_start: Vec<_> = (0..GROUPS as u8)
+          .step_by(2)
+          .map(|group| vec![group, 128])
+          .collect();
+        for key in &from_the_start {
+          map.insert(key.as_slice(), b"v".as_slice()).unwrap();
+        }
+        let check = |keys: &[Vec<u8>]| {
+          for two in keys.windows(2) {
+            assert!(
+              two[0] < two[1] && !equivalent(order, &two[0], &two[1]),
+              "{two:?}"
+            );
+          }
+          for key in &from_the_start {
+            let found = match order {
+              Order::FirstByte => keys.binary_search_by_key(&key[0], |key| key[0]),
+              _ => keys.binary_search(key),
+            };
+            assert!(found.is_ok(), "{key:?} is missing");
+          }
+        };
+
+        let left = AtomicUsize::new(2);
+        std::thread::scope(|s| {
+          for seed in 0..2 {
+            let (map, left) = (&map, &left);
+            s.spawn(move || {
+              let mut random = Random(seed);
+              for _ in 0..INSERTS {
+                let key = [random.below(GROUPS) as u8, random.below(256) as u8];
+                map.insert(key.as_slice(), b"w".as_slice()).unwrap();
+              }
+              left.fetch_sub(1, Atomic::Release);
+            });
+          }
+          let mut random = Random(2);
+          loop {
+            let last = left.load(Atomic::Acquire) == 0;
+            let forward: Vec<_> = map.iter().map(|ent| key_of!(ent)).collect();
+            check(&forward);
+            let mut backward: Vec<_> = map.iter().rev().map(|ent| key_of!(ent)).collect();
+            backward.reverse();
+            check(&backward);
+            let mut it = map.iter();
+            let split = random.below(2 * GROUPS);
+            let mut both: Vec<_> = it.by_ref().take(split).map(|ent| key_of!(ent)).collect();
+            let mut rest: Vec<_> = it.rev().map(|ent| key_of!(ent)).collect();
+            rest.reverse();
+            both.append(&mut rest);
+            check(&both);
+            if last {
+              break;
+            }
+          }
+        });
+      }
+    );
+  }
 }

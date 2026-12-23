@@ -6,7 +6,7 @@ use core::{
 
 use dbutils::equivalentor::BytesComparator;
 
-use super::{Allocator, EntryRef, NodePointer, RefCounter, SkipList, Version};
+use super::{Allocator, EntryRef, Node, NodePointer, RefCounter, SkipList, Version};
 use crate::{State, Transfer};
 
 /// An iterator over the skipmap (this iterator will yields all versions). The current state of the iterator can be cloned by
@@ -24,6 +24,8 @@ where
   /// The entries that the two ends yielded last, `None` if there was none yet.
   head: Option<EntryRef<'a, S, C, A, RC>>,
   tail: Option<EntryRef<'a, S, C, A, RC>>,
+  /// Where the back goes on, if there is a `tail`.
+  before_tail: <A::Node as Node>::Pointer,
   /// Everything was yielded. Without this, an end that came to its limit would start over.
   finished: bool,
   _phantom: core::marker::PhantomData<Q>,
@@ -43,6 +45,7 @@ where
       map: self.map,
       head: self.head.clone(),
       tail: self.tail.clone(),
+      before_tail: self.before_tail,
       finished: self.finished,
       version: self.version,
       range: self.range.clone(),
@@ -87,6 +90,7 @@ where
       map,
       head: None,
       tail: None,
+      before_tail: map.head,
       finished: false,
       version,
       range,
@@ -175,7 +179,7 @@ where
       if nd.offset() != map.head.offset() && is_behind(&map.cmp, end, nd.get_key(&map.arena)) {
         nd = map.last_to(end);
       }
-      map.walk_prev(nd, self.version, None, |key, _| {
+      map.walk_prev(&mut nd, self.version, None, |key, _| {
         is_before(&map.cmp, start, key)
       })
     };
@@ -251,7 +255,8 @@ where
         Some(tail) => map.walk_next(nd, self.version, last, |key, version| {
           let order = map.cmp.compare(key, tail.key);
           if S::ALWAYS_VALID {
-            order.is_ge()
+            // The back has settled all keys that are equivalent to that of the tail.
+            order.is_ge() || map.cmp.equivalent(key, tail.key)
           } else {
             order.then_with(|| tail.version.cmp(&version)).is_ge()
           }
@@ -310,26 +315,23 @@ where
     }
 
     let map = self.map;
-    // SAFETY: An entry is never the head, and `last_to` returns a node of the list.
+    let mut nd = self.before_tail;
+    // SAFETY: `before_tail` is a node of the list, and `last_to` returns one.
     let next = unsafe {
-      let (nd, last) = match &self.tail {
-        Some(tail) => (map.get_prev(tail.ptr, 0), Some(tail.key)),
-        None => {
-          let end = self.range.end_bound().map(Borrow::borrow);
-          (map.last_to(end), None)
-        }
-      };
+      if self.tail.is_none() {
+        nd = map.last_to(self.range.end_bound().map(Borrow::borrow));
+      }
       match &self.head {
         None => {
           let start = self.range.start_bound().map(Borrow::borrow);
-          map.walk_prev(nd, self.version, last, |key, _| {
+          map.walk_prev(&mut nd, self.version, None, |key, _| {
             is_before(&map.cmp, start, key)
           })
         }
-        Some(head) => map.walk_prev(nd, self.version, last, |key, version| {
+        Some(head) => map.walk_prev(&mut nd, self.version, None, |key, version| {
           let order = map.cmp.compare(key, head.key);
           if S::ALWAYS_VALID {
-            order.is_le()
+            order.is_le() || map.cmp.equivalent(key, head.key)
           } else {
             order.then_with(|| head.version.cmp(&version)).is_le()
           }
@@ -341,6 +343,7 @@ where
       self.finish();
     } else {
       self.tail = next;
+      self.before_tail = nd;
     }
     next
   }

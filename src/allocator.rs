@@ -540,12 +540,6 @@ mod sealed {
 
     fn flags() -> Flags;
 
-    /// Whether a list of these nodes can hold several versions of a key, each in a node of its own.
-    #[inline]
-    fn versioned() -> bool {
-      Self::flags().contains(Flags::MULTIPLE_VERSION)
-    }
-
     fn value_pointer(&self) -> &Self::ValuePointer;
 
     fn key_offset(&self) -> u32;

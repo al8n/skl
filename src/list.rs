@@ -1,13 +1,232 @@
 //! One list over bytes: a lock-free skip list in an arena.
 //!
-//! It knows nothing of the types of keys and values, and not whether other threads are there: the
-//! order of the keys, the memory, and whether an entry has a version are parameters.
+//! It knows nothing of the types of keys and values. The order of the keys, whether other threads
+//! are there, and whether an entry has a version are parameters.
+//!
+//! Entries are never unlinked, and their bytes never move. A removed entry stays and has no value.
+//! So a node that a link has led to is a node for as long as the arena lives.
 
+use core::{
+  ptr::NonNull,
+  slice,
+  sync::atomic::Ordering::{Acquire, Relaxed},
+};
+
+use rarena_allocator::offset::{Allocator, Error as ArenaError};
+
+mod memory;
 mod node;
 mod order;
 
 pub use node::Direction;
 pub use order::{Ascend, Descend, Order};
+
+pub(crate) use memory::{Local, Memory, Shared, Space};
+pub(crate) use node::{MAX_HEIGHT, MAX_KEY};
+
+use memory::{Header, Word, BLOCK, BLOCK_ALIGN, HEAD, TAIL};
+use node::{key_at, Code, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION};
+
+/// A list of entries in an arena.
+///
+/// `O` orders the keys, and `M` says who can use the list at the same time. With `VERSIONS`, several
+/// entries can have the same key, each with a version of its own. The newest stands first.
+pub(crate) struct List<O, M: Memory, const VERSIONS: bool> {
+  arena: M::Arena,
+  /// Where the arena begins. It does not move while there is a handle to it.
+  base: NonNull<u8>,
+  /// Where the first block of the list begins.
+  start: u32,
+  order: O,
+}
+
+// SAFETY: What changes in a list are its words, and those of `Shared` are atomic. All other bytes of
+// an entry were written before a link led to it.
+unsafe impl<O: Send, const VERSIONS: bool> Send for List<O, Shared, VERSIONS> {}
+// SAFETY: As above.
+unsafe impl<O: Sync, const VERSIONS: bool> Sync for List<O, Shared, VERSIONS> {}
+
+impl<O: Clone, M: Memory, const VERSIONS: bool> Clone for List<O, M, VERSIONS> {
+  /// Makes another handle to the same list.
+  fn clone(&self) -> Self {
+    Self {
+      arena: self.arena.clone(),
+      base: self.base,
+      start: self.start,
+      order: self.order.clone(),
+    }
+  }
+}
+
+impl<O, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
+  /// Makes an empty list in `arena`.
+  pub(crate) fn new_in(arena: M::Arena, order: O) -> Result<Self, ArenaError> {
+    let mut block = arena.alloc_uninit_aligned(BLOCK as u32, BLOCK_ALIGN as u32)?;
+    let start = block.offset();
+    block
+      .fill_zero(BLOCK)
+      .expect("the reservation has this size");
+    block.commit();
+
+    let base = NonNull::new(arena.raw_mut_ptr()).expect("an arena that has bytes has a start");
+    let list = Self {
+      arena,
+      base,
+      start,
+      order,
+    };
+    // `Relaxed`, because nobody else has the list yet. Whoever gets it synchronizes with this thread.
+    let header = list.header();
+    header.oldest.store(u64::MAX, Relaxed);
+    header.height.store(1, Relaxed);
+    let (head, tail) = (list.head(), list.tail());
+    let end = Link::new(tail, Code::END);
+    for level in 0..MAX_HEIGHT {
+      // SAFETY: The head has a link on every level, and the tail a way back.
+      unsafe { list.link(head, level).store(end.0, Relaxed) };
+    }
+    // SAFETY: As above.
+    unsafe { list.back(tail).store(head.0, Relaxed) };
+    Ok(list)
+  }
+
+  #[inline]
+  pub(crate) const fn arena(&self) -> &M::Arena {
+    &self.arena
+  }
+
+  #[inline]
+  pub(crate) const fn order(&self) -> &O {
+    &self.order
+  }
+
+  /// Returns the number of entries, the removed ones too.
+  #[inline]
+  pub(crate) fn len(&self) -> usize {
+    self.header().counts.len.load(Acquire) as usize
+  }
+
+  /// Returns the oldest version of an entry, `u64::MAX` if there is none.
+  #[inline]
+  pub(crate) fn oldest(&self) -> u64 {
+    self.header().oldest.load(Acquire)
+  }
+
+  /// Returns the newest version of an entry, 0 if there is none.
+  #[inline]
+  pub(crate) fn newest(&self) -> u64 {
+    self.header().counts.newest.load(Acquire)
+  }
+
+  #[inline(always)]
+  fn header(&self) -> &Header<M> {
+    // SAFETY: A header lies at the start of the block. It has zeros where it has no words.
+    unsafe { self.at(self.start as usize) }
+  }
+
+  /// The node before the first entry.
+  #[inline(always)]
+  const fn head(&self) -> Node {
+    Node(self.start + HEAD as u32)
+  }
+
+  /// The node behind the last entry.
+  #[inline(always)]
+  const fn tail(&self) -> Node {
+    Node(self.start + TAIL as u32)
+  }
+
+  /// # Safety
+  /// A `T` lies at `offset`, and it does not change but through a word.
+  #[inline(always)]
+  unsafe fn at<T>(&self, offset: usize) -> &T {
+    self.base.add(offset).cast::<T>().as_ref()
+  }
+
+  /// The link of a node on one level.
+  ///
+  /// # Safety
+  /// `node` is a node of this list other than the tail, and it is higher than `level`.
+  #[inline(always)]
+  unsafe fn link(&self, node: Node, level: usize) -> &M::U64 {
+    self.at(node.0 as usize - LINK * level)
+  }
+
+  /// Reads a link. What it leads to can be read as well: whoever put the link there had written the
+  /// node, or had found it behind another link.
+  ///
+  /// # Safety
+  /// As for [`link`](Self::link).
+  #[inline(always)]
+  unsafe fn next(&self, node: Node, level: usize) -> Link {
+    Link(self.link(node, level).load(Acquire))
+  }
+
+  /// The word that says where the value of an entry lies.
+  ///
+  /// # Safety
+  /// `node` is an entry of this list.
+  #[inline(always)]
+  unsafe fn value(&self, node: Node) -> &M::U64 {
+    self.at(node.0 as usize + VALUE)
+  }
+
+  /// The way back: the node that stands before this one on the lowest level.
+  ///
+  /// # Safety
+  /// `node` is a node of this list other than the head.
+  #[inline(always)]
+  unsafe fn back(&self, node: Node) -> &M::U32 {
+    self.at(node.0 as usize + BACK)
+  }
+
+  /// # Safety
+  /// `node` is an entry of this list.
+  #[inline(always)]
+  unsafe fn shape(&self, node: Node) -> Shape {
+    Shape(*self.at(node.0 as usize + SHAPE))
+  }
+
+  /// The version of an entry, 0 if entries have none.
+  ///
+  /// # Safety
+  /// `node` is an entry of this list.
+  #[inline(always)]
+  unsafe fn version(&self, node: Node) -> u64 {
+    if VERSIONS {
+      *self.at(node.0 as usize + VERSION)
+    } else {
+      0
+    }
+  }
+
+  /// # Safety
+  /// `node` is an entry of this list.
+  #[inline(always)]
+  unsafe fn key(&self, node: Node) -> &[u8] {
+    let len = self.shape(node).key_len();
+    self.bytes(node.0 as usize + key_at(VERSIONS), len)
+  }
+
+  /// The bytes of a value, `None` if the entry is removed.
+  ///
+  /// # Safety
+  /// `value` was loaded from an entry of this list.
+  #[inline(always)]
+  unsafe fn value_bytes(&self, value: Value) -> Option<&[u8]> {
+    if value.is_removed() {
+      return None;
+    }
+    Some(self.bytes(value.offset() as usize, value.len() as usize))
+  }
+
+  /// # Safety
+  /// These bytes lie in the arena, were written, and do not change any more.
+  #[inline(always)]
+  unsafe fn bytes(&self, offset: usize, len: usize) -> &[u8] {
+    slice::from_raw_parts(self.base.as_ptr().add(offset), len)
+  }
+}
 
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,7 @@
+version = 3
+
+[[package]]
+name = "dbutils"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91feaf374a75d775c5da09674490d6395ed124d58a3b271a8b79829d1a0aa33d"

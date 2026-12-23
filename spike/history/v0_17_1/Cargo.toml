@@ -1,0 +1,14 @@
+[package]
+name = "v0_17_1"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+skl = { git = "https://github.com/al8n/skl", rev = "75201c10035aab775ca513856110c3cce6e4c564" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[workspace]

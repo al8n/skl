@@ -1,0 +1,135 @@
+name: Spike
+
+on:
+  push:
+    branches:
+      - 'spike/numbers'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+  PYTHONDONTWRITEBYTECODE: 1
+  BENCH_PACKAGE: skl
+  # The new benchmark on the old code.
+  BASE: 27bfbdc08827213fdc2107426c92e8dc196d7d4a
+
+jobs:
+  numbers:
+    name: numbers (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: x86_64
+          - os: ubuntu-24.04-arm
+            label: aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    env:
+      LABEL: ${{ matrix.label }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          rustup update stable --no-self-update && rustup default stable && rustc -vV
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+          lscpu | tee "$RUNNER_TEMP/out/lscpu.txt"
+
+      - name: Compile everything and show every error
+        run: |
+          cargo check --all-features --all-targets --keep-going 2>&1 | tee "$RUNNER_TEMP/out/check.txt"
+
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --all-features --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/out/test.txt"
+
+      - name: Lint and document
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          cargo clippy --all-features 2>&1 | tee "$RUNNER_TEMP/out/clippy.txt" || status=1
+          RUSTDOCFLAGS="-Dwarnings" cargo doc --no-deps --all-features 2>&1 | tee "$RUNNER_TEMP/out/doc.txt" || status=1
+          exit "$status"
+
+      - name: Upload what the compiler and the tests say
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: check-${{ matrix.label }}
+          path: ${{ runner.temp }}/out
+
+      - name: Instructions, old and new
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -B ci/bench/icount_run.py --head-tree "$PWD" --work-dir "$RUNNER_TEMP/icount" \
+            --label "$LABEL" --base-rev "$BASE" --k1 16 --k2 32 --enforce-gate false \
+            --json-out "$RUNNER_TEMP/out/icount.json" --csv-out "$RUNNER_TEMP/out/icount.csv" |
+            tee "$RUNNER_TEMP/out/icount.md"
+
+      - name: Real sizes, old and new
+        if: ${{ !cancelled() }}
+        run: |
+          bash ci/bench/ab_bench.sh --package skl --benches memtable --rounds 2 "$BASE" "$RUNNER_TEMP/ab-small"
+          python3 -B ci/bench/ab_compare.py --criterion-home "$RUNNER_TEMP/ab-small/criterion" \
+            --meta "$RUNNER_TEMP/ab-small/ab-meta.json" --host "$(uname -m)" --label "$LABEL small" \
+            --csv "$RUNNER_TEMP/out/memtable-small.csv" | tee "$RUNNER_TEMP/out/memtable-small.md"
+
+      - name: Every old release
+        if: ${{ !cancelled() }}
+        run: |
+          bash spike/history/run.sh "$RUNNER_TEMP/history"
+          cp "$RUNNER_TEMP"/history/*.tsv "$RUNNER_TEMP"/history/*.txt "$RUNNER_TEMP/out/"
+
+      - name: Upload the first numbers
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: numbers-${{ matrix.label }}
+          path: ${{ runner.temp }}/out
+
+      - name: A million entries, old and new
+        if: ${{ !cancelled() }}
+        env:
+          SKL_BENCH_ENTRIES: '1048576'
+        run: |
+          bash ci/bench/ab_bench.sh --package skl --benches memtable --rounds 2 "$BASE" "$RUNNER_TEMP/ab-large"
+          python3 -B ci/bench/ab_compare.py --criterion-home "$RUNNER_TEMP/ab-large/criterion" \
+            --meta "$RUNNER_TEMP/ab-large/ab-meta.json" --host "$(uname -m)" --label "$LABEL large" \
+            --csv "$RUNNER_TEMP/out/memtable-large.csv" | tee "$RUNNER_TEMP/out/memtable-large.md"
+
+      - name: Upload the large numbers
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: large-${{ matrix.label }}
+          path: ${{ runner.temp }}/out
+
+      - name: The new tests under Miri
+        if: ${{ !cancelled() && matrix.label == 'x86_64' }}
+        run: |
+          rustup toolchain install nightly --component miri,rust-src
+          export RUSTFLAGS="--cfg all_skl_tests"
+          status=0
+          for model in "" "-Zmiri-tree-borrows"; do
+            export MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check $model"
+            cargo +nightly miri test --lib --features memmap tests::walks 2>&1 | tail -n 200 || status=1
+          done
+          exit "$status"

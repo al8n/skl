@@ -5,6 +5,7 @@ use rarena_allocator::offset::{Freelist, Options};
 use super::{List, Memory};
 
 mod build;
+mod check;
 mod codes;
 mod memory;
 mod search;

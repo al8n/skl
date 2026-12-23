@@ -14,8 +14,8 @@ use rarena_allocator::offset::{Allocator, SubBump};
 use crate::{
   error::Error,
   list::{
-    node::key_at, Ascend, Descend, Entry, Existing, Fill, Key, List, Local, Memory, Order, Put,
-    Shared, Space, MAX_HEIGHT, MAX_KEY,
+    node::key_at, random_height, Ascend, Descend, Entry, Existing, Fill, Key, List, Local, Memory,
+    Order, Put, Shared, Space, MAX_HEIGHT, MAX_KEY,
   },
 };
 
@@ -439,6 +439,20 @@ fn gives_back<M: Memory + 'static>() {
 fn what_an_insert_does_not_need_goes_back() {
   gives_back::<Shared>();
   gives_back::<Local>();
+}
+
+#[test]
+fn heights_halve() {
+  let mut counts = [0_usize; MAX_HEIGHT + 1];
+  let all = 1 << 14;
+  for _ in 0..all {
+    counts[random_height()] += 1;
+  }
+  assert_eq!(counts[0], 0);
+  for height in 1..5 {
+    let wanted = all >> height;
+    assert!(counts[height].abs_diff(wanted) < wanted / 4, "{counts:?}");
+  }
 }
 
 #[test]

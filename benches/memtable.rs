@@ -562,6 +562,8 @@ impl Table for ArenaSkiplistInserter {
   }
 }
 
+#[path = "memtable/list.rs"]
+mod list;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[path = "memtable/surreal.rs"]
 mod surreal;
@@ -803,10 +805,15 @@ fn sizes() -> Vec<usize> {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use surreal::{Artmap, ArtmapInserter, ArtmapVersions, Ferntree, Vart};
 
+use list::SklListWriter;
+type SklList = list::SklList<false>;
+type SklListVersions = list::SklList<true>;
+
 /// Calls a method of `Bench` for every map that can hold the keys.
 macro_rules! every_table {
   ($bench:ident.$method:ident) => {
     every_table!($bench.$method: Skl, SklWriter, SklDynamic, SklVersions);
+    every_table!($bench.$method: SklList, SklListWriter, SklListVersions);
     every_table!($bench.$method: CrossbeamArray, CrossbeamBoxed);
     every_table!($bench.$method: ArenaSkiplist, ArenaSkiplistInserter);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

@@ -24,6 +24,9 @@ pub use allocator::GenericAllocator;
 #[allow(dead_code, unused_imports)]
 mod list;
 
+#[doc(hidden)]
+pub use list::bench as __list;
+
 #[macro_use]
 mod writer;
 

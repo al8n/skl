@@ -466,6 +466,12 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
   }
 }
 
+/// Returns the height of a new entry: each one half as often as the one below it.
+#[inline]
+pub(crate) fn random_height() -> usize {
+  (crate::next_random_u32().trailing_zeros() as usize + 1).min(MAX_HEIGHT)
+}
+
 /// The largest size that an entry can get.
 #[inline(always)]
 fn node_size(before: usize, key: usize, value: usize) -> Result<u32, Error> {

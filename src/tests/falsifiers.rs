@@ -1809,7 +1809,8 @@ fn writer_finger_validation_and_multi_level_tower_invariants() {
           gw.get_or_insert_at_height(h, key.as_slice(), val.as_slice())
             .unwrap();
           dw.get_or_insert_at_height(h, &key, &val).unwrap();
-          oracle.entry(key.to_vec()).or_insert(Some(val));
+          // It gives a removed entry its value, too.
+          oracle.entry(key.to_vec()).or_default().get_or_insert(val);
         }
         2 => {
           gw.remove_at_height(h, key.as_slice()).unwrap();

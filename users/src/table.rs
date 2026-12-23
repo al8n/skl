@@ -225,6 +225,7 @@ impl<O: Order> Table<O> {
       table: self,
       cache,
       place: Place::Front,
+      kept: [None, None],
     }
   }
 
@@ -248,6 +249,9 @@ pub struct Cursor<'t, O> {
   table: &'t Table<O>,
   cache: &'t Cache,
   place: Place,
+  /// The blocks that it had last, with their numbers. No call needs more than two, so the same call
+  /// again finds them here, whatever has become of the cache.
+  kept: [Option<(usize, Rc<Block>)>; 2],
 }
 
 #[derive(Debug)]
@@ -268,6 +272,23 @@ struct Spot {
 type Moved = Result<(), Stop<BlockId, Damaged>>;
 
 impl<O: Order> Cursor<'_, O> {
+  /// Returns a block, `None` if the table has not so many.
+  fn block(&mut self, number: usize) -> Result<Option<Rc<Block>>, Stop<BlockId, Damaged>> {
+    let Some(row) = self.table.index.get(number) else {
+      return Ok(None);
+    };
+    let is_it = |kept: &Option<(usize, _)>| kept.as_ref().is_some_and(|(kept, _)| *kept == number);
+    if is_it(&self.kept[1]) {
+      self.kept.swap(0, 1);
+    } else if !is_it(&self.kept[0]) {
+      let block = self.cache.borrow().get(&row.block).cloned();
+      let block = block.ok_or(Stop::Need(row.block))?;
+      self.kept.swap(0, 1);
+      self.kept[0] = Some((number, block));
+    }
+    Ok(self.kept[0].as_ref().map(|(_, block)| block.clone()))
+  }
+
   /// Goes to an entry of a block, which `entry` chooses. Returns `false` if there is no such block or
   /// no such entry.
   ///
@@ -277,11 +298,9 @@ impl<O: Order> Cursor<'_, O> {
     number: usize,
     entry: impl FnOnce(&Block) -> Option<usize>,
   ) -> Result<bool, Stop<BlockId, Damaged>> {
-    let Some(row) = self.table.index.get(number) else {
+    let Some(block) = self.block(number)? else {
       return Ok(false);
     };
-    let block = self.cache.borrow().get(&row.block).cloned();
-    let block = block.ok_or(Stop::Need(row.block))?;
     let Some(entry) = entry(&block) else {
       return Ok(false);
     };

@@ -61,7 +61,9 @@ impl<N: fmt::Debug, E: core::error::Error> core::error::Error for Stop<N, E> {}
 ///
 /// - `next` and `prev` that fail have not moved the cursor. It still has its entry.
 /// - `first`, `last` and the two seeks that fail leave it in front of the first entry, as new.
-/// - It does not ask twice for the same thing, as long as it is not sent somewhere else.
+/// - The same call, made again, does not need again what the cursor was given for it, not even if it
+///   has succeeded in between. A cursor over several sources sends all of them again until all are
+///   there, and this is why it comes to an end.
 ///
 /// [`Blocking`] does this for one who is content to wait. A cursor in memory has
 /// `Need = Infallible`, and then nothing of all this is left.

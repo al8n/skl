@@ -196,9 +196,9 @@ where
 
 /// Sends a cursor that has to wait into all directions and loses its patience now and then.
 ///
-/// `rows` are the entries that it goes along. `read` gives the cursor what it needs, and `forget`
-/// takes it away again. After a call that has failed the cursor has to stand where [`Cursor`] says,
-/// whatever is called next.
+/// `rows` are the entries that it goes along. `read` puts what the cursor needs where it looks, and
+/// `forget` takes away everything that is there. After a call that has failed the cursor has to stand
+/// where [`Cursor`] says, whatever is called next, and it has to keep what it was given.
 ///
 /// [`Cursor`]: crate::Cursor
 pub fn waiting_cursor<C, O>(
@@ -246,6 +246,7 @@ where
     let is_at = |cursor: &C, at: usize| {
       cursor.entry() == at.checked_sub(1).and_then(|i| rows.get(i)).copied()
     };
+    let mut calls = 0;
     loop {
       let result = match call {
         0 => cursor.first(),
@@ -269,6 +270,11 @@ where
             at = if_it_fails;
             break;
           }
+          calls += 1;
+          if calls > 16 {
+            return Err("it needs again and again what it was given");
+          }
+          forget();
           read(need);
         }
       }

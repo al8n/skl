@@ -4,8 +4,10 @@ use rarena_allocator::offset::{Freelist, Options};
 
 use super::{List, Memory};
 
+mod build;
 mod codes;
 mod memory;
+mod search;
 
 fn arena<M: Memory>(capacity: u32) -> M::Arena {
   Options::new()

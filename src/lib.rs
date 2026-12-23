@@ -116,19 +116,16 @@ impl<P> Inserter<'_, P> {
   }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Where a key and a version belong on one level.
 struct Splice<P> {
+  /// The neighbours: the key and version come after `prev`, and not after `next`.
   prev: P,
   next: P,
-}
-
-struct FindResult<P> {
-  // both key and version are equal.
-  found: bool,
-  // only key is equal.
+  /// The node that already has both. It is `next`.
+  found: Option<P>,
+  /// The bytes of the key, in a node that has it in another version. Only searched for if a key is
+  /// to share them.
   found_key: Option<allocator::Pointer>,
-  splice: Splice<P>,
-  curr: Option<P>,
 }
 
 #[inline]
@@ -262,8 +259,6 @@ macro_rules! node {
 
         type ValuePointer = $value_pointer:ty;
 
-        type Pointer = $pointer:ty;
-
         $($tt:tt)*
       }
     }
@@ -319,7 +314,7 @@ macro_rules! node {
 
       type ValuePointer = $value_pointer;
 
-      type Pointer = NodePointer;
+      type Pointer = $crate::allocator::NodePtr<Self>;
 
       #[inline]
       fn full(value_offset: u32, max_height: u8) -> Self {
@@ -353,6 +348,34 @@ macro_rules! node {
       #[inline]
       fn flags() -> crate::types::internal::Flags {
         $flags
+      }
+
+      #[inline]
+      fn value_pointer(&self) -> &$value_pointer {
+        &self.value
+      }
+
+      #[inline]
+      fn key_offset(&self) -> u32 {
+        self.key_offset
+      }
+
+      #[inline]
+      fn key_size_and_height(&self) -> u32 {
+        self.key_size_and_height
+      }
+
+      #[inline]
+      #[allow(unreachable_code)]
+      fn version(&self) -> Version {
+        $(return self.$field;)*
+        MIN_VERSION
+      }
+
+      #[inline]
+      fn set_key(&mut self, key_offset: u32, key_size_and_height: u32) {
+        self.key_offset = key_offset;
+        self.key_size_and_height = key_size_and_height;
       }
     }
 

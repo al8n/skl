@@ -133,8 +133,8 @@ pub trait List: Sized + From<Self::Constructable> {
     unsafe {
       // Link all head/tail levels together.
       for i in 0..(max_height as usize) {
-        let head_link = head.tower(&arena, i);
-        let tail_link = tail.tower(&arena, i);
+        let head_link = head.link(i);
+        let tail_link = tail.link(i);
         head_link.store_next_offset(tail.offset(), Ordering::Relaxed);
         tail_link.store_prev_offset(head.offset(), Ordering::Relaxed);
       }
@@ -203,8 +203,8 @@ pub trait List: Sized + From<Self::Constructable> {
     unsafe {
       // Link all head/tail levels together.
       for i in 0..(max_height as usize) {
-        let head_link = head.tower(&arena, i);
-        let tail_link = tail.tower(&arena, i);
+        let head_link = head.link(i);
+        let tail_link = tail.link(i);
         head_link.store_next_offset(tail_offset, Ordering::Relaxed);
         tail_link.store_prev_offset(head_offset, Ordering::Relaxed);
       }

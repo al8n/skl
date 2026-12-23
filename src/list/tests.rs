@@ -13,6 +13,7 @@ mod codes;
 mod memory;
 mod model;
 mod search;
+mod threads;
 mod walk;
 mod write;
 

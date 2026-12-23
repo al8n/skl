@@ -1,0 +1,682 @@
+//! The work of a memtable at the sizes of a memtable, for `skl` and for other ordered maps.
+//!
+//! 2,048 entries fit into the caches of one core and 65,536 into the last one that cores share.
+//! From about a million on, a search waits for memory at every step. That size takes minutes, so
+//! it runs only when it is asked for: `SKL_BENCH_ENTRIES="65536 1048576"`.
+//!
+//! A row is named `<work>/<keys>/<entries>/<map>`. Every result is checked against the sorted
+//! keys, so no map is fast because it leaves something out. A map with an arena gets new memory
+//! each time, as a memtable does, and so the page faults are part of its inserts.
+
+mod common;
+
+use std::{
+  hint::black_box,
+  ops::{Bound, Range},
+  sync::Barrier,
+  thread,
+  time::{Duration, Instant},
+};
+
+use common::{splitmix64, SplitMix64};
+use criterion::{measurement::WallTime, BenchmarkGroup, Criterion, Throughput};
+use crossbeam_skiplist::SkipMap as CrossbeamMap;
+use skl::{
+  dynamic::{
+    unique::{sync::SkipMap as DynamicMap, Map as _},
+    Builder as DynamicBuilder,
+  },
+  generic::{
+    multiple_version::{sync::SkipMap as VersionedMap, Map as _},
+    unique::{sync::SkipMap as GenericMap, Map as _},
+    Ascend, Builder as GenericBuilder,
+  },
+};
+
+const VALUE_LEN: usize = 16;
+/// Range scans in one measurement, and the entries that each of them returns.
+const SCANS: usize = 256;
+const SCAN_LEN: usize = 64;
+const SHORT_LEN: usize = 10;
+const WRITERS: usize = 4;
+const READERS: usize = 3;
+/// Enough that a thread runs much longer than it takes to start one.
+const THREAD_INSERTS: usize = 131_072;
+/// An insert takes about as long as two lookups, so that all threads end at about the same time.
+const THREAD_LOOKUPS: usize = 2 * THREAD_INSERTS;
+
+/// Keys of one length, one behind the other, so that a loop over them does not wait for memory.
+struct Keys {
+  bytes: Vec<u8>,
+  key_len: usize,
+}
+
+impl Keys {
+  fn new(keys: impl Iterator<Item = Vec<u8>>) -> Self {
+    let mut bytes = Vec::new();
+    let mut key_len = 0;
+    for key in keys {
+      key_len = key.len();
+      bytes.extend_from_slice(&key);
+    }
+    Self { bytes, key_len }
+  }
+
+  fn count(&self) -> usize {
+    self.bytes.len() / self.key_len
+  }
+
+  fn get(&self, i: usize) -> &[u8] {
+    &self.bytes[i * self.key_len..][..self.key_len]
+  }
+
+  fn iter(&self) -> impl Iterator<Item = &[u8]> + Clone {
+    self.bytes.chunks_exact(self.key_len)
+  }
+
+  fn part(&self, part: Range<usize>) -> impl Iterator<Item = &[u8]> + Clone {
+    self.bytes[part.start * self.key_len..part.end * self.key_len].chunks_exact(self.key_len)
+  }
+
+  /// What a reader gets who adds up the digests of the entries with these keys.
+  fn digest(&self, part: Range<usize>) -> u64 {
+    self.part(part).fold(0, |sum: u64, key| {
+      sum.wrapping_add(digest(key, &value_of(key)))
+    })
+  }
+}
+
+/// Reads a little of the key and of the value.
+#[inline]
+fn digest(key: &[u8], value: &[u8]) -> u64 {
+  u64::from(key[0]) + u64::from_le_bytes(value[..8].try_into().unwrap()) / 2
+}
+
+/// The value of an entry follows from its key.
+#[inline]
+fn value_of(key: &[u8]) -> [u8; VALUE_LEN] {
+  let last = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
+  let mut value = [0; VALUE_LEN];
+  value[..8].copy_from_slice(&splitmix64(last).to_le_bytes());
+  value[8..].copy_from_slice(&last.to_le_bytes());
+  value
+}
+
+/// Makes a key out of its number. Different numbers give different keys.
+type MakeKey = fn(u64) -> Vec<u8>;
+
+/// 16 random bytes.
+fn random16(i: u64) -> Vec<u8> {
+  [i + 1, i ^ 0x6a09_e667_f3bc_c908]
+    .into_iter()
+    .flat_map(|part| splitmix64(part).to_be_bytes())
+    .collect()
+}
+
+/// 32 bytes. A thousand keys in a row have the first 24 in common.
+fn shared24(i: u64) -> Vec<u8> {
+  let group = i / 1_000;
+  [3 * group + 1, 3 * group + 2, 3 * group + 3, i + 1]
+    .into_iter()
+    .flat_map(|part| splitmix64(part).to_be_bytes())
+    .collect()
+}
+
+struct Data {
+  /// The name of this kind of keys.
+  name: &'static str,
+  /// The keys of the map in random order.
+  keys: Keys,
+  sorted: Keys,
+  /// The keys of the map in another random order.
+  hits: Keys,
+  /// Keys that the map does not have. Each is next to one that it has, so that a search for it
+  /// goes all the way down and compares all bytes.
+  misses: Keys,
+  /// More keys in random order. The map does not have them.
+  more: Keys,
+}
+
+impl Data {
+  fn new(name: &'static str, make: MakeKey, entries: usize) -> Self {
+    let mut rng = SplitMix64::new(0x6d65_6d74_6162_6c65);
+    let mut shuffled = |numbers: Range<usize>| {
+      let mut numbers: Vec<usize> = numbers.collect();
+      for i in (1..numbers.len()).rev() {
+        numbers.swap(i, rng.next_usize(i + 1));
+      }
+      numbers.into_iter().map(move |i| make(i as u64))
+    };
+
+    let mut sorted: Vec<_> = (0..entries as u64).map(make).collect();
+    sorted.sort_unstable();
+    Self {
+      name,
+      keys: Keys::new(shuffled(0..entries)),
+      sorted: Keys::new(sorted.into_iter()),
+      hits: Keys::new(shuffled(0..entries)),
+      misses: Keys::new(shuffled(0..entries).map(|mut key| {
+        *key.last_mut().unwrap() ^= 1;
+        key
+      })),
+      more: Keys::new(shuffled(entries..entries + WRITERS * THREAD_INSERTS)),
+    }
+  }
+
+  fn entries(&self) -> usize {
+    self.keys.count()
+  }
+}
+
+trait Table: Sized + Sync {
+  const NAME: &'static str;
+  /// Another table is the same map and has the rows that only read.
+  const ONLY_WRITES: bool = false;
+
+  fn holds(_key_len: usize) -> bool {
+    true
+  }
+
+  /// An empty map with room for `entries`.
+  fn new(entries: usize) -> Self;
+
+  fn insert(&self, key: &[u8], value: &[u8]);
+
+  fn insert_all(&self, keys: &Keys, part: Range<usize>) {
+    for key in keys.part(part) {
+      self.insert(key, &value_of(key));
+    }
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64>;
+
+  /// The digest of all entries.
+  fn scan(&self) -> u64;
+
+  /// The digest of the entries from `from` on, as far as before `to`.
+  fn range(&self, from: &[u8], to: &[u8]) -> u64;
+}
+
+/// Adds up the digests of the entries that an iterator returns.
+macro_rules! digest_all {
+  ($entries:expr, $key:ident, $value:ident) => {
+    $entries.fold(0, |sum: u64, ent| {
+      sum.wrapping_add(digest(ent.$key(), ent.$value()))
+    })
+  };
+}
+
+/// Room for entries with keys of 32 bytes, and for the rest of the chunks of four writers.
+fn arena_size(entries: usize) -> u32 {
+  (entries * 128 + (1 << 20)).try_into().unwrap()
+}
+
+struct Skl(GenericMap<[u8], [u8]>);
+
+impl Table for Skl {
+  const NAME: &'static str = "skl";
+
+  fn new(entries: usize) -> Self {
+    Self(
+      GenericBuilder::<Ascend>::new()
+        .with_capacity(arena_size(entries))
+        .alloc()
+        .unwrap(),
+    )
+  }
+
+  fn insert(&self, key: &[u8], value: &[u8]) {
+    self.0.insert(key, value).unwrap();
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64> {
+    let ent = self.0.get(key)?;
+    Some(digest(ent.raw_key(), ent.raw_value()))
+  }
+
+  fn scan(&self) -> u64 {
+    digest_all!(self.0.iter(), raw_key, raw_value)
+  }
+
+  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
+    digest_all!(self.0.range(from..to), raw_key, raw_value)
+  }
+}
+
+/// The same map. A thread inserts through a handle, which has memory of its own and remembers
+/// where the last entry went.
+struct SklWriter(Skl);
+
+impl Table for SklWriter {
+  const NAME: &'static str = "skl_writer";
+  const ONLY_WRITES: bool = true;
+
+  fn new(entries: usize) -> Self {
+    Self(Skl::new(entries))
+  }
+
+  fn insert(&self, key: &[u8], value: &[u8]) {
+    self.0.insert(key, value);
+  }
+
+  fn insert_all(&self, keys: &Keys, part: Range<usize>) {
+    let mut writer = self.0 .0.writer().unwrap();
+    for key in keys.part(part) {
+      writer.insert(key, value_of(key).as_slice()).unwrap();
+    }
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64> {
+    self.0.get(key)
+  }
+
+  fn scan(&self) -> u64 {
+    self.0.scan()
+  }
+
+  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
+    self.0.range(from, to)
+  }
+}
+
+struct SklDynamic(DynamicMap);
+
+impl Table for SklDynamic {
+  const NAME: &'static str = "skl_dynamic";
+
+  fn new(entries: usize) -> Self {
+    Self(
+      DynamicBuilder::new()
+        .with_capacity(arena_size(entries))
+        .alloc()
+        .unwrap(),
+    )
+  }
+
+  fn insert(&self, key: &[u8], value: &[u8]) {
+    self.0.insert(key, value).unwrap();
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64> {
+    let ent = self.0.get(key)?;
+    Some(digest(ent.key(), ent.value()))
+  }
+
+  fn scan(&self) -> u64 {
+    digest_all!(self.0.iter(), key, value)
+  }
+
+  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
+    digest_all!(self.0.range(from..to), key, value)
+  }
+}
+
+/// Written at one version and read at a later one, as from a snapshot.
+struct SklVersions(VersionedMap<[u8], [u8]>);
+
+impl Table for SklVersions {
+  const NAME: &'static str = "skl_mvcc";
+
+  fn new(entries: usize) -> Self {
+    Self(
+      GenericBuilder::<Ascend>::new()
+        .with_capacity(arena_size(entries))
+        .alloc()
+        .unwrap(),
+    )
+  }
+
+  fn insert(&self, key: &[u8], value: &[u8]) {
+    self.0.insert(1, key, value).unwrap();
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64> {
+    let ent = self.0.get(2, key)?;
+    Some(digest(ent.raw_key(), ent.raw_value()))
+  }
+
+  fn scan(&self) -> u64 {
+    digest_all!(self.0.iter(2), raw_key, raw_value)
+  }
+
+  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
+    digest_all!(self.0.range(2, from..to), raw_key, raw_value)
+  }
+}
+
+/// Keys and values lie in the nodes, and the compiler knows how long they are.
+struct CrossbeamArray(CrossbeamMap<[u8; 16], [u8; VALUE_LEN]>);
+
+impl Table for CrossbeamArray {
+  const NAME: &'static str = "crossbeam_array";
+
+  fn holds(key_len: usize) -> bool {
+    key_len == 16
+  }
+
+  fn new(_entries: usize) -> Self {
+    Self(CrossbeamMap::new())
+  }
+
+  fn insert(&self, key: &[u8], value: &[u8]) {
+    let (key, value) = (key.try_into().unwrap(), value.try_into().unwrap());
+    self.0.insert(key, value);
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64> {
+    let key: &[u8; 16] = key.try_into().unwrap();
+    let ent = self.0.get(key)?;
+    Some(digest(ent.key(), ent.value()))
+  }
+
+  fn scan(&self) -> u64 {
+    digest_all!(self.0.iter(), key, value)
+  }
+
+  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
+    let from: &[u8; 16] = from.try_into().unwrap();
+    let to: &[u8; 16] = to.try_into().unwrap();
+    let range = (Bound::Included(from), Bound::Excluded(to));
+    digest_all!(self.0.range::<[u8; 16], _>(range), key, value)
+  }
+}
+
+/// Keys and values of any length, as the maps with an arena have them.
+struct CrossbeamBoxed(CrossbeamMap<Box<[u8]>, Box<[u8]>>);
+
+impl Table for CrossbeamBoxed {
+  const NAME: &'static str = "crossbeam_boxed";
+
+  fn new(_entries: usize) -> Self {
+    Self(CrossbeamMap::new())
+  }
+
+  fn insert(&self, key: &[u8], value: &[u8]) {
+    self.0.insert(key.into(), value.into());
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64> {
+    let ent = self.0.get(key)?;
+    Some(digest(ent.key(), ent.value()))
+  }
+
+  fn scan(&self) -> u64 {
+    digest_all!(self.0.iter(), key, value)
+  }
+
+  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
+    let range = (Bound::Included(from), Bound::Excluded(to));
+    digest_all!(self.0.range::<[u8], _>(range), key, value)
+  }
+}
+
+/// Another list with an arena and offsets. It descends from the same list in Go as `skl` does.
+struct ArenaSkiplist(arenaskiplist::SkipList);
+
+impl Table for ArenaSkiplist {
+  const NAME: &'static str = "arenaskiplist";
+
+  fn new(entries: usize) -> Self {
+    let arena = arenaskiplist::Arena::with_capacity(arena_size(entries) as usize);
+    Self(arenaskiplist::SkipList::new(arena))
+  }
+
+  fn insert(&self, key: &[u8], value: &[u8]) {
+    self.0.insert(key, value).unwrap();
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64> {
+    let ent = self.0.get(key)?;
+    Some(digest(ent.key(), ent.value()))
+  }
+
+  fn scan(&self) -> u64 {
+    digest_all!(self.0.iter(), key, value)
+  }
+
+  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
+    digest_all!(self.0.range(from..to), key, value)
+  }
+}
+
+struct Bench<'c> {
+  criterion: &'c mut Criterion,
+  data: &'c Data,
+}
+
+impl Bench<'_> {
+  fn row(
+    &mut self,
+    work: &str,
+    elements: usize,
+    f: impl FnOnce(&mut BenchmarkGroup<'_, WallTime>),
+  ) {
+    let name = format!("{work}/{}/{}", self.data.name, self.data.entries());
+    let mut group = self.criterion.benchmark_group(name);
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(elements as u64));
+    f(&mut group);
+    group.finish();
+  }
+
+  /// One thread fills an empty map.
+  fn insert<T: Table>(&mut self) {
+    let data = self.data;
+    let entries = data.entries();
+    let wanted = data.keys.digest(0..entries);
+    for (work, keys) in [
+      ("insert_random", &data.keys),
+      ("insert_ordered", &data.sorted),
+    ] {
+      self.row(work, entries, |group| {
+        group.bench_function(T::NAME, |b| {
+          b.iter_custom(|iters| {
+            let mut took = Duration::ZERO;
+            for _ in 0..iters {
+              let map = T::new(entries);
+              let start = Instant::now();
+              map.insert_all(black_box(keys), 0..entries);
+              took += start.elapsed();
+              assert_eq!(map.scan(), wanted);
+            }
+            took
+          })
+        });
+      });
+    }
+  }
+
+  fn read<T: Table>(&mut self) {
+    if T::ONLY_WRITES {
+      return;
+    }
+    let data = self.data;
+    let entries = data.entries();
+    let map = T::new(entries);
+    map.insert_all(&data.keys, 0..entries);
+
+    let wanted = data.keys.digest(0..entries);
+    self.row("get_hit", entries, |group| {
+      group.bench_function(T::NAME, |b| {
+        b.iter(|| {
+          let found = black_box(&data.hits)
+            .iter()
+            .map(|key| map.get(key).unwrap())
+            .fold(0, u64::wrapping_add);
+          assert_eq!(found, wanted);
+        })
+      });
+    });
+    self.row("get_miss", entries, |group| {
+      group.bench_function(T::NAME, |b| {
+        b.iter(|| {
+          let mut keys = black_box(&data.misses).iter();
+          assert!(keys.all(|key| map.get(key).is_none()));
+        })
+      });
+    });
+    self.row("scan", entries, |group| {
+      group.bench_function(T::NAME, |b| {
+        b.iter(|| assert_eq!(black_box(&map).scan(), wanted))
+      });
+    });
+
+    let mut rng = SplitMix64::new(0x7363_616e);
+    let scans: Vec<usize> = (0..SCANS)
+      .map(|_| rng.next_usize(entries - SCAN_LEN))
+      .collect();
+    let wanted = scans
+      .iter()
+      .map(|&first| data.sorted.digest(first..first + SCAN_LEN))
+      .fold(0, u64::wrapping_add);
+    self.row("range", SCANS * SCAN_LEN, |group| {
+      group.bench_function(T::NAME, |b| {
+        b.iter(|| {
+          let found = black_box(&scans)
+            .iter()
+            .map(|&first| {
+              let (from, to) = (data.sorted.get(first), data.sorted.get(first + SCAN_LEN));
+              map.range(from, to)
+            })
+            .fold(0, u64::wrapping_add);
+          assert_eq!(found, wanted);
+        })
+      });
+    });
+
+    // Near the front: a scan that does not stop at its end has the longest way to go from there.
+    let (from, to) = (data.sorted.get(5), data.sorted.get(5 + SHORT_LEN));
+    let wanted = data.sorted.digest(5..5 + SHORT_LEN);
+    self.row("range_short", SHORT_LEN, |group| {
+      group.bench_function(T::NAME, |b| {
+        b.iter(|| assert_eq!(map.range(black_box(from), black_box(to)), wanted))
+      });
+    });
+  }
+
+  /// Four threads go on filling the map.
+  fn write_together<T: Table>(&mut self) {
+    let data = self.data;
+    let entries = data.entries();
+    let inserts = WRITERS * THREAD_INSERTS;
+    let wanted = data
+      .keys
+      .digest(0..entries)
+      .wrapping_add(data.more.digest(0..inserts));
+    self.row("write_4_threads", inserts, |group| {
+      group.bench_function(T::NAME, |b| {
+        b.iter_custom(|iters| {
+          let mut took = Duration::ZERO;
+          for _ in 0..iters {
+            let map = T::new(entries + inserts);
+            map.insert_all(&data.keys, 0..entries);
+            took += time_threads(WRITERS, |t| {
+              map.insert_all(
+                black_box(&data.more),
+                t * THREAD_INSERTS..(t + 1) * THREAD_INSERTS,
+              );
+            });
+            assert_eq!(map.scan(), wanted);
+          }
+          took
+        })
+      });
+    });
+  }
+
+  /// One thread goes on filling the map, and three look up what was there before.
+  fn write_and_read<T: Table>(&mut self) {
+    let data = self.data;
+    let entries = data.entries();
+    let work = THREAD_INSERTS + READERS * THREAD_LOOKUPS;
+    self.row("write_1_read_3_threads", work, |group| {
+      group.bench_function(T::NAME, |b| {
+        b.iter_custom(|iters| {
+          let mut took = Duration::ZERO;
+          for _ in 0..iters {
+            let map = T::new(entries + THREAD_INSERTS);
+            map.insert_all(&data.keys, 0..entries);
+            took += time_threads(1 + READERS, |t| {
+              if t == READERS {
+                return map.insert_all(black_box(&data.more), 0..THREAD_INSERTS);
+              }
+              let keys = black_box(&data.hits).iter().cycle();
+              let keys = keys.skip(t * entries / READERS).take(THREAD_LOOKUPS);
+              black_box(keys.fold(0, |sum: u64, key| sum.wrapping_add(map.get(key).unwrap())));
+            });
+          }
+          took
+        })
+      });
+    });
+  }
+}
+
+/// The time from when all threads are ready until the last one is done.
+fn time_threads(threads: usize, run: impl Fn(usize) + Sync) -> Duration {
+  let ready = Barrier::new(threads + 1);
+  let (ready, run) = (&ready, &run);
+  let mut start = Instant::now();
+  thread::scope(|s| {
+    for t in 0..threads {
+      s.spawn(move || {
+        ready.wait();
+        run(t);
+      });
+    }
+    ready.wait();
+    start = Instant::now();
+  });
+  start.elapsed()
+}
+
+fn sizes() -> Vec<usize> {
+  let sizes = std::env::var("SKL_BENCH_ENTRIES").unwrap_or_default();
+  let mut sizes: Vec<usize> = sizes
+    .split_whitespace()
+    .map(|size| {
+      size
+        .parse()
+        .expect("SKL_BENCH_ENTRIES has a list of numbers")
+    })
+    .collect();
+  if sizes.is_empty() {
+    sizes = vec![2_048, 65_536];
+  }
+  assert!(sizes.iter().all(|&size| size >= 1_000), "too few entries");
+  sizes
+}
+
+/// Calls a method of `Bench` for every map that can hold the keys.
+macro_rules! every_table {
+  ($bench:ident.$method:ident) => {
+    every_table!($bench.$method: Skl, SklWriter, SklDynamic, SklVersions);
+    every_table!($bench.$method: CrossbeamArray, CrossbeamBoxed, ArenaSkiplist);
+  };
+  ($bench:ident.$method:ident: $($table:ident),+) => {$(
+    if $table::holds($bench.data.keys.key_len) {
+      $bench.$method::<$table>();
+    }
+  )+};
+}
+
+fn main() {
+  let mut criterion = Criterion::default().configure_from_args();
+  for entries in sizes() {
+    for (name, make) in [
+      ("random16", random16 as MakeKey),
+      ("shared24", shared24 as MakeKey),
+    ] {
+      let data = Data::new(name, make, entries);
+      let mut bench = Bench {
+        criterion: &mut criterion,
+        data: &data,
+      };
+      every_table!(bench.insert);
+      every_table!(bench.read);
+      every_table!(bench.write_together);
+      every_table!(bench.write_and_read);
+    }
+  }
+  criterion.final_summary();
+}

@@ -127,10 +127,15 @@ fn an_equality_that_is_coarser_than_the_order() -> Result<(), Invalid> {
   assert_eq!(both.next(), Some((ADA, 3)));
   assert_eq!(both.next_back(), None);
   drop(both);
-  // Whoever is removed hides nobody.
-  map.remove(ADA);
-  assert_eq!(map.get(person(7, "")), Some(1));
-  assert!(map.range(..)?.eq([(BOB, 1), (CLEO, 2)]));
+  // The first entry speaks for the number, also when it is a removal. Bob stands behind it.
+  map.remove(ADA)?;
+  assert_eq!(map.get(person(7, "")), None);
+  assert_eq!(map.get(person(7, "B")), Some(1));
+  assert!(map.range(..)?.eq([(CLEO, 2)]));
+  assert!(map.range(..)?.rev().eq([(CLEO, 2)]));
+  assert_eq!(map.query(7_u64), None);
+  map.insert(ADA, 4)?;
+  assert!(map.range(..)?.eq([(ADA, 4), (CLEO, 2)]));
   Ok(())
 }
 
@@ -187,21 +192,32 @@ impl Comparator<(&str, Reverse<u64>)> for Newest {
 
 #[test]
 fn a_version_in_the_key() -> Result<(), Invalid> {
+  fn as_of<'m>(map: &'m Map<Versioned, str, By<Newest>>, name: &str, time: u64) -> Option<&'m str> {
+    map.get((name, Reverse(time)))
+  }
+
   let mut map = Map::<Versioned, str, _>::new(By(Newest));
   for (name, time, value) in [
     ("a", 3, "a3"),
     ("ab", 1, "ab1"),
-    ("a", 7, "a7"),
+    ("a", 8, "a8"),
     ("a", 5, "a5"),
   ] {
     map.insert((name, Reverse(time)), value)?;
   }
-  let as_of = |name, time| map.get((name, Reverse(time)));
-  assert_eq!(as_of("a", 6), Some("a5"));
-  assert_eq!(as_of("a", 7), Some("a7"));
-  assert_eq!(as_of("a", 2), None);
-  assert_eq!(as_of("ab", u64::MAX), Some("ab1"));
-  assert!(map.range(..)?.map(|(_, value)| value).eq(["a7", "ab1"]));
+  assert_eq!(as_of(&map, "a", 7), Some("a5"));
+  assert_eq!(as_of(&map, "a", 8), Some("a8"));
+  assert_eq!(as_of(&map, "a", 2), None);
+  assert_eq!(as_of(&map, "ab", u64::MAX), Some("ab1"));
+  assert!(map.range(..)?.map(|(_, value)| value).eq(["a8", "ab1"]));
+
+  // Gone from 6 on, until it is written again. No entry had this time.
+  map.remove(("a", Reverse(6)))?;
+  let found = [5, 6, 7, 8].map(|time| as_of(&map, "a", time));
+  assert_eq!(found, [Some("a5"), None, None, Some("a8")]);
+  map.remove(("a", Reverse(9)))?;
+  assert!(map.range(..)?.map(|(_, value)| value).eq(["ab1"]));
+  assert!(map.range(..)?.rev().map(|(_, value)| value).eq(["ab1"]));
   Ok(())
 }
 
@@ -418,10 +434,9 @@ fn has_value(entry: &Entry<'_>) -> bool {
 fn seen<'l>(entries: &[Entry<'l>], seq: u64) -> Vec<Entry<'l>> {
   let old_enough = |entry: &&Entry<'_>| entry.key().stamp().seq() <= seq;
   let mut there: Vec<Entry<'l>> = entries.iter().filter(old_enough).copied().collect();
-  // The newest of each pair of bytes, if it has a value. Then the first of each first byte.
-  there.dedup_by_key(|entry| entry.key().bytes().to_vec());
-  there.retain(has_value);
+  // The first with each first byte speaks for all of them.
   there.dedup_by_key(|entry| entry.key().bytes()[0]);
+  there.retain(has_value);
   there
 }
 
@@ -464,7 +479,7 @@ fn a_walk_gives_one_entry_for_each_key() {
       let (bytes, stamp) = (entry.key().bytes(), entry.key().stamp());
       bytes < &key[..] || bytes == &key[..] && stamp > Stamp::as_of(seq)
     });
-    let found = list.get(&key, seq);
+    let found = list.get(&key, seq).filter(has_value);
     let first = seen(&all[place..], seq).into_iter().next();
     assert_eq!(
       found,

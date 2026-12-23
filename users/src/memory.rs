@@ -25,6 +25,15 @@ impl Row {
   fn entry(&self) -> Entry<'_> {
     Entry::new(Key::new(&self.key, self.stamp), &self.value)
   }
+
+  /// Whether a reader at `seq` sees this entry. If not, it is as if it were not there.
+  fn is_seen(&self, seq: u64) -> bool {
+    self.stamp.seq() <= seq
+  }
+}
+
+fn is_removal(stamp: Stamp) -> bool {
+  stamp.kind().is_some_and(Kind::is_delete)
 }
 
 /// What a list asks about the bytes of its keys.
@@ -34,7 +43,8 @@ pub trait Keys {
   /// Which of two keys stands first. It says which entries there are, and where they are.
   fn side(&self, a: &[u8], b: &[u8]) -> Ordering;
 
-  /// Whether two keys are the same to one who reads.
+  /// Whether two keys are the same to one who reads. The first entry that a reader can see speaks for
+  /// all that are.
   fn same(&self, a: &[u8], b: &[u8]) -> bool;
 }
 
@@ -71,14 +81,16 @@ impl<O: Keys> List<O> {
     self.rows.partition_point(|row| side(row).is_lt())
   }
 
-  /// Puts an entry into its place, or gives the one that stands there another value.
+  /// Puts an entry into its place, or in place of the one that has this key and number already.
   pub fn insert(&mut self, key: Key<'_>, value: &[u8]) {
-    let place = self.place(key.bytes(), key.stamp());
+    let seq = key.stamp().seq();
+    let place = self.place(key.bytes(), Stamp::as_of(seq));
     let there = self
       .rows
       .get_mut(place)
-      .filter(|row| row.stamp == key.stamp() && self.order.side(&row.key, key.bytes()).is_eq());
+      .filter(|row| row.stamp.seq() == seq && self.order.side(&row.key, key.bytes()).is_eq());
     if let Some(row) = there {
+      row.stamp = key.stamp();
       row.value = value.to_vec();
       return;
     }
@@ -90,25 +102,15 @@ impl<O: Keys> List<O> {
     self.rows.insert(place, row);
   }
 
-  /// Returns what a walk from `key` on gives a reader at `seq` first, if that is the same key.
+  /// Returns the first entry from `key` on that a reader at `seq` sees, if it is the same key. It can be
+  /// a removal, and then the key is gone.
   pub fn get(&self, key: &[u8], seq: u64) -> Option<Entry<'_>> {
-    let rows = &self.rows[self.place(key, Stamp::as_of(seq))..];
-    let same = |row: &&Row| self.order.same(&row.key, key);
-    let mut walk = Walk {
-      order: &self.order,
-      rows: &rows[..rows.iter().take_while(same).count()],
-      seq,
-    };
-    walk.next()
-  }
-
-  /// Takes an entry away, as if it had never been there.
-  fn remove(&mut self, key: Key<'_>) {
-    let place = self.place(key.bytes(), key.stamp());
-    let there = self.rows.get(place);
-    if there.is_some_and(|row| self.order.side(&row.key, key.bytes()).is_eq()) {
-      self.rows.remove(place);
-    }
+    let from = self.place(key, Stamp::as_of(seq));
+    let mut same = self.rows[from..]
+      .iter()
+      .take_while(|row| self.order.same(&row.key, key));
+    // Only an equality that is coarser than the order leads to one that is too new.
+    same.find(|row| row.is_seen(seq)).map(Row::entry)
   }
 
   /// Returns all entries: every version of every key, and the removals too.
@@ -133,10 +135,8 @@ impl<O: Keys> List<O> {
 
 /// A walk over what a reader sees, from both ends.
 ///
-/// First it is a matter of [`side`](Keys::side) what there is: of the entries with an equal key the
-/// newest one that the reader sees, if it is not a removal. Of what there is, the reader gets the first
-/// one of those that are the [`same`](Keys::same). So a removal takes its own key away, and hides no
-/// other one.
+/// Entries that are the [`same`](Keys::same) are one key, and the first of them that the reader sees
+/// speaks for all: it has the value of the key, or it is a removal, and the key is gone.
 ///
 /// The walk gets the entries that it goes along, and no others: if its range begins between two entries
 /// that are the same, the one in front is not there for it.
@@ -154,21 +154,13 @@ impl<'l, O: Keys> Iterator for Walk<'l, O> {
     loop {
       let (first, rest) = self.rows.split_first()?;
       self.rows = rest;
-      if first.stamp.seq() > self.seq {
-        // Too new: as if it were not there.
+      if !first.is_seen(self.seq) {
         continue;
       }
-      // Its older versions are behind it, and what is the same as it.
-      let has_value = !first.stamp.kind().is_some_and(Kind::is_delete);
-      let done = |row: &&Row| {
-        if has_value {
-          self.order.same(&first.key, &row.key)
-        } else {
-          self.order.side(&first.key, &row.key).is_eq()
-        }
-      };
-      self.rows = &rest[rest.iter().take_while(done).count()..];
-      if has_value {
+      // It speaks for those behind it that are the same.
+      let same = |row: &&Row| self.order.same(&first.key, &row.key);
+      self.rows = &rest[rest.iter().take_while(same).count()..];
+      if !is_removal(first.stamp) {
         return Some(first.entry());
       }
     }
@@ -181,12 +173,13 @@ impl<'l, O: Keys> DoubleEndedIterator for Walk<'l, O> {
       let (last, before) = self.rows.split_last()?;
       let same = |row: &&Row| self.order.same(&row.key, &last.key);
       let others = before.iter().rev().take_while(same).count();
-      // From where these begin the way forwards gives the right one, or none.
       let (rest, rows) = self.rows.split_at(before.len() - others);
       self.rows = rest;
-      let mut forwards = Walk { rows, ..*self };
-      if let Some(entry) = forwards.next() {
-        return Some(entry);
+      // The one that speaks for them comes last this way, and one that is too new can stand anywhere
+      // among them.
+      let first = rows.iter().find(|row| row.is_seen(self.seq));
+      if let Some(first) = first.filter(|row| !is_removal(row.stamp)) {
+        return Some(first.entry());
       }
     }
   }
@@ -440,8 +433,10 @@ pub struct Map<K: ?Sized, V: ?Sized, O: Rule<K> = Ascend> {
   of: PhantomData<fn(&V)>,
 }
 
-/// All entries of this map have the same version.
-const SEQ: u64 = 0;
+/// All entries of this map have the same number, so there is one for each key.
+const SEQ: u64 = 1;
+const SET: Stamp = Stamp::new(SEQ, Kind::Set).unwrap();
+const REMOVED: Stamp = Stamp::new(SEQ, Kind::Delete).unwrap();
 
 impl<K: Stored + ?Sized, V: Stored + ?Sized, O: Rule<K>> Map<K, V, O> {
   const ORDER_FITS: () = assert!(
@@ -453,7 +448,7 @@ impl<K: Stored + ?Sized, V: Stored + ?Sized, O: Rule<K>> Map<K, V, O> {
   /// Makes an empty map.
   pub fn new(order: O) -> Self {
     let () = Self::ORDER_FITS;
-    // SAFETY: `insert_with` puts in what `K` has taken, and `asked` looks at all others.
+    // SAFETY: `take_in` has looked at what is put in, and `asked` looks at all others.
     let order = unsafe { order.keys() };
     Self {
       list: List::new(order),
@@ -475,21 +470,24 @@ impl<K: Stored + ?Sized, V: Stored + ?Sized, O: Rule<K>> Map<K, V, O> {
   ) -> Result<(), E> {
     let key = take_in::<K, Invalid>(K::size(&key), |out| K::encode(&key, out))?;
     let value = take_in::<V, E>(size, write)?;
-    self.list.insert(Key::as_of(&key, SEQ), &value);
+    self.list.insert(Key::new(&key, SET), &value);
     Ok(())
   }
 
-  /// Takes a key and its value away. It hides no other key, not even one that is the same to a reader.
-  pub fn remove(&mut self, key: K::View<'_>) {
-    // A key that cannot be written is in no map.
-    let _ = Self::asked(&key, |key| self.list.remove(Key::as_of(key, SEQ)));
+  /// Removes a key: it has no value any more, and neither has what is the same and stands behind it.
+  ///
+  /// If there is no entry with this key, there is one afterwards that says so.
+  pub fn remove(&mut self, key: K::View<'_>) -> Result<(), Invalid> {
+    let key = take_in::<K, Invalid>(K::size(&key), |out| K::encode(&key, out))?;
+    self.list.insert(Key::new(&key, REMOVED), &[]);
+    Ok(())
   }
 
-  /// Returns the value of a key: of the first entry from this key on, if it has the same one.
+  /// Returns the value of a key: of the first entry from this key on, if it is the same one.
   pub fn get(&self, key: K::View<'_>) -> Option<V::View<'_>> {
     // A key that cannot be written is in no map.
     let entry = Self::asked(&key, |key| self.list.get(key, SEQ)).ok()??;
-    Some(Self::read(entry).1)
+    (!is_removal(entry.key().stamp())).then(|| Self::read(entry).1)
   }
 
   /// Returns the entries whose keys are in `range`: of those that are the same the first.
@@ -546,6 +544,7 @@ impl<K: Stored + ?Sized, V: Stored + ?Sized, O: Rule<K>> Map<K, V, O> {
     with_bytes::<K, _>(key, |key| O::check(key).map(|()| f(key)))?
   }
 
+  /// Reads an entry that has a value.
   fn read(entry: Entry<'_>) -> (K::View<'_>, V::View<'_>) {
     // SAFETY: `take_in` has decoded what is in the list.
     unsafe {

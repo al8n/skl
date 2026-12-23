@@ -1,5 +1,8 @@
 //! Tests of the list. Each part has its own.
 
+use core::cell::RefCell;
+use std::boxed::Box;
+
 use rarena_allocator::offset::{Freelist, Options};
 
 use super::{List, Memory};
@@ -8,7 +11,9 @@ mod build;
 mod check;
 mod codes;
 mod memory;
+mod model;
 mod search;
+mod write;
 
 fn arena<M: Memory>(capacity: u32) -> M::Arena {
   Options::new()
@@ -21,4 +26,42 @@ fn arena<M: Memory>(capacity: u32) -> M::Arena {
 
 fn list<O, M: Memory, const VERSIONS: bool>(capacity: u32, order: O) -> List<O, M, VERSIONS> {
   List::new_in(arena::<M>(capacity), order).unwrap()
+}
+
+/// A moment in an insert at which it matters what others do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Moment {
+  /// There is such an entry, its value was read, and the new one is not there yet.
+  Found,
+  /// The place is found, and the entry is written.
+  Placed,
+  /// The entry is linked on the lowest level, and the way back does not lead to it yet.
+  Linked,
+  /// The entry is linked on all levels below this one.
+  Below(usize),
+}
+
+type Action = Box<dyn FnOnce()>;
+
+std::thread_local! {
+  static NEXT: RefCell<Option<(Moment, Action)>> = const { RefCell::new(None) };
+}
+
+/// Does something the next time that an insert of this thread comes to `moment`: what another thread
+/// could do then.
+fn at(moment: Moment, action: impl FnOnce() + 'static) {
+  NEXT.with_borrow_mut(|next| *next = Some((moment, Box::new(action))));
+}
+
+/// Does nothing any more at that moment.
+fn forget() {
+  NEXT.set(None);
+}
+
+/// Is called by every insert, at every moment.
+pub(super) fn meanwhile(moment: Moment) {
+  let action = NEXT.with_borrow_mut(|next| next.take_if(|(when, _)| *when == moment));
+  if let Some((_, action)) = action {
+    action();
+  }
 }

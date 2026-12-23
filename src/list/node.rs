@@ -107,10 +107,13 @@ impl Value {
     self.0 as u32
   }
 
-  /// Of a value that is not [`REMOVED`](Self::REMOVED).
+  /// The number of its bytes. There are none if it is removed.
   #[inline(always)]
-  pub(super) const fn len(self) -> u32 {
-    (self.0 >> 32) as u32
+  pub(super) const fn len(self) -> usize {
+    if self.is_removed() {
+      return 0;
+    }
+    (self.0 >> 32) as usize
   }
 }
 

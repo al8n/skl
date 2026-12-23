@@ -142,10 +142,11 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
   fn check_entry(&self, prev: Node, node: Node, version: u64) -> Result<(), Damage> {
     // SAFETY: `checked` has looked at the node.
     let (value, back) = unsafe { (self.entry(node).value, self.back(node)) };
-    let allocated = self.arena.allocated();
-    if !value.is_removed()
-      && value.len() as usize > allocated.saturating_sub(value.offset() as usize)
-    {
+    let room = self
+      .arena
+      .allocated()
+      .saturating_sub(value.offset() as usize);
+    if value.len() > room {
       return Err(Damage::Bytes { node: node.0 });
     }
     if back.load(Relaxed) != prev.0 {

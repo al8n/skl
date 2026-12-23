@@ -19,6 +19,7 @@ mod memory;
 mod node;
 mod order;
 mod search;
+mod write;
 
 pub use node::Direction;
 pub use order::{Ascend, Descend, Order};
@@ -28,6 +29,7 @@ pub(crate) use memory::{Local, Memory, Shared, Space};
 pub(crate) use node::{Code, MAX_HEIGHT, MAX_KEY};
 pub(crate) use order::{Key, Probe};
 pub(crate) use search::Stand;
+pub(crate) use write::{Existing, Fill, Put, Source};
 
 use memory::{Header, Word, BLOCK, BLOCK_ALIGN, HEAD, TAIL};
 use node::{key_at, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION};
@@ -222,7 +224,7 @@ impl<O, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
     if value.is_removed() {
       return None;
     }
-    Some(self.bytes(value.offset() as usize, value.len() as usize))
+    Some(self.bytes(value.offset() as usize, value.len()))
   }
 
   /// # Safety

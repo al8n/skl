@@ -197,6 +197,10 @@ fn words_keep_what_they_are_given() {
     assert_eq!((shape.key_len(), shape.height()), (len, height));
   }
   let value = Value::new(u32::MAX, u32::MAX - 1);
-  assert_eq!((value.offset(), value.len()), (u32::MAX, u32::MAX - 1));
+  assert_eq!(
+    (value.offset(), value.len()),
+    (u32::MAX, u32::MAX as usize - 1)
+  );
   assert!(!value.is_removed() && Value::REMOVED.is_removed());
+  assert_eq!(Value::REMOVED.len(), 0);
 }

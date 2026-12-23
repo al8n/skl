@@ -1,0 +1,16 @@
+[package]
+name = "keyway"
+description = "What the parts of a storage engine have to agree on: the order of keys, how values become bytes, how a cursor moves, and how damage is found"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["std"]
+std = []
+alloc = []
+
+[lints]
+workspace = true

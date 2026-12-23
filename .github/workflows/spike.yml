@@ -1,0 +1,62 @@
+name: Spike
+
+on:
+  push:
+    branches:
+      - 'spike/keyway'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+jobs:
+  keyway:
+    name: keyway
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install
+        run: |
+          rustup update stable --no-self-update && rustup default stable && rustc -vV
+          rustup component add clippy rustfmt
+          rustup target add thumbv6m-none-eabi
+
+      - name: Build without std
+        run: |
+          export RUSTFLAGS="-D warnings"
+          cargo build -p keyway --no-default-features --target thumbv6m-none-eabi
+          cargo build -p keyway --no-default-features --features alloc --target thumbv6m-none-eabi
+          cargo build -p keyway --no-default-features
+          cargo build -p keyway --no-default-features --features alloc
+          cargo build -p keyway --features alloc
+
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace
+
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets
+
+      - name: Docs
+        if: ${{ !cancelled() }}
+        run: RUSTDOCFLAGS="-D warnings" cargo doc -p keyway --no-deps
+
+      - name: Miri
+        if: ${{ !cancelled() }}
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src
+          cargo +nightly miri test --workspace --tests -- --skip keeps_its_place --skip serves_many --skip keep_the_contract --skip orders_of_the_crate

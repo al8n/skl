@@ -181,12 +181,17 @@ impl Code {
     Self(!summary)
   }
 
+  /// How many columns the two keys have in common that this is the code of.
+  #[inline(always)]
+  pub(super) const fn shared(self) -> u32 {
+    self.0 >> 24
+  }
+
   /// How many columns two keys have in common that have this code relative to the same key.
   #[inline(always)]
   pub(super) const fn columns(self) -> u32 {
-    let shared = self.0 >> 24;
-    if shared < MOST {
-      shared + 1
+    if self.shared() < MOST {
+      self.shared() + 1
     } else {
       MOST
     }

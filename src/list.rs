@@ -19,6 +19,7 @@ mod memory;
 mod node;
 mod order;
 mod search;
+mod walk;
 mod write;
 
 pub use node::Direction;
@@ -29,6 +30,7 @@ pub(crate) use memory::{Local, Memory, Shared, Space};
 pub(crate) use node::{Code, MAX_HEIGHT, MAX_KEY};
 pub(crate) use order::{Key, Probe};
 pub(crate) use search::Stand;
+pub(crate) use walk::{Edge, Walk};
 pub(crate) use write::{Existing, Fill, Put, Source};
 
 use memory::{Header, Word, BLOCK, BLOCK_ALIGN, HEAD, TAIL};

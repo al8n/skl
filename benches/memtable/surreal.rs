@@ -84,6 +84,17 @@ impl Table for Ferntree {
   }
 }
 
+/// Dropping a `Tree` frees none of its nodes and nothing that they hold: its child pointers are
+/// `crossbeam_epoch::Atomic`, which frees nothing. `clear` frees the root alone. Taking the entries
+/// out first gives the other nodes back, as they merge.
+impl Drop for Ferntree {
+  fn drop(&mut self) {
+    while self.0.pop_first().is_some() {}
+    self.0.clear();
+    crossbeam_epoch::pin().flush();
+  }
+}
+
 /// An adaptive radix tree in an arena, which by the crate's own figures is the fastest of its maps.
 /// Keys and values are `Vec`s, as in its example of a memtable, so an insert allocates for each and
 /// copies it. The arena holds the nodes of the tree and the two `Vec`s, not their bytes.

@@ -1,0 +1,226 @@
+name: Ecosystem
+
+on:
+  push:
+    branches:
+      - 'spike/ecosystem'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+  PYTHONDONTWRITEBYTECODE: 1
+  # Every map but ferntree, which is measured last and by itself.
+  MAPS: >-
+    skl skl_writer skl_list skl_list_mvcc skl_list_writer crossbeam_array crossbeam_boxed
+    arenaskiplist arenaskiplist_inserter artmap artmap_mvcc artmap_inserter vart scc_treeindex
+    masstree concurrent_map btreemap_rwlock arctic iradix_unsync iradix_sync iradix_sync_64
+  # The rows that one thread does, and those of the memtable.
+  ONE_THREAD: '^(insert_random|insert_ordered|get_hit|get_miss|scan|scan_back|range|range_short|memtable_[a-z0-9_]+)/'
+
+jobs:
+  numbers:
+    name: numbers (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: x86_64
+          - os: ubuntu-24.04-arm
+            label: aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          rustup update stable --no-self-update && rustup default stable && rustc -vV
+          lscpu | tee "$RUNNER_TEMP/out/lscpu.txt"
+          free -m | tee -a "$RUNNER_TEMP/out/lscpu.txt"
+
+      - name: Build
+        run: |
+          cargo bench --bench memtable --no-run 2>&1 | tee "$RUNNER_TEMP/out/build.txt"
+          cargo tree -e normal,dev --prefix none -f '{p} | {l}' | sort -u > "$RUNNER_TEMP/out/licences.txt"
+          echo "Licences that are neither MIT nor Apache-2.0:"
+          grep -vE 'MIT|Apache' "$RUNNER_TEMP/out/licences.txt" || true
+
+      - name: Run every row of each map once
+        timeout-minutes: 40
+        run: |
+          : > "$RUNNER_TEMP/out/passed.txt"
+          status=0
+          for map in $MAPS ferntree; do
+            echo "== $map"
+            if SKL_BENCH_MAPS="$map" prlimit --as=12884901888 cargo bench --bench memtable -- --test 2>&1 |
+              tee "$RUNNER_TEMP/out/test-$map.txt"; then
+              echo "$map" >> "$RUNNER_TEMP/out/passed.txt"
+            else
+              echo "$map failed its checks" | tee -a "$RUNNER_TEMP/out/failed.txt"
+              status=1
+            fi
+          done
+          exit "$status"
+
+      - name: Measure 65,536 entries
+        if: ${{ !cancelled() }}
+        timeout-minutes: 80
+        run: |
+          maps=$(grep -vx ferntree "$RUNNER_TEMP/out/passed.txt" | tr '\n' ' ')
+          bash spike/measure.sh 65536 "$maps" --warm-up-time 1 --measurement-time 2
+
+      - name: Table
+        if: ${{ !cancelled() }}
+        run: python3 -I spike/table.py target/criterion "$RUNNER_TEMP/out" > /dev/null
+
+      - name: Upload 65,536 entries
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ecosystem-1-65536-${{ matrix.label }}
+          path: ${{ runner.temp }}/out
+
+      - name: Measure 1,048,576 entries, the rows with one thread and the memtable
+        if: ${{ !cancelled() }}
+        timeout-minutes: 100
+        run: |
+          maps=$(grep -vx ferntree "$RUNNER_TEMP/out/passed.txt" | tr '\n' ' ')
+          bash spike/measure.sh 1048576 "$maps" --quick "$ONE_THREAD"
+
+      - name: Table
+        if: ${{ !cancelled() }}
+        run: python3 -I spike/table.py target/criterion "$RUNNER_TEMP/out" > /dev/null
+
+      - name: Upload 1,048,576 entries
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ecosystem-2-1048576-${{ matrix.label }}
+          path: ${{ runner.temp }}/out
+
+      - name: Measure 2,048 entries
+        if: ${{ !cancelled() }}
+        timeout-minutes: 80
+        run: |
+          maps=$(grep -vx ferntree "$RUNNER_TEMP/out/passed.txt" | tr '\n' ' ')
+          bash spike/measure.sh 2048 "$maps" --warm-up-time 1 --measurement-time 2
+
+      - name: Table
+        if: ${{ !cancelled() }}
+        run: python3 -I spike/table.py target/criterion "$RUNNER_TEMP/out" > /dev/null
+
+      - name: Upload 2,048 entries
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ecosystem-3-2048-${{ matrix.label }}
+          path: ${{ runner.temp }}/out
+
+      - name: Pages under skl's map
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: |
+          {
+            echo "transparent_hugepage: $(cat /sys/kernel/mm/transparent_hugepage/enabled)"
+            echo "ulimit -l: $(ulimit -l)"
+            sudo sysctl vm.nr_hugepages=512
+            grep -i huge /proc/meminfo
+          } 2>&1 | tee "$RUNNER_TEMP/out/pages.txt"
+          before=$(awk '/^HugePages_Free:/ { print $2 }' /proc/meminfo)
+          SKL_BENCH_MAPS=pages SKL_BENCH_ENTRIES='65536 1048576' prlimit --as=12884901888 \
+            cargo bench --features memmap --bench memtable -- \
+            --noplot --warm-up-time 1 --measurement-time 2 2>&1 | tee -a "$RUNNER_TEMP/out/pages.txt"
+          after=$(awk '/^HugePages_Free:/ { print $2 }' /proc/meminfo)
+          grep -i huge /proc/meminfo | tee -a "$RUNNER_TEMP/out/pages.txt"
+          echo "HugePages_Free before $before, after $after" | tee -a "$RUNNER_TEMP/out/pages.txt"
+          sudo sysctl vm.nr_hugepages=0
+          [ "$before" = "$after" ]
+
+      - name: Table
+        if: ${{ !cancelled() }}
+        run: python3 -I spike/table.py target/criterion "$RUNNER_TEMP/out" > /dev/null
+
+      - name: Upload the pages
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ecosystem-4-pages-${{ matrix.label }}
+          path: ${{ runner.temp }}/out
+
+      # Both runs that had ferntree among other maps ended in its inserts of 65,536 entries, so it
+      # is measured after everything else has been uploaded.
+      - name: Measure ferntree at 65,536 entries
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          if grep -qx ferntree "$RUNNER_TEMP/out/passed.txt"; then
+            bash spike/measure.sh 65536 ferntree --warm-up-time 1 --measurement-time 2
+          fi
+
+      - name: Table
+        if: ${{ !cancelled() }}
+        run: python3 -I spike/table.py target/criterion "$RUNNER_TEMP/out" > /dev/null
+
+      - name: Upload ferntree at 65,536 entries
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ecosystem-5-ferntree-${{ matrix.label }}
+          path: ${{ runner.temp }}/out
+
+      - name: Measure ferntree at 1,048,576 and 2,048 entries
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: |
+          if grep -qx ferntree "$RUNNER_TEMP/out/passed.txt"; then
+            status=0
+            bash spike/measure.sh 1048576 ferntree --quick "$ONE_THREAD" || status=1
+            bash spike/measure.sh 2048 ferntree --warm-up-time 1 --measurement-time 2 || status=1
+            exit "$status"
+          fi
+
+      - name: Table of everything
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I spike/table.py target/criterion "$RUNNER_TEMP/out"
+          head -c 900000 "$RUNNER_TEMP/out/table.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload everything
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ecosystem-all-${{ matrix.label }}
+          path: ${{ runner.temp }}/out
+
+      - name: Warnings in the benchmark and the list's lints
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_TARGET_DIR: target/check
+        run: |
+          status=0
+          RUSTFLAGS=-Dwarnings cargo check --all-features --bench memtable || status=1
+          RUSTFLAGS=-Dwarnings cargo check --bench memtable || status=1
+          cargo clippy --all-features --bench memtable 2>&1 | tee "$RUNNER_TEMP/out/clippy.txt" || status=1
+          exit "$status"
+
+      - name: The benchmark without the maps of 64-bit machines
+        if: ${{ !cancelled() && matrix.label == 'x86_64' }}
+        env:
+          CARGO_TARGET_DIR: target/check
+          RUSTFLAGS: -Dwarnings
+        run: |
+          rustup target add i686-unknown-linux-gnu
+          cargo check --all-features --bench memtable --target i686-unknown-linux-gnu

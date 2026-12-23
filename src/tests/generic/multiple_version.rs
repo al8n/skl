@@ -850,6 +850,123 @@ where
     test_generic_sync_multiple_version_concurrent_with_pessimistic_freelist
   )
 ))]
+pub(crate) fn concurrent_rw_range_stress<M>(l: M)
+where
+  M: Map<[u8], [u8]> + Clone + Send + 'static,
+  <M::Allocator as Sealed>::Node: WithVersion,
+{
+  use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Barrier,
+  };
+
+  #[cfg(not(miri))]
+  const PER_WRITER: usize = 64;
+  #[cfg(miri)]
+  const PER_WRITER: usize = 12;
+
+  const WRITERS: usize = 2;
+  const READERS: usize = 2;
+  const TOTAL_KEYS: usize = WRITERS * PER_WRITER;
+  const MAX_VER: u64 = 2;
+
+  let barrier = Arc::new(Barrier::new(WRITERS + READERS));
+  let done = Arc::new(AtomicBool::new(false));
+  let mut writers = std::vec::Vec::with_capacity(WRITERS);
+  let mut readers = std::vec::Vec::with_capacity(READERS);
+
+  for w in 0..WRITERS {
+    let map = l.clone();
+    let b = Arc::clone(&barrier);
+    writers.push(std::thread::spawn(move || {
+      b.wait();
+      for ver in 1..=MAX_VER {
+        for i in 0..PER_WRITER {
+          let idx = w * PER_WRITER + i;
+          let k = key(idx);
+          let v = new_value(idx + ver as usize * 1000);
+          map.insert(ver, k.as_slice(), v.as_slice()).unwrap();
+        }
+      }
+    }));
+  }
+
+  for r in 0..READERS {
+    let map = l.clone();
+    let b = Arc::clone(&barrier);
+    let d = Arc::clone(&done);
+    readers.push(std::thread::spawn(move || {
+      b.wait();
+      let mut pass = 0usize;
+      while !d.load(Ordering::Acquire) || pass == 0 {
+        let idx = (pass * 7 + r) % TOTAL_KEYS;
+        let k = key(idx);
+        if let Some(ent) = map.get(MAX_VER, k.as_slice()) {
+          let ver = ent.version();
+          assert!(ver == 1 || ver == MAX_VER);
+          assert_eq!(ent.value(), new_value(idx + ver as usize * 1000).as_slice());
+        }
+
+        let mut prev_fwd: Option<std::vec::Vec<u8>> = None;
+        for ent in map.iter(MAX_VER) {
+          let raw = ent.raw_key();
+          if let Some(prev) = &prev_fwd {
+            assert!(prev.as_slice() < raw);
+          }
+          prev_fwd = Some(raw.to_vec());
+        }
+
+        let mut prev_rev: Option<std::vec::Vec<u8>> = None;
+        for ent in map.iter(MAX_VER).rev() {
+          let raw = ent.raw_key();
+          if let Some(prev) = &prev_rev {
+            assert!(prev.as_slice() > raw);
+          }
+          prev_rev = Some(raw.to_vec());
+        }
+
+        pass += 1;
+        #[cfg(miri)]
+        if pass >= 4 {
+          break;
+        }
+      }
+    }));
+  }
+
+  for h in writers {
+    h.join().unwrap();
+  }
+  done.store(true, Ordering::Release);
+  for h in readers {
+    h.join().unwrap();
+  }
+
+  assert_eq!(l.len(), TOTAL_KEYS * MAX_VER as usize);
+  assert_eq!(l.maximum_version(), MAX_VER);
+  assert_eq!(l.iter(MAX_VER).count(), TOTAL_KEYS);
+  assert_eq!(l.iter(MAX_VER).rev().count(), TOTAL_KEYS);
+  for i in 0..TOTAL_KEYS {
+    let k = key(i);
+    let ent = l.get(MAX_VER, k.as_slice()).unwrap();
+    assert_eq!(ent.version(), MAX_VER);
+    assert_eq!(
+      ent.value(),
+      new_value(i + MAX_VER as usize * 1000).as_slice()
+    );
+  }
+}
+
+#[cfg(all(
+  feature = "std",
+  any(
+    all(test, not(miri)),
+    all_skl_tests,
+    test_generic_sync_multiple_version_concurrent,
+    test_generic_sync_multiple_version_concurrent_with_optimistic_freelist,
+    test_generic_sync_multiple_version_concurrent_with_pessimistic_freelist
+  )
+))]
 pub(crate) fn concurrent_basic2<M>(l: M)
 where
   M: Map<[u8], [u8]> + Clone + Send + 'static,
@@ -1698,8 +1815,6 @@ where
   use crate::generic::Builder;
 
   unsafe {
-    use rand::seq::SliceRandom;
-
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join(::std::format!("{prefix}_reopen2_skipmap"));
     {
@@ -1711,7 +1826,7 @@ where
         .map_mut::<M, _>(&p)
         .unwrap();
       let mut data = (0..1000).collect::<::std::vec::Vec<usize>>();
-      data.shuffle(&mut rand::rng());
+      shuffle(&mut data, 0x4444_0001);
       for i in &data {
         let i = *i;
         l.get_or_insert(i as u64, key(i).as_slice(), new_value(i).as_slice())
@@ -1738,7 +1853,7 @@ where
       .unwrap();
     assert_eq!(1000, l.len());
     let mut data = (0..1000).collect::<::std::vec::Vec<usize>>();
-    data.shuffle(&mut rand::rng());
+    shuffle(&mut data, 0x4444_0002);
     for i in data {
       let k = key(i);
       let ent = l.get(i as u64, k.as_slice()).unwrap();
@@ -2347,6 +2462,8 @@ macro_rules! __generic_multiple_version_map_tests {
       concurrent_one_key,
       #[cfg(feature = "std")]
       concurrent_one_key2,
+      #[cfg(feature = "std")]
+      concurrent_rw_range_stress,
     });
 
     #[test]
@@ -2356,22 +2473,6 @@ macro_rules! __generic_multiple_version_map_tests {
     fn reopen4() {
       $crate::tests::generic::multiple_version::reopen_mmap4::<$ty>($prefix);
     }
-
-    // #[cfg(not(miri))]
-    // mod high_compression {
-    //   use super::*;
-
-    //   __unit_tests!($crate::tests::multiple_version |$prefix, $ty, $crate::tests::TEST_HIGH_COMPRESSION_OPTIONS| {
-    //     #[cfg(feature = "std")]
-    //     concurrent_basic,
-    //     #[cfg(feature = "std")]
-    //     concurrent_basic2,
-    //     #[cfg(feature = "std")]
-    //     concurrent_one_key,
-    //     #[cfg(feature = "std")]
-    //     concurrent_one_key2,
-    //   });
-    // }
 
     $crate::__unit_tests!($crate::tests::generic::multiple_version |$prefix, $ty, $crate::tests::generic::BIG_TEST_OPTIONS| {
       #[cfg(all(feature = "std", not(miri)))]

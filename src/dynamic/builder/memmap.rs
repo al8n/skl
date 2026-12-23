@@ -46,13 +46,15 @@ impl<C: BytesComparator> Builder<C> {
   {
     let node_align =
       mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Node>();
+    let meta_align =
+      mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Meta>();
+    let max_align = node_align.max(meta_align);
     let Builder { options, cmp } = self;
 
     options
       .to_arena_options()
-      .with_maximum_alignment(node_align)
+      .with_maximum_alignment(max_align)
       .map_anon::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator>()
-      .map_err(Into::into)
       .and_then(|arena| T::construct(arena, options, false, cmp).map_err(invalid_data))
   }
 
@@ -104,6 +106,9 @@ impl<C: BytesComparator> Builder<C> {
 
     let node_align =
       mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Node>();
+    let meta_align =
+      mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Meta>();
+    let max_align = node_align.max(meta_align);
 
     let Self { options, cmp } = self;
     let magic_version = options.magic_version();
@@ -118,9 +123,13 @@ impl<C: BytesComparator> Builder<C> {
       .with_write(false)
       .with_truncate(false)
       .with_append(false)
-      .with_maximum_alignment(node_align)
+      .with_maximum_alignment(max_align)
       .map_with_path_builder::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator, _, _>(path_builder)
       .and_then(|arena| {
+        if rarena_allocator::Allocator::magic_version(&arena) != CURRENT_VERSION {
+          return Err(Either::Right(bad_version()));
+        }
+
         T::construct(arena, options, true, cmp)
           .map_err(invalid_data)
           .and_then(|map| {
@@ -133,8 +142,6 @@ impl<C: BytesComparator> Builder<C> {
 
             if Arena::magic_version(&map) != magic_version {
               Err(bad_magic_version())
-            } else if map.as_ref().version() != CURRENT_VERSION {
-              Err(bad_version())
             } else {
               Ok(map)
             }
@@ -190,6 +197,9 @@ impl<C: BytesComparator> Builder<C> {
 
     let node_align =
       mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Node>();
+    let meta_align =
+      mem::align_of::<<<T::Constructable as Constructable>::Allocator as Sealed>::Meta>();
+    let max_align = node_align.max(meta_align);
     let Self { options, cmp } = self;
     let magic_version = options.magic_version();
     let path = path_builder().map_err(Either::Left)?;
@@ -198,11 +208,15 @@ impl<C: BytesComparator> Builder<C> {
     #[allow(clippy::bind_instead_of_map)]
     options
       .to_arena_options()
-      .with_maximum_alignment(node_align)
+      .with_maximum_alignment(max_align)
       .with_unify(true)
       .map_mut::<<<T::Constructable as Constructable>::Allocator as Sealed>::Allocator, _>(path)
       .map_err(Either::Right)
       .and_then(|arena| {
+        if rarena_allocator::Allocator::magic_version(&arena) != CURRENT_VERSION {
+          return Err(Either::Right(bad_version()));
+        }
+
         T::construct(arena, options, exist, cmp)
           .map_err(invalid_data)
           .and_then(|map| {
@@ -216,8 +230,6 @@ impl<C: BytesComparator> Builder<C> {
 
             if Arena::magic_version(&map) != magic_version {
               Err(bad_magic_version())
-            } else if map.as_ref().version() != CURRENT_VERSION {
-              Err(bad_version())
             } else {
               Ok(map)
             }

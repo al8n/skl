@@ -4,7 +4,7 @@ use rarena_allocator::Options as ArenaOptions;
 use crate::types::{Height, KeySize};
 
 /// The memory format version.
-pub(crate) const CURRENT_VERSION: u16 = 0;
+pub(crate) const CURRENT_VERSION: u16 = 1;
 
 #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
@@ -18,12 +18,8 @@ pub enum CompressionPolicy {
   /// Do not apply any compression policy.
   #[default]
   None = 0,
-  /// Fast compression policy, which only checks if the key is a prefix of the next key.
+  /// Reuse an existing node's key bytes on exact-equal MVCC key matches without scanning.
   Fast = 1,
-  /// High compression policy, which checks if the key is a subslice of the next key.
-  #[cfg(feature = "experimental")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "experimental")))]
-  High = 2,
 }
 
 /// Options for [`Arena`](crate::traits::Arena).
@@ -194,7 +190,7 @@ impl Options {
 
   /// Set the compression policy of the key in [`Arena`](crate::traits::Arena).
   ///
-  /// The default value is [`CompressionPolicy::Fast`].
+  /// The default value is [`CompressionPolicy::None`].
   ///
   /// ## Example
   ///
@@ -480,7 +476,7 @@ impl Options {
 
   /// Get the compression policy of the keys in [`Arena`](crate::traits::Arena).
   ///
-  /// The default value is [`CompressionPolicy::Fast`].
+  /// The default value is [`CompressionPolicy::None`].
   ///
   /// ## Example
   ///
@@ -618,7 +614,7 @@ macro_rules! __builder_opts {
 
     /// Set the compression policy of the key in [`Arena`](crate::traits::Arena).
     ///
-    /// The default value is [`CompressionPolicy::Fast`].
+    /// The default value is [`CompressionPolicy::None`].
     ///
     /// ## Example
     ///
@@ -904,7 +900,7 @@ macro_rules! __builder_opts {
 
     /// Get the compression policy of the keys in [`Arena`](crate::traits::Arena).
     ///
-    /// The default value is [`CompressionPolicy::Fast`].
+    /// The default value is [`CompressionPolicy::None`].
     ///
     /// ## Example
     ///

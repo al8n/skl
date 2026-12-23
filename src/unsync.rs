@@ -2,7 +2,7 @@ pub use rarena_allocator::unsync::Arena;
 
 use core::{cell::UnsafeCell, ptr::NonNull};
 
-use crate::internal::Flags;
+use crate::internal::{CachePadded, Flags};
 
 use super::{
   allocator::{Link as ContainerLink, *},
@@ -13,85 +13,102 @@ use super::{
 /// The reference counter type used in the unsync `SkipMap`.
 pub type RefCounter = std::rc::Rc<core::cell::Cell<usize>>;
 
-/// Versioned header of the skipmap.
 #[derive(Debug)]
 #[repr(C)]
-pub struct VersionedMeta {
-  /// The maximum MVCC version of the skiplist.
-  maximum_version: UnsafeCell<u64>,
+struct VersionedMetaRead {
   /// The minimum MVCC version of the skiplist.
   minimum_version: UnsafeCell<u64>,
-  len: UnsafeCell<u32>,
   magic_version: u16,
   /// Current height. 1 <= height <= 31.
   height: UnsafeCell<u8>,
   flags: Flags,
 }
 
+#[derive(Debug)]
+#[repr(C)]
+struct VersionedMetaWrite {
+  /// The maximum MVCC version of the skiplist.
+  maximum_version: UnsafeCell<u64>,
+  len: UnsafeCell<u32>,
+}
+
+/// Versioned header of the skipmap.
+#[derive(Debug)]
+#[repr(C)]
+pub struct VersionedMeta {
+  // Mirrors `sync::VersionedMeta` layout so file-backed arenas remain interchangeable.
+  read: CachePadded<VersionedMetaRead>,
+  write: CachePadded<VersionedMetaWrite>,
+}
+
 impl crate::allocator::Meta for VersionedMeta {
   #[inline]
   fn new(version: u16) -> Self {
     Self {
-      maximum_version: UnsafeCell::new(0),
-      minimum_version: UnsafeCell::new(0),
-      magic_version: version,
-      height: UnsafeCell::new(1),
-      len: UnsafeCell::new(0),
-      flags: Flags::MULTIPLE_VERSION,
+      read: CachePadded::new(VersionedMetaRead {
+        minimum_version: UnsafeCell::new(0),
+        magic_version: version,
+        height: UnsafeCell::new(1),
+        flags: Flags::MULTIPLE_VERSION,
+      }),
+      write: CachePadded::new(VersionedMetaWrite {
+        maximum_version: UnsafeCell::new(0),
+        len: UnsafeCell::new(0),
+      }),
     }
   }
 
   #[inline]
   fn magic_version(&self) -> u16 {
-    self.magic_version
+    self.read.magic_version
   }
 
   #[inline]
   fn maximum_version(&self) -> u64 {
-    unsafe { *self.maximum_version.get() }
+    unsafe { *self.write.maximum_version.get() }
   }
 
   #[inline]
   fn minimum_version(&self) -> u64 {
-    unsafe { *self.minimum_version.get() }
+    unsafe { *self.read.minimum_version.get() }
   }
 
   #[inline]
   fn height(&self) -> u8 {
-    unsafe { *self.height.get() }
+    unsafe { *self.read.height.get() }
   }
 
   #[inline]
   fn flags(&self) -> Flags {
-    self.flags
+    self.read.flags
   }
 
   #[inline]
   fn len(&self) -> u32 {
-    unsafe { *self.len.get() }
+    unsafe { *self.write.len.get() }
   }
 
   #[inline]
   fn increase_len(&self) {
     unsafe {
-      *self.len.get() += 1;
+      *self.write.len.get() += 1;
     }
   }
 
   fn update_maximum_version(&self, version: Version) {
     unsafe {
-      let current = *self.maximum_version.get();
+      let current = *self.write.maximum_version.get();
       if version > current {
-        *self.maximum_version.get() = version;
+        *self.write.maximum_version.get() = version;
       }
     }
   }
 
   fn update_minimum_version(&self, version: Version) {
     unsafe {
-      let current = *self.minimum_version.get();
+      let current = *self.read.minimum_version.get();
       if version < current {
-        *self.minimum_version.get() = version;
+        *self.read.minimum_version.get() = version;
       }
     }
   }
@@ -105,7 +122,7 @@ impl crate::allocator::Meta for VersionedMeta {
     _: Ordering,
   ) -> Result<u8, u8> {
     unsafe {
-      let height = self.height.get();
+      let height = self.read.height.get();
       assert_eq!(
         current, *height,
         "current height is not equal to the actual height in unsync version `VersionedMeta`"
@@ -116,31 +133,40 @@ impl crate::allocator::Meta for VersionedMeta {
   }
 }
 
-/// Meta of the skipmap.
 #[derive(Debug)]
 #[repr(C)]
-pub struct Meta {
-  len: UnsafeCell<u32>,
+struct MetaRead {
   magic_version: u16,
   /// Current height. 1 <= height <= 31.
   height: UnsafeCell<u8>,
   flags: Flags,
 }
 
+/// Meta of the skipmap.
+#[derive(Debug)]
+#[repr(C)]
+pub struct Meta {
+  // Mirrors `sync::Meta` layout so file-backed arenas remain interchangeable.
+  read: CachePadded<MetaRead>,
+  len: CachePadded<UnsafeCell<u32>>,
+}
+
 impl crate::allocator::Meta for Meta {
   #[inline]
   fn new(version: u16) -> Self {
     Self {
-      magic_version: version,
-      height: UnsafeCell::new(1),
-      len: UnsafeCell::new(0),
-      flags: Flags::empty(),
+      read: CachePadded::new(MetaRead {
+        magic_version: version,
+        height: UnsafeCell::new(1),
+        flags: Flags::empty(),
+      }),
+      len: CachePadded::new(UnsafeCell::new(0)),
     }
   }
 
   #[inline]
   fn magic_version(&self) -> u16 {
-    self.magic_version
+    self.read.magic_version
   }
 
   #[inline]
@@ -155,12 +181,12 @@ impl crate::allocator::Meta for Meta {
 
   #[inline]
   fn height(&self) -> u8 {
-    unsafe { *self.height.get() }
+    unsafe { *self.read.height.get() }
   }
 
   #[inline]
   fn flags(&self) -> Flags {
-    self.flags
+    self.read.flags
   }
 
   #[inline]
@@ -188,7 +214,7 @@ impl crate::allocator::Meta for Meta {
     _: Ordering,
   ) -> Result<u8, u8> {
     unsafe {
-      let height = self.height.get();
+      let height = self.read.height.get();
       assert_eq!(
         current, *height,
         "current height is not equal to the actual height in unsync version `Meta`"

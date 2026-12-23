@@ -271,14 +271,16 @@ where
     };
 
     // Try to increase self.height via CAS.
+    // Head/tail towers are pre-allocated to `max_height` before the list is shared;
+    // Release pairs with Acquire loads in `meta.height()` and failure only retries with the scalar.
     let meta = self.meta();
     let mut list_height = meta.height();
     while height as u8 > list_height {
       match meta.compare_exchange_height_weak(
         list_height,
         height as u8,
-        Ordering::SeqCst,
-        Ordering::Acquire,
+        Ordering::Release,
+        Ordering::Relaxed,
       ) {
         // Successfully increased skiplist.height.
         Ok(_) => break,
@@ -760,90 +762,49 @@ where
 
       // offset is not zero, so we can safely dereference the next node ptr.
       let next_key = next.get_key(&self.arena);
-
       let cmp = Key::<'a, '_, K, A>::compare(&self.cmp, key, Either::Left(next_key));
 
-      let mut found_key = None;
-
       match cmp {
-        cmp::Ordering::Equal => {
-          found_key = Some(Pointer {
-            offset: next.key_offset(),
-            size: next.key_size(),
-            height: Some(next.height()),
-          });
-        }
-        cmp::Ordering::Greater | cmp::Ordering::Less if found_key.is_none() => {
-          found_key = self.try_get_pointer(&next, next_key, key);
-        }
-        _ => {}
-      }
-
-      match cmp.then_with(|| next.version().cmp(&version)) {
-        // We are done for this level, since prev.key < key < next.key.
+        // Keep moving right on this level.
+        cmp::Ordering::Greater => prev = next,
+        // Done for this level, since prev.key < key < next.key.
         cmp::Ordering::Less => {
           return FindResult {
             splice: Splice { prev, next },
             found: false,
-            found_key: found_key.and_then(|p| {
-              if matches!(
-                self.arena.options().compression_policy(),
-                CompressionPolicy::None
-              ) {
-                None
-              } else {
-                Some(p)
-              }
-            }),
+            found_key: None,
             curr: None,
           };
         }
-        // Keep moving right on this level.
-        cmp::Ordering::Greater => prev = next,
-        cmp::Ordering::Equal => {
-          return FindResult {
-            splice: Splice { prev, next },
-            found: true,
-            found_key,
-            curr: Some(next),
-          };
-        }
+        cmp::Ordering::Equal => match next.version().cmp(&version) {
+          cmp::Ordering::Greater => prev = next,
+          cmp::Ordering::Less => {
+            let found_key = if matches!(
+              self.arena.options().compression_policy(),
+              CompressionPolicy::None
+            ) {
+              None
+            } else {
+              Some(Pointer::new(next.key_offset(), next.key_size()))
+            };
+            return FindResult {
+              splice: Splice { prev, next },
+              found: false,
+              found_key,
+              curr: None,
+            };
+          }
+          cmp::Ordering::Equal => {
+            return FindResult {
+              splice: Splice { prev, next },
+              found: true,
+              found_key: Some(Pointer::new(next.key_offset(), next.key_size())),
+              curr: Some(next),
+            };
+          }
+        },
       }
     }
-  }
-
-  fn try_get_pointer<'a, 'b: 'a>(
-    &'a self,
-    next_node: &<A::Node as Node>::Pointer,
-    next_key: &[u8],
-    key: Among<&'a [u8], &'b [u8], &'b K>,
-  ) -> Option<Pointer> {
-    if let Among::Left(key) | Among::Middle(key) = key {
-      match self.arena.options().compression_policy() {
-        CompressionPolicy::None => return None,
-        CompressionPolicy::Fast => {
-          if next_key.starts_with(key) {
-            return Some(Pointer {
-              offset: next_node.key_offset(),
-              size: key.len() as u32,
-              height: Some(next_node.height()),
-            });
-          }
-        }
-        #[cfg(feature = "experimental")]
-        CompressionPolicy::High => {
-          if let Some(idx) = memchr::memmem::find(next_key, key) {
-            return Some(Pointer {
-              offset: next_node.key_offset() + idx as u32,
-              size: key.len() as u32,
-              height: Some(next_node.height()),
-            });
-          }
-        }
-      }
-    }
-
-    None
   }
 
   /// ## Safety
@@ -986,11 +947,9 @@ where
     // We always insert from the base level and up. After you add a node in base
     // level, we cannot create a node in the level above because it would have
     // discovered the node in the base level.
-    let mut invalid_data_splice = false;
-
-    for i in 0..(height as usize) {
-      let mut prev = ins.spl[i].prev;
-      let mut next = ins.spl[i].next;
+    for (i, spl) in ins.spl.iter().enumerate().take(height as usize) {
+      let mut prev = spl.prev;
+      let mut next = spl.next;
 
       if prev.is_null() {
         // New node increased the height of the skiplist, so assume that the
@@ -1036,27 +995,29 @@ where
             // the "publication safety" pattern.
             let prev_next_offset = prev.next_offset(&self.arena, i);
             if prev_next_offset == next_offset {
-              // Ok, case #1 is true, so help the other thread along by
-              // updating the next node's prev link.
-
+              // Case #1 holds: help update `next.prev_offset` to `prev_offset`.
+              // Release carries forward happens-before from `prev`'s publication
+              // (Acquire-loaded above) to backward traversals reading `next.prev_offset`.
               let _ = next.cas_prev_offset(
                 &self.arena,
                 i,
                 next_prev_offset,
                 prev_offset,
-                Ordering::SeqCst,
-                Ordering::Acquire,
+                Ordering::Release,
+                Ordering::Relaxed,
               );
             }
           }
 
+          // Release publishes `unlinked_node`'s key, value, metadata, and level-`i`
+          // tower links to forward traversals Acquire-loading `prev.next_offset`.
           match prev.cas_next_offset(
             &self.arena,
             i,
             next.offset(),
             unlinked_node.offset(),
-            Ordering::SeqCst,
-            Ordering::Acquire,
+            Ordering::Release,
+            Ordering::Relaxed,
           ) {
             Ok(_) => {
               // Managed to insert nd between prev and next, so update the next
@@ -1069,13 +1030,15 @@ where
                 std::thread::yield_now();
               }
 
+              // Release publishes `unlinked_node` to backward traversals Acquire-loading
+              // `next.prev_offset` and orders this link after `prev.cas_next_offset`.
               let _ = next.cas_prev_offset(
                 &self.arena,
                 i,
                 prev_offset,
                 unlinked_node.offset(),
-                Ordering::SeqCst,
-                Ordering::Acquire,
+                Ordering::Release,
+                Ordering::Relaxed,
               );
               break;
             }
@@ -1127,18 +1090,18 @@ where
                 return Ok(Either::Left(if old.tombstone() { None } else { Some(old) }));
               }
 
-              if let Some(p) = fr.found_key {
-                // if key is already in the underlying allocator, we should deallocate the key
-                // in deallocator, and let the underlying allocator reclaim it, so that we do not store the same key twice.
-                if deallocator.key.is_some() {
-                  unlinked_node.set_key_offset(p.offset);
-                  unlinked_node
-                    .set_key_size_and_height(encode_key_size_and_height(p.size, p.height.unwrap()));
-                  deallocator.dealloc_key_by_ref(&self.arena)
+              if i == 0 {
+                if let Some(p) = fr.found_key {
+                  // Only safe before level-0 publication while `unlinked_node` is not yet reachable.
+                  if deallocator.key.is_some() {
+                    unlinked_node.set_key_offset(p.offset);
+                    unlinked_node
+                      .set_key_size_and_height(encode_key_size_and_height(p.size, height as u8));
+                    deallocator.dealloc_key_by_ref(&self.arena)
+                  }
                 }
               }
 
-              invalid_data_splice = true;
               prev = fr.splice.prev;
               next = fr.splice.next;
             }
@@ -1147,18 +1110,6 @@ where
       }
     }
 
-    // If we had to recompute the splice for a level, invalidate the entire
-    // cached splice.
-    if invalid_data_splice {
-      ins.height = 0;
-    } else {
-      // The splice was valid. We inserted a node between spl[i].prev and
-      // spl[i].next. Optimistically update spl[i].prev for use in a subsequent
-      // call to add.
-      for i in 0..(height as usize) {
-        ins.spl[i].prev = unlinked_node;
-      }
-    }
     let meta = self.meta();
     meta.increase_len();
     meta.update_maximum_version(version);

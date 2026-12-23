@@ -32,18 +32,12 @@ mod sealed {
   pub struct Pointer {
     pub(crate) offset: u32,
     pub(crate) size: u32,
-    #[allow(dead_code)]
-    pub(crate) height: Option<u8>,
   }
 
   impl Pointer {
     #[inline]
     pub(crate) const fn new(offset: u32, size: u32) -> Self {
-      Self {
-        offset,
-        size,
-        height: None,
-      }
+      Self { offset, size }
     }
   }
 
@@ -362,11 +356,6 @@ mod sealed {
     #[inline]
     fn key_size(&self) -> u32 {
       decode_key_size_and_height(self.key_size_and_height()).0
-    }
-
-    #[inline]
-    fn height(&self) -> u8 {
-      decode_key_size_and_height(self.key_size_and_height()).1
     }
 
     /// ## Safety

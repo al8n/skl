@@ -1,11 +1,13 @@
 #!/bin/bash
 # Builds and runs every release, one after the other. A release that does not build is left out.
 #
-# usage: spike/history/run.sh <directory for the results>
+# usage: spike/history/run.sh <directory for the results> [release...]
 set -uo pipefail
 mkdir -p "$1"
 out="$(cd "$1" && pwd)"
 cd "$(dirname "$0")"
+shift
+[ $# -gt 0 ] || set -- v0_* x_*
 export CARGO_TARGET_DIR="$out/target"
 : >"$out/times.tsv"
 : >"$out/counts.tsv"
@@ -16,7 +18,7 @@ instructions() {
     awk '/Collected :/ {print $4}'
 }
 
-for dir in v0_* x_*; do
+for dir in "$@"; do
   echo "::group::$dir"
   if ! (cd "$dir" && cargo build --release); then
     echo "$dir" >>"$out/left-out.txt"

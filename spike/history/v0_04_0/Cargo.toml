@@ -5,7 +5,8 @@ edition = "2021"
 publish = false
 
 [dependencies]
-skl = { git = "https://github.com/al8n/skl", rev = "fa55ff64b32e398f7bf6bf1a81e8bac0b9f3315d" }
+# It does not compile without `mmap`.
+skl = { git = "https://github.com/al8n/skl", rev = "fa55ff64b32e398f7bf6bf1a81e8bac0b9f3315d", features = ["mmap"] }
 
 [profile.release]
 codegen-units = 1

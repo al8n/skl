@@ -138,3 +138,28 @@ fn a_trailer_is_one_word() {
   let newer = Entry::new(Key::new(b"k", Trailer::from_bits(0x0177)), b"?");
   assert_eq!(newer.value(), None);
 }
+
+/// What skl does with a summary of 64 bits: its links have room for 32.
+const fn shorten(summary: u64) -> u32 {
+  let bits = 64 - summary.leading_zeros();
+  if bits <= 27 {
+    return summary as u32;
+  }
+  let dropped = bits - 27;
+  ((dropped + 1) << 26) | ((summary >> dropped) as u32 & ((1 << 26) - 1))
+}
+
+#[test]
+fn a_shorter_summary_does_not_contradict_the_order_either() {
+  let mut last = 0;
+  for bit in 0..64 {
+    for summary in [1 << bit, (1 << bit) + 1, (1 << bit) | (1 << bit) >> 1] {
+      let (summary, short): (u64, u32) = (summary, shorten(summary));
+      assert!(last <= short || summary <= 2, "{summary:#x}");
+      last = short;
+    }
+  }
+  assert!(shorten(0) == 0 && shorten((1 << 27) - 1) == (1 << 27) - 1);
+  assert!(shorten(1 << 27) > shorten((1 << 27) - 1));
+  assert!(shorten(u64::MAX) >= shorten(u64::MAX - 1));
+}

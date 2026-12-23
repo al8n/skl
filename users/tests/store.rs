@@ -318,6 +318,39 @@ impl Order for Whole {
   }
 }
 
+/// A store that moves a value gives the new entry the number of the old one, so that every reader
+/// finds the new place.
+#[test]
+fn the_newer_source_stands_in_front() {
+  let key = Key::new(b"k", Trailer::new(7, Kind::Pointer).unwrap());
+  let [mut new, mut old] = [List::new(Ascend), List::new(Ascend)];
+  new.insert(key, b"new place");
+  old.insert(key, b"old place");
+  let mut merge = Merge::new([new.cursor(), old.cursor()], Ascend);
+  let Ok(true) = find(&mut merge, b"k", 7) else {
+    panic!("it is there");
+  };
+  assert_eq!(
+    merge.entry().unwrap().value(),
+    Some(Value::Pointer(b"new place"))
+  );
+  let Ok(()) = merge.last();
+  assert_eq!(merge.entry().unwrap().bytes(), b"old place");
+  let Ok(()) = merge.prev();
+  assert_eq!(merge.entry().unwrap().bytes(), b"new place");
+}
+
+/// Somebody can want one type for cursors that have nothing in common.
+#[test]
+fn a_cursor_can_be_behind_a_pointer() {
+  let mut list = List::new(Ascend);
+  list.insert(Key::as_of(b"k", 1), b"");
+  let mut cursor = list.cursor();
+  let cursor: &mut dyn Cursor<Need = Infallible, Error = Infallible> = &mut cursor;
+  let Ok(()) = cursor.next();
+  assert!(cursor.entry().is_some());
+}
+
 /// Orders that lie, each in its own way.
 #[derive(Clone)]
 struct Liar<const WHAT: u8>;

@@ -5,6 +5,9 @@ use core::{cmp::Ordering, fmt};
 use crate::Order;
 
 /// What an entry does to its key. The numbers are those that files have.
+///
+/// 4 to 11 are taken for kinds that come later: an operand to merge, a removal that ends with the
+/// value that it removes, a value that is moved unless it has changed, and keys for ranges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -13,10 +16,11 @@ pub enum Kind {
   Delete = 0,
   /// The key has a value, and the entry has its bytes.
   Set = 1,
-  /// The entry has an operand for the merge function of the store.
-  Merge = 2,
-  /// The key has a value, and the entry says where in the value log it stands.
-  Pointer = 3,
+  /// The key has a value, and the entry says where it stands. What that looks like, only the store
+  /// knows.
+  Pointer = 2,
+  /// No key from this one on has a value from here on, up to an end that the entry names.
+  DeleteRange = 3,
 }
 
 impl Kind {
@@ -26,8 +30,8 @@ impl Kind {
     match number {
       0 => Some(Self::Delete),
       1 => Some(Self::Set),
-      2 => Some(Self::Merge),
-      3 => Some(Self::Pointer),
+      2 => Some(Self::Pointer),
+      3 => Some(Self::DeleteRange),
       _ => None,
     }
   }
@@ -152,10 +156,10 @@ pub enum Value<'a> {
   Delete,
   /// The value.
   Set(&'a [u8]),
-  /// An operand for the merge function of the store.
-  Merge(&'a [u8]),
-  /// Where in the value log the value stands, as the value log has written it.
+  /// Where the value stands, as the store has written it.
   Pointer(&'a [u8]),
+  /// Where the range ends that begins at this key, as the store has written it.
+  DeleteRange(&'a [u8]),
 }
 
 impl<'a> Value<'a> {
@@ -165,8 +169,8 @@ impl<'a> Value<'a> {
     match kind {
       Kind::Delete => Self::Delete,
       Kind::Set => Self::Set(bytes),
-      Kind::Merge => Self::Merge(bytes),
       Kind::Pointer => Self::Pointer(bytes),
+      Kind::DeleteRange => Self::DeleteRange(bytes),
     }
   }
 
@@ -176,8 +180,8 @@ impl<'a> Value<'a> {
     match self {
       Self::Delete => Kind::Delete,
       Self::Set(_) => Kind::Set,
-      Self::Merge(_) => Kind::Merge,
       Self::Pointer(_) => Kind::Pointer,
+      Self::DeleteRange(_) => Kind::DeleteRange,
     }
   }
 
@@ -186,7 +190,7 @@ impl<'a> Value<'a> {
   pub const fn bytes(&self) -> &'a [u8] {
     match *self {
       Self::Delete => &[],
-      Self::Set(bytes) | Self::Merge(bytes) | Self::Pointer(bytes) => bytes,
+      Self::Set(bytes) | Self::Pointer(bytes) | Self::DeleteRange(bytes) => bytes,
     }
   }
 }

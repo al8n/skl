@@ -100,7 +100,10 @@ impl<N, const SOURCES: usize> IntoIterator for Needs<N, SOURCES> {
   }
 }
 
-/// The entries of all sources in one row.
+/// The entries of all sources in one row. The sources stand from the newest to the oldest.
+///
+/// Two entries can have the same key and the same trailer: a value that was moved to another place
+/// has its old number. Then that of the newer source stands in front, both ways.
 ///
 /// It compares the entries of all sources for each step, which is right for a few. For many it
 /// would keep them in a tree, and nothing else would change.
@@ -216,7 +219,7 @@ impl<C: Cursor, O: Order, const SOURCES: usize> Merge<C, O, SOURCES> {
         continue;
       };
       let key = entry.key();
-      // Of two entries that are the same, that of the later source stands behind, both ways.
+      // Of two that are the same, that of the newer source stands in front, both ways.
       if best.is_none_or(|(_, best)| key.compare(&best, &self.order).is_lt() == first) {
         best = Some((i, key));
       }

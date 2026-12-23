@@ -69,7 +69,8 @@ impl<N: fmt::Debug, E: core::error::Error> core::error::Error for Stop<N, E> {}
 /// A cursor that breaks its contract makes the one above it lose entries or repeat them, or ask for
 /// ever.
 pub trait Cursor {
-  /// What the cursor can need first, for example the number of a block.
+  /// What the cursor can need first. It is up to the store what that looks like: the number of a
+  /// block, a place that waits for one, or `()` if the store keeps a list of its own.
   type Need;
   /// What can go wrong.
   type Error;

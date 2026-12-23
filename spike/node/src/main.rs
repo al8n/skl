@@ -148,6 +148,8 @@ enum Own {
 trait Map: Sync + Sized {
   /// How many ways to scan it has.
   const SCANS: usize = 1;
+  /// Whether it can do several searches at a time.
+  const MANY: bool = false;
 
   fn name() -> String;
 
@@ -163,11 +165,19 @@ trait Map: Sync + Sized {
 
   fn sum(&self, way: usize) -> u64;
 
+  fn fill_many(&self, _n: usize, _keys: &Keys) {}
+
+  /// Adds up what `find` returns.
+  fn find_many(&self, _n: usize, _keys: &Keys) -> u64 {
+    0
+  }
+
   fn check(&self, _data: &Data) {}
 }
 
 impl<const TAG: u8, const BACK: u8, const P: u8> Map for List<TAG, BACK, P> {
   const SCANS: usize = 3;
+  const MANY: bool = true;
 
   fn name() -> String {
     let tag = [
@@ -209,6 +219,19 @@ impl<const TAG: u8, const BACK: u8, const P: u8> Map for List<TAG, BACK, P> {
       1 => self.scan::<1>(add),
       _ => self.scan::<2>(add),
     }
+    sum
+  }
+
+  fn fill_many(&self, n: usize, keys: &Keys) {
+    let mut hand = Hand::new(1, false, false);
+    self.insert_many(n, &mut hand, keys.iter(), value_of);
+  }
+
+  fn find_many(&self, n: usize, keys: &Keys) -> u64 {
+    let mut sum = 0u64;
+    self.get_many(n, keys.iter(), |key, value| {
+      sum = sum.wrapping_add(digest(key, value.unwrap()));
+    });
     sum
   }
 
@@ -337,9 +360,30 @@ fn alone<M: Map>(data: &Data) {
     insert::<M>(data, &data.sorted)
   });
 
+  if M::MANY {
+    for (n, work) in [
+      (8, "insert random, 8 at once"),
+      (16, "insert random, 16 at once"),
+    ] {
+      row::<M>(data, work, entries, || {
+        let map = M::new(entries);
+        let took = timed(|| map.fill_many(n, black_box(&data.keys)));
+        map.check(data);
+        took
+      });
+    }
+  }
+
   let map = M::new(entries);
   map.fill(&data.keys, 0..entries, 1, Own::Nothing);
   map.check(data);
+  if M::MANY {
+    for (n, work) in [(8, "get hit, 8 at once"), (16, "get hit, 16 at once")] {
+      row::<M>(data, work, entries, || {
+        timed(|| assert_eq!(map.find_many(n, black_box(&data.hits)), data.sum))
+      });
+    }
+  }
   row::<M>(data, "get hit", entries, || timed(|| hits(&map, data)));
   row::<M>(data, "get miss", entries, || timed(|| misses(&map, data)));
   let scans = ["scan", "scan, next fetched", "scan, two fetched"];

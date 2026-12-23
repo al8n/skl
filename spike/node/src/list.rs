@@ -97,6 +97,15 @@ struct Step {
   next: u64,
 }
 
+/// A search that others take turns with.
+struct Search<'k> {
+  key: &'k [u8],
+  step: Step,
+  level: usize,
+  /// Only the key of the next node can tell on which side it stands. It is on its way here.
+  tie: bool,
+}
+
 /// What a writer has for itself.
 pub struct Hand {
   random: u64,
@@ -457,8 +466,26 @@ impl<const TAG: u8, const BACK: u8, const P: u8> List<TAG, BACK, P> {
       assert!(self.walk(level, key, &mut step).is_none(), "a second time");
       steps[level].write(step);
     }
+    // SAFETY: Every level below `searched` was written.
+    unsafe { self.link(hand, key, value, searched, &steps) }
+  }
+
+  /// Makes a node and links it on every level that it has.
+  ///
+  /// # Safety
+  /// `steps` has the place of `key` on every level below `searched`.
+  #[inline(always)]
+  unsafe fn link(
+    &self,
+    hand: &mut Hand,
+    key: &[u8],
+    value: &[u8],
+    searched: usize,
+    steps: &[MaybeUninit<Step>; MAX_HEIGHT],
+  ) {
     if BACK == ONE_BACK_FETCHED {
-      fetch::<true>(self.base.wrapping_add(step.next as u32 as usize));
+      let next = steps[0].assume_init().next as u32;
+      fetch::<true>(self.base.wrapping_add(next as usize));
     }
 
     let height = hand.height::<P>();
@@ -502,8 +529,7 @@ impl<const TAG: u8, const BACK: u8, const P: u8> List<TAG, BACK, P> {
 
     for level in 0..height {
       let mut step = if level < searched {
-        // SAFETY: Written above for every level below `searched`.
-        unsafe { steps[level].assume_init() }
+        steps[level].assume_init()
       } else {
         self.start(key)
       };
@@ -538,6 +564,143 @@ impl<const TAG: u8, const BACK: u8, const P: u8> List<TAG, BACK, P> {
       hand.count += 1;
     } else {
       self.len.0.fetch_add(1, Release);
+    }
+  }
+
+  /// Goes on with a search until it needs a node that may be in no cache yet, and has that node
+  /// fetched. Returns the outcome at the end of the search. `note` gets the place on every level.
+  #[inline(always)]
+  fn turn(&self, s: &mut Search<'_>, mut note: impl FnMut(usize, Step)) -> Option<Option<u32>> {
+    loop {
+      let link = self.next(s.step.prev, s.level);
+      let (tag, nd) = ((link >> 32) as u32, link as u32);
+      if tag > s.step.state {
+        s.step.prev = nd;
+        fetch::<false>(self.base.wrapping_add(nd as usize - 8 * s.level));
+        return None;
+      }
+      s.step.old = link;
+      if tag < s.step.state {
+        s.step.next = link;
+      } else if nd != s.step.next as u32 {
+        if !s.tie {
+          s.tie = true;
+          fetch::<false>(self.base.wrapping_add(nd as usize + 16));
+          return None;
+        }
+        s.tie = false;
+        let (order, columns) = self.compare(nd, s.key);
+        match order {
+          Order::Less => {
+            s.step.prev = nd;
+            if TAG == CODE {
+              s.step.state = code(s.key, columns);
+            }
+            continue;
+          }
+          Order::Greater => {
+            let tag = if TAG == CODE {
+              code(self.key(nd), columns)
+            } else {
+              tag
+            };
+            s.step.next = u64::from(tag) << 32 | u64::from(nd);
+          }
+          Order::Equal => return Some(Some(nd)),
+        }
+      }
+      note(s.level, s.step);
+      if s.level == 0 {
+        return Some(None);
+      }
+      s.level -= 1;
+    }
+  }
+
+  #[inline(always)]
+  fn begin<'k>(&self, key: &'k [u8], height: usize) -> Search<'k> {
+    Search {
+      key,
+      step: self.start(key),
+      level: height - 1,
+      tie: false,
+    }
+  }
+
+  /// Looks up many keys, `n` at a time: while the memory fetches a node for one search, the others
+  /// go on.
+  pub fn get_many<'k>(
+    &self,
+    n: usize,
+    mut keys: impl Iterator<Item = &'k [u8]>,
+    mut found: impl FnMut(&[u8], Option<&[u8]>),
+  ) {
+    let height = self.height.0.load(Acquire) as usize;
+    let mut active = Vec::with_capacity(n);
+    for key in keys.by_ref().take(n) {
+      active.push(self.begin(key, height));
+    }
+    while !active.is_empty() {
+      let mut i = 0;
+      while i < active.len() {
+        if let Some(end) = self.turn(&mut active[i], |_, _| {}) {
+          found(active[i].key, end.map(|nd| self.value(nd)));
+          let Some(key) = keys.next() else {
+            active.swap_remove(i);
+            continue;
+          };
+          active[i] = self.begin(key, height);
+        }
+        i += 1;
+      }
+    }
+  }
+
+  /// Inserts many keys that are not there yet. Searches for `n` places at a time, and links the
+  /// nodes one after the other.
+  pub fn insert_many<'k, const V: usize>(
+    &self,
+    n: usize,
+    hand: &mut Hand,
+    mut keys: impl Iterator<Item = &'k [u8]>,
+    value_of: impl Fn(&[u8]) -> [u8; V],
+  ) {
+    let mut steps = vec![[const { MaybeUninit::<Step>::uninit() }; MAX_HEIGHT]; n];
+    let mut batch = Vec::with_capacity(n);
+    let mut active = Vec::with_capacity(n);
+    loop {
+      batch.clear();
+      batch.extend(keys.by_ref().take(n));
+      if batch.is_empty() {
+        return;
+      }
+      let height = self.height.0.load(Acquire) as usize;
+      active.extend(
+        batch
+          .iter()
+          .enumerate()
+          .map(|(slot, &key)| (slot, self.begin(key, height))),
+      );
+      while !active.is_empty() {
+        let mut i = 0;
+        while i < active.len() {
+          let (slot, search) = &mut active[i];
+          let steps = &mut steps[*slot];
+          let end = self.turn(search, |level, step| {
+            steps[level].write(step);
+          });
+          if let Some(end) = end {
+            assert!(end.is_none(), "a second time");
+            active.swap_remove(i);
+            continue;
+          }
+          i += 1;
+        }
+      }
+      for (&key, steps) in batch.iter().zip(&steps) {
+        // SAFETY: The search has come to its end, so it was on every level below `height`.
+        unsafe { self.link(hand, key, &value_of(key), height, steps) }
+      }
     }
   }
 

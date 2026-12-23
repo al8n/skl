@@ -126,6 +126,11 @@ fn an_equality_that_is_coarser_than_the_order() -> Result<(), Invalid> {
   assert_eq!(both.next_back(), Some((CLEO, 2)));
   assert_eq!(both.next(), Some((ADA, 3)));
   assert_eq!(both.next_back(), None);
+  drop(both);
+  // Whoever is removed hides nobody.
+  map.remove(ADA);
+  assert_eq!(map.get(person(7, "")), Some(1));
+  assert!(map.range(..)?.eq([(BOB, 1), (CLEO, 2)]));
   Ok(())
 }
 
@@ -411,14 +416,13 @@ fn has_value(entry: &Entry<'_>) -> bool {
 
 /// What a reader has to see of entries that stand in their order: said once more, in another way.
 fn seen<'l>(entries: &[Entry<'l>], seq: u64) -> Vec<Entry<'l>> {
-  let mut found: Vec<Entry<'l>> = Vec::new();
-  for first in 0..3_u8 {
-    let of_this_key =
-      |entry: &&Entry<'_>| entry.key().bytes()[0] == first && entry.key().stamp().seq() <= seq;
-    let entry = entries.iter().find(of_this_key).copied();
-    found.extend(entry.filter(has_value));
-  }
-  found
+  let old_enough = |entry: &&Entry<'_>| entry.key().stamp().seq() <= seq;
+  let mut there: Vec<Entry<'l>> = entries.iter().filter(old_enough).copied().collect();
+  // The newest of each pair of bytes, if it has a value. Then the first of each first byte.
+  there.dedup_by_key(|entry| entry.key().bytes().to_vec());
+  there.retain(has_value);
+  there.dedup_by_key(|entry| entry.key().bytes()[0]);
+  there
 }
 
 /// Several entries can be the same key, each with several versions, and the range can begin and end in
@@ -460,7 +464,7 @@ fn a_walk_gives_one_entry_for_each_key() {
       let (bytes, stamp) = (entry.key().bytes(), entry.key().stamp());
       bytes < &key[..] || bytes == &key[..] && stamp > Stamp::as_of(seq)
     });
-    let found = list.get(&key, seq).filter(has_value);
+    let found = list.get(&key, seq);
     let first = seen(&all[place..], seq).into_iter().next();
     assert_eq!(
       found,

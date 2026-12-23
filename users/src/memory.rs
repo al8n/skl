@@ -31,7 +31,7 @@ impl Row {
 ///
 /// An [`Order`] answers for itself. What [`By`] and [`With`] ask is made for them by the map.
 pub trait Keys {
-  /// Which of two keys stands first. It says which entries there are, and where.
+  /// Which of two keys stands first. It says which entries there are, and where they are.
   fn side(&self, a: &[u8], b: &[u8]) -> Ordering;
 
   /// Whether two keys are the same to one who reads.
@@ -90,15 +90,25 @@ impl<O: Keys> List<O> {
     self.rows.insert(place, row);
   }
 
-  /// Returns the first entry from `key` on that a reader at `seq` sees, if it has the same key. It is
-  /// the newest one of its key, and can be a removal.
+  /// Returns what a walk from `key` on gives a reader at `seq` first, if that is the same key.
   pub fn get(&self, key: &[u8], seq: u64) -> Option<Entry<'_>> {
-    let from = self.place(key, Stamp::as_of(seq));
-    let mut same = self.rows[from..]
-      .iter()
-      .take_while(|row| self.order.same(&row.key, key));
-    // Only an equality that is coarser than the order leads to one that is too new.
-    same.find(|row| row.stamp.seq() <= seq).map(Row::entry)
+    let rows = &self.rows[self.place(key, Stamp::as_of(seq))..];
+    let same = |row: &&Row| self.order.same(&row.key, key);
+    let mut walk = Walk {
+      order: &self.order,
+      rows: &rows[..rows.iter().take_while(same).count()],
+      seq,
+    };
+    walk.next()
+  }
+
+  /// Takes an entry away, as if it had never been there.
+  fn remove(&mut self, key: Key<'_>) {
+    let place = self.place(key.bytes(), key.stamp());
+    let there = self.rows.get(place);
+    if there.is_some_and(|row| self.order.side(&row.key, key.bytes()).is_eq()) {
+      self.rows.remove(place);
+    }
   }
 
   /// Returns all entries: every version of every key, and the removals too.
@@ -121,27 +131,20 @@ impl<O: Keys> List<O> {
   }
 }
 
-/// A walk over what a reader sees, from both ends: of the entries with the same key the first one that
-/// is not too new, unless that is a removal.
+/// A walk over what a reader sees, from both ends.
 ///
-/// It gets the entries that it goes along, and no others: if its range begins between two entries with
-/// the same key, the one in front is not there for it.
+/// First it is a matter of [`side`](Keys::side) what there is: of the entries with an equal key the
+/// newest one that the reader sees, if it is not a removal. Of what there is, the reader gets the first
+/// one of those that are the [`same`](Keys::same). So a removal takes its own key away, and hides no
+/// other one.
+///
+/// The walk gets the entries that it goes along, and no others: if its range begins between two entries
+/// that are the same, the one in front is not there for it.
 #[derive(Debug)]
 pub struct Walk<'l, O> {
   order: &'l O,
   rows: &'l [Row],
   seq: u64,
-}
-
-impl<O> Walk<'_, O> {
-  /// Whether the reader sees an entry. Then it says what becomes of its key.
-  fn sees(&self, row: &Row) -> bool {
-    row.stamp.seq() <= self.seq
-  }
-}
-
-fn has_value(row: &Row) -> bool {
-  !row.stamp.kind().is_some_and(Kind::is_delete)
 }
 
 impl<'l, O: Keys> Iterator for Walk<'l, O> {
@@ -151,13 +154,21 @@ impl<'l, O: Keys> Iterator for Walk<'l, O> {
     loop {
       let (first, rest) = self.rows.split_first()?;
       self.rows = rest;
-      if !self.sees(first) {
+      if first.stamp.seq() > self.seq {
+        // Too new: as if it were not there.
         continue;
       }
-      // The others with this key are behind it.
-      let same = |row: &&Row| self.order.same(&first.key, &row.key);
-      self.rows = &rest[rest.iter().take_while(same).count()..];
-      if has_value(first) {
+      // Its older versions are behind it, and what is the same as it.
+      let has_value = !first.stamp.kind().is_some_and(Kind::is_delete);
+      let done = |row: &&Row| {
+        if has_value {
+          self.order.same(&first.key, &row.key)
+        } else {
+          self.order.side(&first.key, &row.key).is_eq()
+        }
+      };
+      self.rows = &rest[rest.iter().take_while(done).count()..];
+      if has_value {
         return Some(first.entry());
       }
     }
@@ -167,16 +178,15 @@ impl<'l, O: Keys> Iterator for Walk<'l, O> {
 impl<'l, O: Keys> DoubleEndedIterator for Walk<'l, O> {
   fn next_back(&mut self) -> Option<Entry<'l>> {
     loop {
-      let (last, rest) = self.rows.split_last()?;
-      // The one that counts is in front of the others with this key, and one that is too new can stand
-      // anywhere among them.
+      let (last, before) = self.rows.split_last()?;
       let same = |row: &&Row| self.order.same(&row.key, &last.key);
-      let others = rest.iter().rev().take_while(same).count();
-      let (rest, others) = rest.split_at(rest.len() - others);
+      let others = before.iter().rev().take_while(same).count();
+      // From where these begin the way forwards gives the right one, or none.
+      let (rest, rows) = self.rows.split_at(before.len() - others);
       self.rows = rest;
-      let first = others.iter().chain([last]).find(|row| self.sees(row));
-      if let Some(first) = first.filter(|row| has_value(row)) {
-        return Some(first.entry());
+      let mut forwards = Walk { rows, ..*self };
+      if let Some(entry) = forwards.next() {
+        return Some(entry);
       }
     }
   }
@@ -467,6 +477,12 @@ impl<K: Stored + ?Sized, V: Stored + ?Sized, O: Rule<K>> Map<K, V, O> {
     let value = take_in::<V, E>(size, write)?;
     self.list.insert(Key::as_of(&key, SEQ), &value);
     Ok(())
+  }
+
+  /// Takes a key and its value away. It hides no other key, not even one that is the same to a reader.
+  pub fn remove(&mut self, key: K::View<'_>) {
+    // A key that cannot be written is in no map.
+    let _ = Self::asked(&key, |key| self.list.remove(Key::as_of(key, SEQ)));
   }
 
   /// Returns the value of a key: of the first entry from this key on, if it has the same one.

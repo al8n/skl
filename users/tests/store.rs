@@ -155,70 +155,36 @@ fn all_cursors_keep_the_contract() {
   hold(Descend);
 }
 
-/// Calls that go anywhere, blocks that come and go, and callers that lose their patience.
 #[test]
 fn a_cursor_that_has_to_wait_keeps_its_place() {
   let store = Store::new(Ascend, 300, 40, 1);
-  let rows = &store.rows;
-  let mut random = Random(2);
-  let mut merge = store.merge();
-  // Where it stands: 0 in front of the first, `i + 1` on row `i`, one more behind the last.
-  let mut at = 0_usize;
-  let (mut waited, mut gave_up) = (0, 0);
-  for _ in 0..20_000 {
-    let call = random.below(8);
-    let row = &rows[random.below(rows.len())];
-    let key = Key::new(
-      &row.0,
-      if random.below(2) == 0 {
-        row.1
-      } else {
-        Trailer::as_of(100)
-      },
-    );
-    let place = rows.partition_point(|row| entry(row).key().compare(&key, &Ascend).is_lt());
-    let (to, on_failure) = match call {
-      0 => (1, 0),
-      1 => (rows.len(), 0),
-      2 => (place + 1, 0),
-      3 => (place, 0),
-      4 | 5 => ((at + 1).min(rows.len() + 1), at),
-      _ => (at.saturating_sub(1), at),
-    };
-    at = loop {
-      let result = match call {
-        0 => merge.first(),
-        1 => merge.last(),
-        2 => merge.seek_ge(key),
-        3 => merge.seek_lt(key),
-        4 | 5 => merge.next(),
-        _ => merge.prev(),
-      };
-      match result {
-        Ok(()) => break to,
-        Err(Stop::Error(damaged)) => panic!("{damaged:?}"),
-        Err(Stop::Need(needs)) => {
-          waited += 1;
-          let expected = on_failure
-            .checked_sub(1)
-            .and_then(|i| rows.get(i))
-            .map(entry);
-          assert_eq!(merge.entry(), expected, "call {call} has to wait");
-          if random.below(4) == 0 {
-            gave_up += 1;
-            break on_failure;
-          }
-          store.read_all(needs).unwrap();
-        }
-      }
-    };
-    let expected = at.checked_sub(1).and_then(|i| rows.get(i)).map(entry);
-    assert_eq!(merge.entry(), expected, "call {call} to {at}");
-    if random.below(3) == 0 {
-      store.cache.borrow_mut().clear();
-    }
+  let forget = || store.cache.borrow_mut().clear();
+  let mut waited = 0;
+
+  let rows: Vec<Entry<'_>> = store.rows.iter().map(entry).collect();
+  let read = |needs| {
+    waited += 1;
+    store.read_all(needs).unwrap();
+  };
+  let held = check::waiting_cursor(&mut store.merge(), &store.order, &rows, read, forget);
+  assert_eq!(held, Ok(()));
+  assert!(waited > 1000, "{waited}");
+
+  let mut rows: Vec<Row> = Vec::new();
+  let mut cursor = Blocking::new(store.tables[0].cursor(&store.cache), |id| store.read(id));
+  cursor.first().unwrap();
+  while let Some(entry) = cursor.entry() {
+    let key = entry.key();
+    rows.push((key.bytes().to_vec(), key.trailer(), entry.bytes().to_vec()));
+    cursor.next().unwrap();
   }
-  assert!(waited > 1000 && gave_up > 100, "{waited} {gave_up}");
+  let rows: Vec<Entry<'_>> = rows.iter().map(entry).collect();
+  let mut cursor = store.tables[0].cursor(&store.cache);
+  let read = |id| store.read(id).unwrap();
+  assert_eq!(
+    check::waiting_cursor(&mut cursor, &store.order, &rows, read, forget),
+    Ok(())
+  );
 }
 
 /// One thread, many readers, and a ring in place of io_uring: whoever has to wait lets another one

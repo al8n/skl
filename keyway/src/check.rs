@@ -194,6 +194,95 @@ where
   Ok(())
 }
 
+/// Sends a cursor that has to wait into all directions and loses its patience now and then.
+///
+/// `rows` are the entries that it goes along. `read` gives the cursor what it needs, and `forget`
+/// takes it away again. After a call that has failed the cursor has to stand where [`Cursor`] says,
+/// whatever is called next.
+///
+/// [`Cursor`]: crate::Cursor
+pub fn waiting_cursor<C, O>(
+  cursor: &mut C,
+  order: &O,
+  rows: &[crate::Entry<'_>],
+  mut read: impl FnMut(C::Need),
+  mut forget: impl FnMut(),
+) -> Result<(), &'static str>
+where
+  C: crate::Cursor,
+  O: Order,
+{
+  use crate::{Key, Stop, Trailer};
+
+  // Numbers that look random and are the same each time.
+  let mut state = 1_u64;
+  let mut below = |end: usize| {
+    state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+    ((state >> 33) % end.max(1) as u64) as usize
+  };
+  // Where it stands: 0 in front of the first entry, `i + 1` on `rows[i]`, one more behind the last.
+  let back = rows.len() + 1;
+  let mut at = 0_usize;
+  for _ in 0..50 * back {
+    let call = below(8);
+    let Some(row) = rows.get(below(rows.len())) else {
+      return Ok(());
+    };
+    let trailer = if below(2) == 0 {
+      row.key().trailer()
+    } else {
+      Trailer::as_of(below(1 << 20) as u64)
+    };
+    let key = Key::new(row.key().bytes(), trailer);
+    let place = rows.partition_point(|row| row.key().compare(&key, order).is_lt());
+    let (to, if_it_fails) = match call {
+      0 => (1, 0),
+      1 => (rows.len(), 0),
+      2 => (place + 1, 0),
+      3 => (place, 0),
+      4 | 5 => ((at + 1).min(back), at),
+      _ => (at.saturating_sub(1), at),
+    };
+    let is_at = |cursor: &C, at: usize| {
+      cursor.entry() == at.checked_sub(1).and_then(|i| rows.get(i)).copied()
+    };
+    loop {
+      let result = match call {
+        0 => cursor.first(),
+        1 => cursor.last(),
+        2 => cursor.seek_ge(key),
+        3 => cursor.seek_lt(key),
+        4 | 5 => cursor.next(),
+        _ => cursor.prev(),
+      };
+      match result {
+        Ok(()) => {
+          at = to;
+          break;
+        }
+        Err(Stop::Error(_)) => return Err("it fails"),
+        Err(Stop::Need(need)) => {
+          if !is_at(cursor, if_it_fails) {
+            return Err("it has moved although it has to wait");
+          }
+          if below(4) == 0 {
+            at = if_it_fails;
+            break;
+          }
+          read(need);
+        }
+      }
+    }
+    if !is_at(cursor, at) {
+      return Err("it does not stand where it was sent");
+    }
+    if below(3) == 0 {
+      forget();
+    }
+  }
+  Ok(())
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
   use std::vec::Vec;

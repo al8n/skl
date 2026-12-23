@@ -40,7 +40,7 @@ impl<C: Checksum> Checksum for &C {
 ///
 /// Processors with SSE 4.2 and ARMv8 with its CRC instructions compute it themselves, eight bytes
 /// at a time. Without `std` nobody can ask the processor, so there it depends on the target
-/// features of the build. All others take a table, which is about ten times slower.
+/// features of the build. All others take a table, which is much slower.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Crc32c;
 

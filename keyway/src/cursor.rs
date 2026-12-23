@@ -50,6 +50,10 @@ impl<N: fmt::Debug, E: core::error::Error> core::error::Error for Stop<N, E> {}
 /// If it is made for a range, the store ends there for it. So a scan never waits for the block
 /// behind its end.
 ///
+/// **What it goes along does not change under way.** A cursor over a memtable that still grows is
+/// made for one reader and leaves out what is newer. Otherwise an entry could appear between two
+/// sources of a cursor over several, and send it forwards when it is asked to go back.
+///
 /// # When it has to wait
 ///
 /// A cursor over something on a disk reads nothing by itself. It returns [`Stop::Need`], and who

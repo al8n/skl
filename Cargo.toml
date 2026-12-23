@@ -21,6 +21,11 @@ path = "benches/icount.rs"
 name = "icount"
 harness = false
 
+[[bench]]
+path = "benches/memtable.rs"
+name = "memtable"
+harness = false
+
 [[example]]
 name = "heap"
 path = "examples/heap.rs"
@@ -70,6 +75,7 @@ paste = "1"
 tracing = { version = "0.1", default-features = false, optional = true }
 
 [dev-dependencies]
+arenaskiplist = "0.2"
 criterion = "0.5"
 crossbeam-skiplist = "0.1"
 tempfile = "3"

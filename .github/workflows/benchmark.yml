@@ -9,8 +9,9 @@ name: Benchmarks
 #                    (`Ir, Dr, Dw, D1mr, DLmr, Bc, Bcm`) via two-point k1/k2 differencing plus
 #                    exact zero-noise allocation counts across all `skl` workloads
 #   ab               dual-arch Linux (x86_64 + aarch64): same-runner alternating ABBA Criterion
-#                    comparison across `skl_bench`, optional A/A noise control (`control=true`) and
-#                    binary SHA-256 + `llvm-nm`/`llvm-objdump` capture (`disasm=true`)
+#                    comparison across `skl_bench` and `memtable` (its map sizes: `entries`),
+#                    optional A/A noise control (`control=true`) and binary SHA-256 +
+#                    `llvm-nm`/`llvm-objdump` capture (`disasm=true`)
 #   matrix-dispatch  5 platforms (Linux/macOS/Windows, x86_64 + aarch64) when `matrix=true`
 #   matrix-summary   cross-platform overview table, combined CSV, and JSON for `matrix-dispatch`
 
@@ -42,6 +43,11 @@ on:
         type: string
       filter:
         description: 'Optional Criterion benchmark regex filter (empty = all benchmarks)'
+        required: false
+        default: ''
+        type: string
+      entries:
+        description: "Map sizes for the memtable benchmark (empty = '2048 65536'; '1048576' takes about an hour)"
         required: false
         default: ''
         type: string
@@ -166,13 +172,16 @@ jobs:
           set -euo pipefail
           source ci/bench/cargo_artifacts.sh
           skl_bench_bin="$(cargo_json "$RUNNER_TEMP/bench-build.jsonl" exe skl_bench | tail -n 1)"
-          if [ -z "$skl_bench_bin" ]; then
-            echo "::error::could not locate built skl_bench executable"
+          memtable_bin="$(cargo_json "$RUNNER_TEMP/bench-build.jsonl" exe memtable | tail -n 1)"
+          if [ -z "$skl_bench_bin" ] || [ -z "$memtable_bin" ]; then
+            echo "::error::could not locate the built skl_bench and memtable executables"
             exit 1
           fi
           skl_bench_bin="$(normalize_exe_path "$skl_bench_bin")"
+          memtable_bin="$(normalize_exe_path "$memtable_bin")"
           "$skl_bench_bin" --verify
           "$skl_bench_bin" --bench --test
+          "$memtable_bin" --bench --test
 
       - name: Verify icount harness (--list, --check, --alloc --check)
         run: |
@@ -396,6 +405,8 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable && rustc --version
 
       - name: Run same-runner Criterion A/B
+        env:
+          SKL_BENCH_ENTRIES: ${{ inputs.entries || '' }}
         run: |
           set -euo pipefail
           args=(--rounds "$AB_ROUNDS")
@@ -588,6 +599,8 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Run Criterion A/B on ${{ matrix.label }}
+        env:
+          SKL_BENCH_ENTRIES: ${{ inputs.entries || '' }}
         run: |
           set -euo pipefail
           args=(--rounds "$AB_ROUNDS")

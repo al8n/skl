@@ -81,6 +81,13 @@ crossbeam-skiplist = "0.1"
 tempfile = "3"
 parking_lot = "0.12"
 
+# The other maps of `benches/memtable.rs` that are only built for these targets. Every test leg
+# builds the dev-dependencies.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
+artmap = "0.8.0"
+ferntree = "0.7.0"
+vart = "0.11.0"
+
 [profile.bench]
 opt-level = 3
 debug = false

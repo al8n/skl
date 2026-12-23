@@ -172,6 +172,8 @@ trait Table: Sized + Sync {
   const NAME: &'static str;
   /// Another table is the same map and has the rows that only read.
   const ONLY_WRITES: bool = false;
+  /// The map takes one writer at a time, through `&mut`, and has no row with threads that write.
+  const ONE_WRITER: bool = false;
 
   fn holds(_key_len: usize) -> bool {
     true
@@ -186,6 +188,11 @@ trait Table: Sized + Sync {
     for key in keys.part(part) {
       self.insert(key, &value_of(key));
     }
+  }
+
+  /// Fills a map that no other thread has yet.
+  fn load(&mut self, keys: &Keys, part: Range<usize>) {
+    self.insert_all(keys, part);
   }
 
   fn get(&self, key: &[u8]) -> Option<u64>;
@@ -439,6 +446,49 @@ impl Table for ArenaSkiplist {
   }
 }
 
+/// The same list. A thread inserts through an inserter of its own, which remembers where the last
+/// entry went.
+struct ArenaSkiplistInserter(ArenaSkiplist);
+
+impl Table for ArenaSkiplistInserter {
+  const NAME: &'static str = "arenaskiplist_inserter";
+  const ONLY_WRITES: bool = true;
+
+  fn new(entries: usize) -> Self {
+    Self(ArenaSkiplist::new(entries))
+  }
+
+  fn insert(&self, key: &[u8], value: &[u8]) {
+    self.0.insert(key, value);
+  }
+
+  fn insert_all(&self, keys: &Keys, part: Range<usize>) {
+    let list = &self.0 .0;
+    let mut inserter = arenaskiplist::Inserter::new();
+    for key in keys.part(part) {
+      list
+        .insert_with_inserter(key, &value_of(key), &mut inserter)
+        .unwrap();
+    }
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64> {
+    self.0.get(key)
+  }
+
+  fn scan(&self) -> u64 {
+    self.0.scan()
+  }
+
+  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
+    self.0.range(from, to)
+  }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[path = "memtable/surreal.rs"]
+mod surreal;
+
 struct Bench<'c> {
   criterion: &'c mut Criterion,
   data: &'c Data,
@@ -473,9 +523,9 @@ impl Bench<'_> {
           b.iter_custom(|iters| {
             let mut took = Duration::ZERO;
             for _ in 0..iters {
-              let map = T::new(entries);
+              let mut map = T::new(entries);
               let start = Instant::now();
-              map.insert_all(black_box(keys), 0..entries);
+              map.load(black_box(keys), 0..entries);
               took += start.elapsed();
               assert_eq!(map.scan(), wanted);
             }
@@ -492,8 +542,8 @@ impl Bench<'_> {
     }
     let data = self.data;
     let entries = data.entries();
-    let map = T::new(entries);
-    map.insert_all(&data.keys, 0..entries);
+    let mut map = T::new(entries);
+    map.load(&data.keys, 0..entries);
 
     let wanted = data.keys.digest(0..entries);
     self.row("get_hit", entries, |group| {
@@ -556,6 +606,9 @@ impl Bench<'_> {
 
   /// Four threads go on filling the map.
   fn write_together<T: Table>(&mut self) {
+    if T::ONE_WRITER {
+      return;
+    }
     let data = self.data;
     let entries = data.entries();
     let inserts = WRITERS * THREAD_INSERTS;
@@ -586,6 +639,9 @@ impl Bench<'_> {
 
   /// One thread goes on filling the map, and three look up what was there before.
   fn write_and_read<T: Table>(&mut self) {
+    if T::ONE_WRITER {
+      return;
+    }
     let data = self.data;
     let entries = data.entries();
     let work = THREAD_INSERTS + READERS * THREAD_LOOKUPS;
@@ -647,11 +703,17 @@ fn sizes() -> Vec<usize> {
   sizes
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use surreal::{Artmap, ArtmapInserter, ArtmapVersions, Ferntree, Vart};
+
 /// Calls a method of `Bench` for every map that can hold the keys.
 macro_rules! every_table {
   ($bench:ident.$method:ident) => {
     every_table!($bench.$method: Skl, SklWriter, SklDynamic, SklVersions);
-    every_table!($bench.$method: CrossbeamArray, CrossbeamBoxed, ArenaSkiplist);
+    every_table!($bench.$method: CrossbeamArray, CrossbeamBoxed);
+    every_table!($bench.$method: ArenaSkiplist, ArenaSkiplistInserter);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    every_table!($bench.$method: Ferntree, Artmap, ArtmapVersions, ArtmapInserter, Vart);
   };
   ($bench:ident.$method:ident: $($table:ident),+) => {$(
     if $table::holds($bench.data.keys.key_len) {

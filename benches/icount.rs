@@ -29,9 +29,9 @@ mod driver {
 
   use super::common::{
     build_generic_unique_fixture, build_mvcc_fixture, build_prefix_keys, run_skl_dynamic_insert,
-    run_skl_generic_get_hit, run_skl_generic_get_miss, run_skl_generic_insert,
-    run_skl_generic_prefix_insert, run_skl_generic_range_scan, run_skl_mvcc_get_hit,
-    run_skl_mvcc_insert, WorkloadData,
+    run_skl_freelist_overwrite_churn, run_skl_generic_get_hit, run_skl_generic_get_miss,
+    run_skl_generic_insert, run_skl_generic_prefix_insert, run_skl_generic_range_scan,
+    run_skl_generic_writer_insert, run_skl_mvcc_get_hit, run_skl_mvcc_insert, WorkloadData,
   };
 
   const INSERT_N: usize = 512;
@@ -182,6 +182,9 @@ mod driver {
     GetMiss,
     RangeScan,
     MvccGetHit,
+    WriterSeqInsert,
+    WriterRandInsert,
+    FreelistOverwriteChurn,
   }
 
   struct Case {
@@ -236,6 +239,21 @@ mod driver {
       kind: CaseKind::MvccGetHit,
       expect_zero_alloc: true,
     },
+    Case {
+      name: "writer_seq_insert",
+      kind: CaseKind::WriterSeqInsert,
+      expect_zero_alloc: false,
+    },
+    Case {
+      name: "writer_rand_insert",
+      kind: CaseKind::WriterRandInsert,
+      expect_zero_alloc: false,
+    },
+    Case {
+      name: "freelist_overwrite_churn",
+      kind: CaseKind::FreelistOverwriteChurn,
+      expect_zero_alloc: false,
+    },
   ];
 
   /// Per-case prebuilt fixture so single-case Callgrind invocations avoid constructing unrelated
@@ -260,7 +278,12 @@ mod driver {
   impl Fixture {
     fn build(kind: CaseKind) -> Self {
       match kind {
-        CaseKind::SeqInsert | CaseKind::RandInsert | CaseKind::DynamicRandInsert => {
+        CaseKind::SeqInsert
+        | CaseKind::RandInsert
+        | CaseKind::DynamicRandInsert
+        | CaseKind::WriterSeqInsert
+        | CaseKind::WriterRandInsert
+        | CaseKind::FreelistOverwriteChurn => {
           Self::Insert(WorkloadData::generate(INSERT_N, 1, 1, 1))
         }
         CaseKind::RandInsertFastCompress => Self::PrefixInsert {
@@ -324,6 +347,19 @@ mod driver {
       (CaseKind::MvccGetHit, Fixture::MvccRead { data, map }) => {
         run_skl_mvcc_get_hit(black_box(map), black_box(data))
       }
+      (CaseKind::WriterSeqInsert, Fixture::Insert(data)) => run_skl_generic_writer_insert(
+        black_box(&data.seq_keys),
+        black_box(&data.values),
+        CompressionPolicy::None,
+      ),
+      (CaseKind::WriterRandInsert, Fixture::Insert(data)) => run_skl_generic_writer_insert(
+        black_box(&data.rand_keys),
+        black_box(&data.values),
+        CompressionPolicy::None,
+      ),
+      (CaseKind::FreelistOverwriteChurn, Fixture::Insert(data)) => {
+        run_skl_freelist_overwrite_churn(black_box(&data.rand_keys), black_box(&data.values))
+      }
       _ => unreachable!("fixture matches case kind"),
     }
   }
@@ -343,6 +379,20 @@ mod driver {
       if first == 0 || first != second {
         eprintln!(
           "icount check failed for `{}`: checksums ({first:#x}, {second:#x}) must be deterministic and non-zero",
+          case.name
+        );
+        process::exit(1);
+      }
+      // A writer must leave the same map behind as the plain inserts.
+      let plain = match case.kind {
+        CaseKind::WriterSeqInsert => CaseKind::SeqInsert,
+        CaseKind::WriterRandInsert => CaseKind::RandInsert,
+        _ => continue,
+      };
+      let expected = run_once(plain, &fixture);
+      if first != expected {
+        eprintln!(
+          "icount check failed for `{}`: checksum {first:#x}, but plain inserts give {expected:#x}",
           case.name
         );
         process::exit(1);

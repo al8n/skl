@@ -427,13 +427,13 @@ pub fn run_skl_dynamic_writer_insert(
   black_box(checksum)
 }
 
-/// Exercises `Freelist::Optimistic` 224-bin recycling through repeated 32-byte vacant-key
-/// `get_or_insert_with_builders` conflicts, `Writer::flush` chunk returns, and value overwrites.
+/// Exercises the free list through repeated 32-byte vacant-key `get_or_insert_with_builders`
+/// conflicts, `Writer::flush` chunk returns, and value overwrites.
 pub fn run_skl_freelist_overwrite_churn(keys: &[[u8; KEY_LEN]], values: &[[u8; VAL_LEN]]) -> u64 {
   const CHURN_KEY_LEN: usize = KEY_LEN * 2;
   let map = GenericBuilder::<Ascend>::new()
     .with_capacity(arena_capacity_for(keys.len() * 3))
-    .with_freelist(Freelist::Optimistic)
+    .with_freelist(Freelist::Pessimistic)
     .alloc::<GenericSkipMap<[u8], [u8]>>()
     .expect("allocate freelist churn SkipMap");
   let mut writer = map.writer().expect("create churn writer");

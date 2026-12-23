@@ -7,7 +7,7 @@ name: Benchmarks
 #                    and `icount --list / --check / --alloc --check`
 #   icount           dual-arch Linux (x86_64 + aarch64): single-CGU shared-lock Valgrind Callgrind
 #                    (`Ir, Dr, Dw, D1mr, DLmr, Bc, Bcm`) via two-point k1/k2 differencing plus
-#                    exact zero-noise allocation counts across all 9 `skl` workloads
+#                    exact zero-noise allocation counts across all `skl` workloads
 #   ab               dual-arch Linux (x86_64 + aarch64): same-runner alternating ABBA Criterion
 #                    comparison across `skl_bench`, optional A/A noise control (`control=true`) and
 #                    binary SHA-256 + `llvm-nm`/`llvm-objdump` capture (`disasm=true`)

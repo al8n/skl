@@ -63,7 +63,7 @@ dbutils = { version = "0.14", default-features = false }
 
 either = { version = "1", default-features = false }
 
-rarena-allocator = { git = "https://github.com/al8n/rarena.git", rev = "193425037f7cda0dd29e811ee20d5db24dd91090", default-features = false, features = ["offset"] }
+rarena-allocator = { git = "https://github.com/al8n/rarena.git", rev = "cb7bea722507067cdb222c9e5fa67a1ff2bb22bd", default-features = false, features = ["offset"] }
 viewit = "0.1.5"
 paste = "1"
 

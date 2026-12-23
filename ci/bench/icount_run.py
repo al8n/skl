@@ -387,8 +387,6 @@ def render_markdown(doc: dict[str, Any]) -> str:
     )
     if meta.get("only_base"):
         lines.append("- only base declared: " + ", ".join(f"`{c}`" for c in meta["only_base"]))
-    if meta.get("only_head"):
-        lines.append("- only head declared: " + ", ".join(f"`{c}`" for c in meta["only_head"]))
 
     lines += [
         "",
@@ -428,6 +426,23 @@ def render_markdown(doc: dict[str, Any]) -> str:
             f"{b['Bcm']:,.1f} | {h['Bcm']:,.1f} |"
         )
     lines += ["", "</details>", ""]
+
+    head_only = doc.get("head_only", [])
+    if head_only:
+        lines += [
+            "### Cases that only head has (no gate)",
+            "",
+            "| case | Ir | Dr | Dw | D1mr | DLmr | Bc | Bcm | allocs | bytes | peak |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for row in head_only:
+            h, a = row["callgrind"], row["alloc"]
+            lines.append(
+                f"| `{md_escape(row['case'])}` | {h['Ir']:,.1f} | {h['Dr']:,.1f} | {h['Dw']:,.1f} | "
+                f"{h['D1mr']:,.1f} | {h['DLmr']:,.1f} | {h['Bc']:,.1f} | {h['Bcm']:,.1f} | "
+                f"{a['alloc_count']:,} | {a['alloc_bytes']:,} | {a['peak_bytes']:,} |"
+            )
+        lines.append("")
 
     lines += [
         "### Zero-noise Allocation Counts (counting global allocator)",
@@ -1060,13 +1075,14 @@ def run_icount(args: argparse.Namespace) -> int:
             except re.error as err:
                 die(f"invalid `--filter` regex `{args.filter}`: {err}")
             common = [c for c in common if rx.search(c)]
-            if not common:
+            only_head = [c for c in only_head if rx.search(c)]
+            if not common and not only_head:
                 die(f"`--filter {args.filter}` matched zero icount cases")
 
         alloc_base = run_alloc_deterministic(base_bin, "base")
         alloc_head = run_alloc_deterministic(head_bin, "head")
-        for case in common:
-            if case not in alloc_base or case not in alloc_head:
+        for case in common + only_head:
+            if case not in alloc_head or (case in base_set and case not in alloc_base):
                 die(f"case `{case}` missing from `--alloc` output")
 
         cg_base: dict[str, dict[str, float]] = {}
@@ -1078,6 +1094,16 @@ def run_icount(args: argparse.Namespace) -> int:
             cg_head[case] = run_callgrind_case(
                 "head", head_bin, case, idx, args.k1, args.k2, cg_dir, args.timeout
             )
+        head_only = [
+            {
+                "case": case,
+                "callgrind": run_callgrind_case(
+                    "head", head_bin, case, idx, args.k1, args.k2, cg_dir, args.timeout
+                ),
+                "alloc": alloc_head[case],
+            }
+            for idx, case in enumerate(only_head, start=len(common))
+        ]
 
         evaluation = evaluate_results(
             common,
@@ -1104,7 +1130,6 @@ def run_icount(args: argparse.Namespace) -> int:
                 "host_triple": host_triple,
                 "host": host_facts,
                 "only_base": only_base,
-                "only_head": only_head,
                 "gate": {
                     "max_ir_regression_pct": args.max_ir_regression_pct,
                     "max_alloc_count_delta": args.max_alloc_count_delta,
@@ -1112,6 +1137,7 @@ def run_icount(args: argparse.Namespace) -> int:
                 },
             },
             "evaluation": evaluation,
+            "head_only": head_only,
         }
 
         if args.json_out:
@@ -1454,7 +1480,6 @@ def selftest() -> int:
                 "host_triple": "x86_64-unknown-linux-gnu",
                 "host": {"cpu": "EPYC", "arch": "x86_64", "os": "Ubuntu", "valgrind": "valgrind-3.22"},
                 "only_base": [],
-                "only_head": [],
                 "gate": {
                     "max_ir_regression_pct": 2.0,
                     "max_alloc_count_delta": 0,
@@ -1462,6 +1487,13 @@ def selftest() -> int:
                 },
             },
             "evaluation": res_self_ok,
+            "head_only": [
+                {
+                    "case": "new|case",
+                    "callgrind": {ev: 1234.5 for ev in CALLGRIND_METRICS},
+                    "alloc": {key: 7 for key in ALLOC_METRICS},
+                }
+            ],
         }
         md = render_markdown(doc)
         csv_p = os.path.join(root, "icount.csv")
@@ -1473,6 +1505,7 @@ def selftest() -> int:
             "+0.000%" in md and "Zero-noise Allocation Counts" in md and "version_scan" in md,
             md,
         )
+        expect("Markdown renders a case that only head has", "| `new\\|case` | 1,234.5 |" in md, md)
         expect("CSV and JSON files written", os.path.isfile(csv_p) and os.path.isfile(json_p))
     finally:
         shutil.rmtree(root, ignore_errors=True)

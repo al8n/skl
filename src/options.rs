@@ -135,9 +135,9 @@ impl Options {
   /// but yes, this means that one `SkipMap` will have one page are locked in memory,
   /// and will not be swapped out. So, this is a trade-off between performance and memory usage.
   ///
-  /// Default is `true`.
+  /// Default is `false`.
   ///
-  /// This configuration has no effect on windows and vec backed ARENA.
+  /// This configuration has no effect on a vec backed ARENA. On Windows, opening a file with it fails.
   ///
   /// ## Example
   ///
@@ -175,14 +175,24 @@ impl Options {
 
   /// Set the [`Freelist`] kind of the [`Arena`](crate::traits::Arena).
   ///
-  /// The default value is [`Freelist::None`].
+  /// The default value is [`Freelist::None`], and a memtable needs no other. A map never frees what
+  /// it has published, because a reader may still hold it: a replaced value only counts as
+  /// [`discarded`](crate::traits::Arena::discarded). A list can therefore recycle nothing but the
+  /// bytes of what did not happen: an insert that lost its race, a key builder whose key is already
+  /// in the map, the unused end of a writer's chunk. Without a list, the arena takes such bytes back
+  /// as long as nothing was allocated after them, which is the usual case.
+  ///
+  /// Use [`Freelist::Pessimistic`] for a map that lives long and often runs into keys that it already
+  /// has, through `get_or_insert_with_builders` and its like. Every span that goes into the list
+  /// costs a lock, and a map in a file keeps the list there, where a crash can damage it: see
+  /// [`with_recovery_mode`](Self::with_recovery_mode).
   ///
   /// ## Example
   ///
   /// ```
   /// use skl::{Options, options::Freelist};
   ///
-  /// let opts = Options::new().with_freelist(Freelist::Optimistic);
+  /// let opts = Options::new().with_freelist(Freelist::Pessimistic);
   /// ```
   #[inline]
   pub const fn with_freelist(mut self, freelist: Freelist) -> Self {
@@ -484,9 +494,9 @@ impl Options {
   /// ```rust
   /// use skl::{Options, options::Freelist};
   ///
-  /// let opts = Options::new().with_freelist(Freelist::Optimistic);
+  /// let opts = Options::new().with_freelist(Freelist::Pessimistic);
   ///
-  /// assert_eq!(opts.freelist(), Freelist::Optimistic);
+  /// assert_eq!(opts.freelist(), Freelist::Pessimistic);
   /// ```
   #[inline]
   pub const fn freelist(&self) -> Freelist {
@@ -598,9 +608,9 @@ macro_rules! __builder_opts {
     /// but yes, this means that one `SkipMap` will have one page are locked in memory,
     /// and will not be swapped out. So, this is a trade-off between performance and memory usage.
     ///
-    /// Default is `true`.
+    /// Default is `false`.
     ///
-    /// This configuration has no effect on windows and vec backed ARENA.
+    /// This configuration has no effect on a vec backed ARENA. On Windows, opening a file with it fails.
     ///
     /// ## Example
     ///
@@ -638,14 +648,15 @@ macro_rules! __builder_opts {
 
     /// Set the [`Freelist`] kind of the [`Arena`](crate::traits::Arena).
     ///
-    /// The default value is [`Freelist::None`].
+    /// The default value is [`Freelist::None`]. See
+    /// [`Options::with_freelist`](crate::Options::with_freelist) for when another one pays off.
     ///
     /// ## Example
     ///
     /// ```
     #[doc = concat!("use skl::{", stringify!($mod), "::", stringify!($name), ", options::Freelist};")]
     ///
-    #[doc = concat!("let opts: ", stringify!($name), " = ", stringify!($name), "::new().with_freelist(Freelist::Optimistic);")]
+    #[doc = concat!("let opts: ", stringify!($name), " = ", stringify!($name), "::new().with_freelist(Freelist::Pessimistic);")]
     /// ```
     #[inline]
     pub const fn with_freelist(mut self, freelist: Freelist) -> Self {
@@ -947,9 +958,9 @@ macro_rules! __builder_opts {
     /// ```rust
     #[doc = concat!("use skl::{", stringify!($mod), "::", stringify!($name), ", options::Freelist};")]
     ///
-    #[doc = concat!("let opts: ", stringify!($name), " = ", stringify!($name), "::new().with_freelist(Freelist::Optimistic);")]
+    #[doc = concat!("let opts: ", stringify!($name), " = ", stringify!($name), "::new().with_freelist(Freelist::Pessimistic);")]
     ///
-    /// assert_eq!(opts.freelist(), Freelist::Optimistic);
+    /// assert_eq!(opts.freelist(), Freelist::Pessimistic);
     /// ```
     #[inline]
     pub const fn freelist(&self) -> Freelist {

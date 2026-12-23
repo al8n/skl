@@ -159,6 +159,11 @@ trait Map: Sync + Sized {
 
   fn new(entries: usize) -> Self;
 
+  /// The same with pages of 2 MiB.
+  fn new_huge(_entries: usize) -> Option<Self> {
+    None
+  }
+
   fn fill(&self, keys: &Keys, part: Range<usize>, seed: u64, own: Own);
 
   fn find(&self, key: &[u8]) -> Option<u64>;
@@ -196,7 +201,11 @@ impl<const TAG: u8, const BACK: u8, const P: u8> Map for List<TAG, BACK, P> {
   }
 
   fn new(entries: usize) -> Self {
-    List::new(entries * 112 + (1 << 20))
+    List::new(entries * 112 + (1 << 20), false)
+  }
+
+  fn new_huge(entries: usize) -> Option<Self> {
+    Some(List::new(entries * 112 + (1 << 20), true))
   }
 
   fn fill(&self, keys: &Keys, part: Range<usize>, seed: u64, own: Own) {
@@ -390,6 +399,25 @@ fn alone<M: Map>(data: &Data) {
   for (way, work) in scans.into_iter().enumerate().take(M::SCANS) {
     row::<M>(data, work, entries, || {
       timed(|| assert_eq!(black_box(&map).sum(way), data.sum))
+    });
+  }
+
+  if M::new_huge(1).is_some() {
+    let new = || {
+      let map = M::new_huge(entries).unwrap();
+      let took = timed(|| map.fill(black_box(&data.keys), 0..entries, 1, Own::Nothing));
+      (map, took)
+    };
+    row::<M>(data, "insert random, huge pages", entries, || new().1);
+    let (map, _) = new();
+    row::<M>(data, "get hit, huge pages", entries, || {
+      timed(|| hits(&map, data))
+    });
+    row::<M>(data, "get hit, 8 at once, huge pages", entries, || {
+      timed(|| assert_eq!(map.find_many(8, black_box(&data.hits)), data.sum))
+    });
+    row::<M>(data, "scan, huge pages", entries, || {
+      timed(|| assert_eq!(black_box(&map).sum(0), data.sum))
     });
   }
 }

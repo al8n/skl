@@ -2,7 +2,7 @@
 //! decide is a constant, so that every choice can be measured by itself.
 
 use std::{
-  alloc::{alloc_zeroed, dealloc, Layout},
+  alloc::{alloc, dealloc, Layout},
   cmp::Ordering as Order,
   mem::MaybeUninit,
   slice,
@@ -265,11 +265,23 @@ impl<const TAG: u8, const BACK: u8, const P: u8> List<TAG, BACK, P> {
   /// From the lowest link of a node to its key.
   const KEY: usize = if TAG == IN_NODE { 32 } else { 24 };
 
-  pub fn new(bytes: usize) -> Self {
-    let layout = Layout::from_size_align(bytes, 8).unwrap();
+  /// `huge` asks the system for pages of 2 MiB.
+  pub fn new(bytes: usize, huge: bool) -> Self {
+    let align = if huge { 2 << 20 } else { 8 };
+    let layout = Layout::from_size_align(bytes.next_multiple_of(align), align).unwrap();
     // SAFETY: The size is not zero.
-    let base = unsafe { alloc_zeroed(layout) };
+    let base = unsafe { alloc(layout) };
     assert!(!base.is_null());
+    #[cfg(target_os = "linux")]
+    if huge {
+      extern "C" {
+        fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+      }
+      const MADV_HUGEPAGE: i32 = 14;
+      // SAFETY: The advice changes nothing but the size of the pages.
+      let failed = unsafe { madvise(base, layout.size(), MADV_HUGEPAGE) };
+      assert_eq!(failed, 0, "no huge pages");
+    }
     let end = (8 * (MAX_HEIGHT - 1) + Self::KEY) as u32;
     let lowest = 8 * (MAX_HEIGHT as u32 - 1);
     let list = Self {

@@ -15,9 +15,9 @@ use core::cmp::Ordering;
 /// `K` is what a key is read as: a `&str`, a number, or a view of one's own. `Q` is what one looks
 /// for: a key, if nothing else is said.
 ///
-/// Two entries can have different keys that are equivalent. A search finds the first of them, and a
-/// walk gives only that one. So a key can have a version of its own inside, and whoever reads sees the
-/// newest.
+/// Two entries can have different keys that are equivalent. The first of them speaks for all: a search
+/// finds it, a walk gives no other one, and if it is a removal, the key is gone. So a key can have a
+/// version of its own inside, and whoever reads sees the newest.
 ///
 /// ```
 /// use keyway::Equivalentor;

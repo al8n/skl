@@ -1,11 +1,11 @@
 use core::ops::{Bound, RangeBounds};
 
 use dbutils::{
-  equivalentor::{TypeRefComparator, TypeRefQueryComparator, TypeRefQueryRangeComparator},
+  equivalentor::{TypeRefComparator, TypeRefQueryComparator},
   types::{LazyRef, Type},
 };
 
-use crate::{allocator::Node, generic::State, Transfer};
+use crate::{allocator::Node, generic::State, ScanAction, Transfer};
 
 use super::super::{Allocator, EntryRef, NodePointer, RefCounter, SkipList, Version};
 
@@ -146,40 +146,48 @@ where
         },
       };
 
+      let check_start = self.head.is_none();
+      let end_bound = self.range.end_bound();
+      let start_bound = self.range.start_bound();
+
+      let check_upper = |nk: &K::Ref<'a>| -> bool {
+        match &self.tail {
+          Some(t) => below_upper_bound(&self.map.cmp, &Bound::Excluded(t.key()), nk),
+          None => below_upper_bound_compare(&self.map.cmp, &end_bound, nk),
+        }
+      };
+
       self.head = if self.all_versions {
         self.map.move_to_next(&mut next_head, self.version, |nk| {
-          self.map.cmp.query_compare_contains(&self.range, nk)
+          if !check_upper(nk) {
+            return ScanAction::Stop;
+          }
+          if check_start && !above_lower_bound_compare(&self.map.cmp, &start_bound, nk) {
+            return ScanAction::Skip;
+          }
+          ScanAction::Accept
         })
       } else {
         self
           .map
           .move_to_next_maximum_version(&mut next_head, self.version, |nk| {
             if let Some(ref head) = self.head {
-              !self.map.cmp.equivalent_refs(head.key(), nk)
-                && self.map.cmp.query_compare_contains(&self.range, nk)
-            } else {
-              self.map.cmp.query_compare_contains(&self.range, nk)
+              if self.map.cmp.equivalent_refs(head.key(), nk) {
+                return ScanAction::Skip;
+              }
             }
+            if !check_upper(nk) {
+              return ScanAction::Stop;
+            }
+            if check_start && !above_lower_bound_compare(&self.map.cmp, &start_bound, nk) {
+              return ScanAction::Skip;
+            }
+            ScanAction::Accept
           })
       };
 
-      if let Some(ref h) = self.head {
-        match &self.tail {
-          Some(t) => {
-            let bound = Bound::Excluded(t.key());
-            if !below_upper_bound(&self.map.cmp, &bound, h.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-          None => {
-            let bound = self.range.end_bound();
-            if !below_upper_bound_compare(&self.map.cmp, &bound, h.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-        }
+      if self.head.is_none() {
+        self.tail = None;
       }
 
       self.head.clone()
@@ -205,40 +213,48 @@ where
         },
       };
 
+      let check_end = self.tail.is_none();
+      let start_bound = self.range.start_bound();
+      let end_bound = self.range.end_bound();
+
+      let check_lower = |nk: &K::Ref<'a>| -> bool {
+        match &self.head {
+          Some(h) => above_lower_bound(&self.map.cmp, &Bound::Excluded(h.key()), nk),
+          None => above_lower_bound_compare(&self.map.cmp, &start_bound, nk),
+        }
+      };
+
       self.tail = if self.all_versions {
         self.map.move_to_prev(&mut next_tail, self.version, |nk| {
-          self.map.cmp.query_compare_contains(&self.range, nk)
+          if !check_lower(nk) {
+            return ScanAction::Stop;
+          }
+          if check_end && !below_upper_bound_compare(&self.map.cmp, &end_bound, nk) {
+            return ScanAction::Skip;
+          }
+          ScanAction::Accept
         })
       } else {
         self
           .map
           .move_to_prev_maximum_version(&mut next_tail, self.version, |nk| {
             if let Some(ref tail) = self.tail {
-              !self.map.cmp.equivalent_refs(tail.key(), nk)
-                && self.map.cmp.query_compare_contains(&self.range, nk)
-            } else {
-              self.map.cmp.query_compare_contains(&self.range, nk)
+              if self.map.cmp.equivalent_refs(tail.key(), nk) {
+                return ScanAction::Skip;
+              }
             }
+            if !check_lower(nk) {
+              return ScanAction::Stop;
+            }
+            if check_end && !below_upper_bound_compare(&self.map.cmp, &end_bound, nk) {
+              return ScanAction::Skip;
+            }
+            ScanAction::Accept
           })
       };
 
-      if let Some(ref t) = self.tail {
-        match &self.head {
-          Some(h) => {
-            let bound = Bound::Excluded(h.key());
-            if !above_lower_bound(&self.map.cmp, &bound, t.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-          None => {
-            let bound = self.range.start_bound();
-            if !above_lower_bound_compare(&self.map.cmp, &bound, t.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-        }
+      if self.tail.is_none() {
+        self.head = None;
       }
 
       self.tail.clone()
@@ -327,15 +343,13 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_next(&mut n, self.version, |nk| {
-          self.map.cmp.query_compare_contains(&self.range, nk)
-        })
+        self
+          .map
+          .move_to_next(&mut n, self.version, |nk| self.check_forward_bounds(nk))
       } else {
         self
           .map
-          .move_to_next_maximum_version(&mut n, self.version, |nk| {
-            self.map.cmp.query_compare_contains(&self.range, nk)
-          })
+          .move_to_next_maximum_version(&mut n, self.version, |nk| self.check_forward_bounds(nk))
       }
     }
   }
@@ -357,15 +371,13 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_next(&mut n, self.version, |nk| {
-          self.map.cmp.query_compare_contains(&self.range, nk)
-        })
+        self
+          .map
+          .move_to_next(&mut n, self.version, |nk| self.check_forward_bounds(nk))
       } else {
         self
           .map
-          .move_to_next_maximum_version(&mut n, self.version, |nk| {
-            self.map.cmp.query_compare_contains(&self.range, nk)
-          })
+          .move_to_next_maximum_version(&mut n, self.version, |nk| self.check_forward_bounds(nk))
       }
     }
   }
@@ -387,15 +399,13 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_prev(&mut n, self.version, |nk| {
-          self.map.cmp.query_compare_contains(&self.range, nk)
-        })
+        self
+          .map
+          .move_to_prev(&mut n, self.version, |nk| self.check_backward_bounds(nk))
       } else {
         self
           .map
-          .move_to_prev_maximum_version(&mut n, self.version, |nk| {
-            self.map.cmp.query_compare_contains(&self.range, nk)
-          })
+          .move_to_prev_maximum_version(&mut n, self.version, |nk| self.check_backward_bounds(nk))
       }
     }
   }
@@ -417,17 +427,37 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_prev(&mut n, self.version, |nk| {
-          self.map.cmp.query_compare_contains(&self.range, nk)
-        })
+        self
+          .map
+          .move_to_prev(&mut n, self.version, |nk| self.check_backward_bounds(nk))
       } else {
         self
           .map
-          .move_to_prev_maximum_version(&mut n, self.version, |nk| {
-            self.map.cmp.query_compare_contains(&self.range, nk)
-          })
+          .move_to_prev_maximum_version(&mut n, self.version, |nk| self.check_backward_bounds(nk))
       }
     }
+  }
+
+  #[inline]
+  fn check_forward_bounds(&self, nk: &K::Ref<'a>) -> ScanAction {
+    if !below_upper_bound_compare(&self.map.cmp, &self.range.end_bound(), nk) {
+      return ScanAction::Stop;
+    }
+    if !above_lower_bound_compare(&self.map.cmp, &self.range.start_bound(), nk) {
+      return ScanAction::Skip;
+    }
+    ScanAction::Accept
+  }
+
+  #[inline]
+  fn check_backward_bounds(&self, nk: &K::Ref<'a>) -> ScanAction {
+    if !above_lower_bound_compare(&self.map.cmp, &self.range.start_bound(), nk) {
+      return ScanAction::Stop;
+    }
+    if !below_upper_bound_compare(&self.map.cmp, &self.range.end_bound(), nk) {
+      return ScanAction::Skip;
+    }
+    ScanAction::Accept
   }
 
   #[inline]

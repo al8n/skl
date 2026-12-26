@@ -147,14 +147,14 @@ where
         nd = self.list.get_next(nd, 0);
         self
           .list
-          .move_to_next(&mut nd, self.query_version, |_| true)
+          .move_to_next(&mut nd, self.query_version, |_| crate::ScanAction::Accept)
       }
     } else {
       unsafe {
         nd = self.list.get_next(nd, 0);
         self
           .list
-          .move_to_next_maximum_version(&mut nd, self.query_version, |_| true)
+          .move_to_next_maximum_version(&mut nd, self.query_version, |_| crate::ScanAction::Accept)
       }
     }
   }
@@ -166,14 +166,14 @@ where
         nd = self.list.get_prev(nd, 0);
         self
           .list
-          .move_to_prev(&mut nd, self.query_version, |_| true)
+          .move_to_prev(&mut nd, self.query_version, |_| crate::ScanAction::Accept)
       }
     } else {
       unsafe {
         nd = self.list.get_prev(nd, 0);
         self
           .list
-          .move_to_prev_maximum_version(&mut nd, self.query_version, |_| true)
+          .move_to_prev_maximum_version(&mut nd, self.query_version, |_| crate::ScanAction::Accept)
       }
     }
   }

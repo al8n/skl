@@ -1,10 +1,10 @@
 use super::{Allocator, EntryRef, NodePointer, RefCounter, SkipList, Version};
-use crate::{allocator::Node, State, Transfer};
+use crate::{allocator::Node, ScanAction, State, Transfer};
 use core::{
   borrow::Borrow,
   ops::{Bound, RangeBounds},
 };
-use dbutils::equivalentor::{BytesComparator, BytesRangeComparator};
+use dbutils::equivalentor::BytesComparator;
 
 /// An iterator over the skipmap (this iterator will yields all versions). The current state of the iterator can be cloned by
 /// simply value copying the struct.
@@ -168,18 +168,19 @@ where
       };
 
       let next_head = if self.all_versions {
-        self
-          .map
-          .move_to_next(&mut next_head, self.version, |nk| self.check_bounds(nk))
+        self.map.move_to_next(&mut next_head, self.version, |nk| {
+          self.check_forward_bounds(nk)
+        })
       } else {
         self
           .map
           .move_to_next_maximum_version(&mut next_head, self.version, |nk| {
             if let Some(ref head) = self.head {
-              !self.map.cmp.equivalent(head.key(), nk) && self.check_bounds(nk)
-            } else {
-              self.check_bounds(nk)
+              if self.map.cmp.equivalent(head.key(), nk) {
+                return ScanAction::Skip;
+              }
             }
+            self.check_forward_bounds(nk)
           })
       };
 
@@ -216,18 +217,19 @@ where
       };
 
       let next_tail = if self.all_versions {
-        self
-          .map
-          .move_to_prev(&mut next_tail, self.version, |nk| self.check_bounds(nk))
+        self.map.move_to_prev(&mut next_tail, self.version, |nk| {
+          self.check_backward_bounds(nk)
+        })
       } else {
         self
           .map
           .move_to_prev_maximum_version(&mut next_tail, self.version, |nk| {
             if let Some(ref tail) = self.tail {
-              !self.map.cmp.equivalent(tail.key(), nk) && self.check_bounds(nk)
-            } else {
-              self.check_bounds(nk)
+              if self.map.cmp.equivalent(tail.key(), nk) {
+                return ScanAction::Skip;
+              }
             }
+            self.check_backward_bounds(nk)
           })
       };
 
@@ -274,39 +276,59 @@ where
         },
       };
 
+      let end_bound = match &self.tail {
+        Some(t) => Bound::Excluded(t.key()),
+        None => self.range.as_ref().unwrap().end_bound().map(|b| b.borrow()),
+      };
+      let check_start = self.head.is_none();
+
       self.head = if self.all_versions {
-        self
-          .map
-          .move_to_next(&mut next_head, self.version, |nk| self.check_bounds(nk))
+        self.map.move_to_next(&mut next_head, self.version, |nk| {
+          if !below_upper_bound_compare(&self.map.cmp, end_bound, nk) {
+            return ScanAction::Stop;
+          }
+          if check_start {
+            let start_bound = self
+              .range
+              .as_ref()
+              .unwrap()
+              .start_bound()
+              .map(|b| b.borrow());
+            if !above_lower_bound_compare(&self.map.cmp, start_bound, nk) {
+              return ScanAction::Skip;
+            }
+          }
+          ScanAction::Accept
+        })
       } else {
         self
           .map
           .move_to_next_maximum_version(&mut next_head, self.version, |nk| {
             if let Some(ref head) = self.head {
-              !self.map.cmp.equivalent(head.key(), nk) && self.check_bounds(nk)
-            } else {
-              self.check_bounds(nk)
+              if self.map.cmp.equivalent(head.key(), nk) {
+                return ScanAction::Skip;
+              }
             }
+            if !below_upper_bound_compare(&self.map.cmp, end_bound, nk) {
+              return ScanAction::Stop;
+            }
+            if check_start {
+              let start_bound = self
+                .range
+                .as_ref()
+                .unwrap()
+                .start_bound()
+                .map(|b| b.borrow());
+              if !above_lower_bound_compare(&self.map.cmp, start_bound, nk) {
+                return ScanAction::Skip;
+              }
+            }
+            ScanAction::Accept
           })
       };
 
-      if let Some(ref h) = self.head {
-        match &self.tail {
-          Some(t) => {
-            let bound = Bound::Excluded(t.key());
-            if !below_upper_bound(&self.map.cmp, bound, h.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-          None => {
-            let bound = self.range.as_ref().unwrap().end_bound().map(|b| b.borrow());
-            if !below_upper_bound_compare(&self.map.cmp, bound, h.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-        }
+      if self.head.is_none() {
+        self.tail = None;
       }
 
       self.head
@@ -332,44 +354,54 @@ where
         },
       };
 
+      let start_bound = match &self.head {
+        Some(h) => Bound::Excluded(h.key()),
+        None => self
+          .range
+          .as_ref()
+          .unwrap()
+          .start_bound()
+          .map(|b| b.borrow()),
+      };
+      let check_end = self.tail.is_none();
+
       self.tail = if self.all_versions {
-        self
-          .map
-          .move_to_prev(&mut next_tail, self.version, |nk| self.check_bounds(nk))
+        self.map.move_to_prev(&mut next_tail, self.version, |nk| {
+          if !above_lower_bound_compare(&self.map.cmp, start_bound, nk) {
+            return ScanAction::Stop;
+          }
+          if check_end {
+            let end_bound = self.range.as_ref().unwrap().end_bound().map(|b| b.borrow());
+            if !below_upper_bound_compare(&self.map.cmp, end_bound, nk) {
+              return ScanAction::Skip;
+            }
+          }
+          ScanAction::Accept
+        })
       } else {
         self
           .map
           .move_to_prev_maximum_version(&mut next_tail, self.version, |nk| {
             if let Some(ref tail) = self.tail {
-              !self.map.cmp.equivalent(tail.key(), nk) && self.check_bounds(nk)
-            } else {
-              self.check_bounds(nk)
+              if self.map.cmp.equivalent(tail.key(), nk) {
+                return ScanAction::Skip;
+              }
             }
+            if !above_lower_bound_compare(&self.map.cmp, start_bound, nk) {
+              return ScanAction::Stop;
+            }
+            if check_end {
+              let end_bound = self.range.as_ref().unwrap().end_bound().map(|b| b.borrow());
+              if !below_upper_bound_compare(&self.map.cmp, end_bound, nk) {
+                return ScanAction::Skip;
+              }
+            }
+            ScanAction::Accept
           })
       };
 
-      if let Some(ref t) = self.tail {
-        match &self.head {
-          Some(h) => {
-            let bound = Bound::Excluded(h.key());
-            if !above_lower_bound(&self.map.cmp, bound, t.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-          None => {
-            let bound = self
-              .range
-              .as_ref()
-              .unwrap()
-              .start_bound()
-              .map(|b| b.borrow());
-            if !above_lower_bound_compare(&self.map.cmp, bound, t.key()) {
-              self.head = None;
-              self.tail = None;
-            }
-          }
-        }
+      if self.tail.is_none() {
+        self.head = None;
       }
 
       self.tail
@@ -447,23 +479,13 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_next(&mut n, self.version, |nk| {
-          if let Some(ref range) = self.range {
-            self.map.cmp.compare_contains(range, nk)
-          } else {
-            true
-          }
-        })
+        self
+          .map
+          .move_to_next(&mut n, self.version, |nk| self.check_forward_bounds(nk))
       } else {
         self
           .map
-          .move_to_next_maximum_version(&mut n, self.version, |nk| {
-            if let Some(ref range) = self.range {
-              self.map.cmp.compare_contains(range, nk)
-            } else {
-              true
-            }
-          })
+          .move_to_next_maximum_version(&mut n, self.version, |nk| self.check_forward_bounds(nk))
       }
     }
   }
@@ -484,23 +506,13 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_next(&mut n, self.version, |nk| {
-          if let Some(ref range) = self.range {
-            self.map.cmp.compare_contains(range, nk)
-          } else {
-            true
-          }
-        })
+        self
+          .map
+          .move_to_next(&mut n, self.version, |nk| self.check_forward_bounds(nk))
       } else {
         self
           .map
-          .move_to_next_maximum_version(&mut n, self.version, |nk| {
-            if let Some(ref range) = self.range {
-              self.map.cmp.compare_contains(range, nk)
-            } else {
-              true
-            }
-          })
+          .move_to_next_maximum_version(&mut n, self.version, |nk| self.check_forward_bounds(nk))
       }
     }
   }
@@ -521,23 +533,13 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_prev(&mut n, self.version, |nk| {
-          if let Some(ref range) = self.range {
-            self.map.cmp.compare_contains(range, nk)
-          } else {
-            true
-          }
-        })
+        self
+          .map
+          .move_to_prev(&mut n, self.version, |nk| self.check_backward_bounds(nk))
       } else {
         self
           .map
-          .move_to_prev_maximum_version(&mut n, self.version, |nk| {
-            if let Some(ref range) = self.range {
-              self.map.cmp.compare_contains(range, nk)
-            } else {
-              true
-            }
-          })
+          .move_to_prev_maximum_version(&mut n, self.version, |nk| self.check_backward_bounds(nk))
       }
     }
   }
@@ -558,17 +560,13 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_prev(&mut n, self.version, |nk| {
-          if let Some(ref range) = self.range {
-            self.map.cmp.compare_contains(range, nk)
-          } else {
-            true
-          }
-        })
+        self
+          .map
+          .move_to_prev(&mut n, self.version, |nk| self.check_backward_bounds(nk))
       } else {
         self
           .map
-          .move_to_prev_maximum_version(&mut n, self.version, |nk| self.check_bounds(nk))
+          .move_to_prev_maximum_version(&mut n, self.version, |nk| self.check_backward_bounds(nk))
       }
     }
   }
@@ -588,12 +586,33 @@ where
   }
 
   #[inline]
-  fn check_bounds(&self, nk: &[u8]) -> bool {
+  fn check_forward_bounds(&self, nk: &[u8]) -> ScanAction {
     if let Some(ref range) = self.range {
-      self.map.cmp.compare_contains(range, nk)
-    } else {
-      true
+      let end_bound = range.end_bound().map(|b| b.borrow());
+      if !below_upper_bound_compare(&self.map.cmp, end_bound, nk) {
+        return ScanAction::Stop;
+      }
+      let start_bound = range.start_bound().map(|b| b.borrow());
+      if !above_lower_bound_compare(&self.map.cmp, start_bound, nk) {
+        return ScanAction::Skip;
+      }
     }
+    ScanAction::Accept
+  }
+
+  #[inline]
+  fn check_backward_bounds(&self, nk: &[u8]) -> ScanAction {
+    if let Some(ref range) = self.range {
+      let start_bound = range.start_bound().map(|b| b.borrow());
+      if !above_lower_bound_compare(&self.map.cmp, start_bound, nk) {
+        return ScanAction::Stop;
+      }
+      let end_bound = range.end_bound().map(|b| b.borrow());
+      if !below_upper_bound_compare(&self.map.cmp, end_bound, nk) {
+        return ScanAction::Skip;
+      }
+    }
+    ScanAction::Accept
   }
 }
 
@@ -678,30 +697,12 @@ fn above_lower_bound_compare<C: BytesComparator>(
   }
 }
 
-/// Helper function to check if a value is above a lower bound
-fn above_lower_bound<C: BytesComparator>(cmp: &C, bound: Bound<&[u8]>, other: &[u8]) -> bool {
-  match bound {
-    Bound::Unbounded => true,
-    Bound::Included(key) => cmp.compare(key, other).is_le(),
-    Bound::Excluded(key) => cmp.compare(key, other).is_lt(),
-  }
-}
-
 /// Helper function to check if a value is below an upper bound
 fn below_upper_bound_compare<C: BytesComparator>(
   cmp: &C,
   bound: Bound<&[u8]>,
   other: &[u8],
 ) -> bool {
-  match bound {
-    Bound::Unbounded => true,
-    Bound::Included(key) => cmp.compare(key, other).is_ge(),
-    Bound::Excluded(key) => cmp.compare(key, other).is_gt(),
-  }
-}
-
-/// Helper function to check if a value is below an upper bound
-fn below_upper_bound<C: BytesComparator>(cmp: &C, bound: Bound<&[u8]>, other: &[u8]) -> bool {
   match bound {
     Bound::Unbounded => true,
     Bound::Included(key) => cmp.compare(key, other).is_ge(),

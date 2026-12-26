@@ -23,7 +23,7 @@ use crate::{
   traits::Constructable,
   ty_ref,
   types::{internal::ValuePointer as ValuePointerType, Height},
-  FindResult, Header, Inserter, OffsetSplice, Splice, Transfer, Version,
+  FindResult, Header, Inserter, OffsetSplice, ScanAction, Splice, Transfer, Version,
 };
 
 mod entry;
@@ -552,7 +552,7 @@ where
     &'a self,
     nd: &mut <A::Node as Node>::Pointer,
     version: Version,
-    contains_key: impl Fn(&K::Ref<'a>) -> bool,
+    check_key: impl Fn(&K::Ref<'a>) -> ScanAction,
   ) -> Option<EntryRef<'a, K, V, S, C, A, R>>
   where
     S: Transfer<'a, LazyRef<'a, V>>,
@@ -570,11 +570,21 @@ where
 
         let raw_key = nd.get_key(&self.arena);
         let nk = ty_ref::<K>(raw_key);
-        if contains_key(&nk) {
-          let pointer = nd.get_value_pointer::<A>();
-          let ent =
-            EntryRef::from_node_with_pointer(version, *nd, self, pointer, Some(raw_key), Some(nk));
-          return Some(ent);
+        match check_key(&nk) {
+          ScanAction::Accept => {
+            let pointer = nd.get_value_pointer::<A>();
+            let ent = EntryRef::from_node_with_pointer(
+              version,
+              *nd,
+              self,
+              pointer,
+              Some(raw_key),
+              Some(nk),
+            );
+            return Some(ent);
+          }
+          ScanAction::Skip => {}
+          ScanAction::Stop => return None,
         }
 
         *nd = self.get_prev(*nd, 0);
@@ -586,7 +596,7 @@ where
     &'a self,
     nd: &mut <A::Node as Node>::Pointer,
     version: Version,
-    contains_key: impl Fn(&K::Ref<'a>) -> bool,
+    check_key: impl Fn(&K::Ref<'a>) -> ScanAction,
   ) -> Option<EntryRef<'a, K, V, S, C, A, R>>
   where
     S: Transfer<'a, LazyRef<'a, V>>,
@@ -612,7 +622,7 @@ where
             let raw_key = nd.get_key(&self.arena);
             let nk = ty_ref::<K>(raw_key);
 
-            if contains_key(&nk) {
+            if check_key(&nk) == ScanAction::Accept {
               let pointer = nd.get_value_pointer::<A>();
               let ent = EntryRef::from_node_with_pointer(
                 version,
@@ -635,14 +645,23 @@ where
         let raw_key = nd.get_key(&self.arena);
         let nk = ty_ref::<K>(raw_key);
         let prev_key = ty_ref::<K>(prev.get_key(&self.arena));
-        if (prev.version() > version || !self.cmp.equivalent_refs(&nk, &prev_key))
-          && !nd.tombstone()
-          && contains_key(&nk)
-        {
-          let pointer = nd.get_value_pointer::<A>();
-          let ent =
-            EntryRef::from_node_with_pointer(version, *nd, self, pointer, Some(raw_key), Some(nk));
-          return Some(ent);
+        if prev.version() > version || !self.cmp.equivalent_refs(&nk, &prev_key) {
+          match check_key(&nk) {
+            ScanAction::Accept if !nd.tombstone() => {
+              let pointer = nd.get_value_pointer::<A>();
+              let ent = EntryRef::from_node_with_pointer(
+                version,
+                *nd,
+                self,
+                pointer,
+                Some(raw_key),
+                Some(nk),
+              );
+              return Some(ent);
+            }
+            ScanAction::Stop => return None,
+            _ => {}
+          }
         }
 
         *nd = prev;
@@ -654,7 +673,7 @@ where
     &'a self,
     nd: &mut <A::Node as Node>::Pointer,
     version: Version,
-    contains_key: impl Fn(&K::Ref<'a>) -> bool,
+    check_key: impl Fn(&K::Ref<'a>) -> ScanAction,
   ) -> Option<EntryRef<'a, K, V, S, C, A, R>>
   where
     S: Transfer<'a, LazyRef<'a, V>>,
@@ -673,11 +692,21 @@ where
         let raw_key = nd.get_key(&self.arena);
 
         let nk = ty_ref::<K>(raw_key);
-        if contains_key(&nk) {
-          let pointer = nd.get_value_pointer::<A>();
-          let ent =
-            EntryRef::from_node_with_pointer(version, *nd, self, pointer, Some(raw_key), Some(nk));
-          return Some(ent);
+        match check_key(&nk) {
+          ScanAction::Accept => {
+            let pointer = nd.get_value_pointer::<A>();
+            let ent = EntryRef::from_node_with_pointer(
+              version,
+              *nd,
+              self,
+              pointer,
+              Some(raw_key),
+              Some(nk),
+            );
+            return Some(ent);
+          }
+          ScanAction::Skip => {}
+          ScanAction::Stop => return None,
         }
 
         *nd = self.get_next(*nd, 0);
@@ -689,7 +718,7 @@ where
     &'a self,
     nd: &mut <A::Node as Node>::Pointer,
     version: Version,
-    contains_key: impl Fn(&K::Ref<'a>) -> bool,
+    check_key: impl Fn(&K::Ref<'a>) -> ScanAction,
   ) -> Option<EntryRef<'a, K, V, S, C, A, R>>
   where
     S: Transfer<'a, LazyRef<'a, V>>,
@@ -733,11 +762,21 @@ where
 
         let raw_key = nd.get_key(&self.arena);
         let nk = ty_ref::<K>(raw_key);
-        if contains_key(&nk) {
-          let pointer = nd.get_value_pointer::<A>();
-          let ent =
-            EntryRef::from_node_with_pointer(version, *nd, self, pointer, Some(raw_key), Some(nk));
-          return Some(ent);
+        match check_key(&nk) {
+          ScanAction::Accept => {
+            let pointer = nd.get_value_pointer::<A>();
+            let ent = EntryRef::from_node_with_pointer(
+              version,
+              *nd,
+              self,
+              pointer,
+              Some(raw_key),
+              Some(nk),
+            );
+            return Some(ent);
+          }
+          ScanAction::Skip => {}
+          ScanAction::Stop => return None,
         }
 
         *nd = self.get_next(*nd, 0);

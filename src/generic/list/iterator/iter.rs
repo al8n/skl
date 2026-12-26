@@ -5,7 +5,7 @@ use dbutils::{
   types::{LazyRef, Type},
 };
 
-use crate::{generic::State, Transfer};
+use crate::{generic::State, ScanAction, Transfer};
 
 use super::super::{Allocator, EntryRef, NodePointer, RefCounter, SkipList, Version};
 
@@ -113,16 +113,17 @@ where
       let next_head = if self.all_versions {
         self
           .map
-          .move_to_next(&mut next_head, self.version, |_| true)
+          .move_to_next(&mut next_head, self.version, |_| ScanAction::Accept)
       } else {
         self
           .map
           .move_to_next_maximum_version(&mut next_head, self.version, |nk| {
             if let Some(ref head) = self.head {
-              !self.map.cmp.equivalent_refs(head.key(), nk)
-            } else {
-              true
+              if self.map.cmp.equivalent_refs(head.key(), nk) {
+                return ScanAction::Skip;
+              }
             }
+            ScanAction::Accept
           })
       };
 
@@ -162,16 +163,17 @@ where
       let next_tail = if self.all_versions {
         self
           .map
-          .move_to_prev(&mut next_tail, self.version, |_| true)
+          .move_to_prev(&mut next_tail, self.version, |_| ScanAction::Accept)
       } else {
         self
           .map
           .move_to_prev_maximum_version(&mut next_tail, self.version, |nk| {
             if let Some(ref tail) = self.tail {
-              !self.map.cmp.equivalent_refs(tail.key(), nk)
-            } else {
-              true
+              if self.map.cmp.equivalent_refs(tail.key(), nk) {
+                return ScanAction::Skip;
+              }
             }
+            ScanAction::Accept
           })
       };
 
@@ -280,11 +282,13 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_next(&mut n, self.version, |_| true)
+        self
+          .map
+          .move_to_next(&mut n, self.version, |_| ScanAction::Accept)
       } else {
         self
           .map
-          .move_to_next_maximum_version(&mut n, self.version, |_| true)
+          .move_to_next_maximum_version(&mut n, self.version, |_| ScanAction::Accept)
       }
     }
   }
@@ -306,11 +310,13 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_next(&mut n, self.version, |_| true)
+        self
+          .map
+          .move_to_next(&mut n, self.version, |_| ScanAction::Accept)
       } else {
         self
           .map
-          .move_to_next_maximum_version(&mut n, self.version, |_| true)
+          .move_to_next_maximum_version(&mut n, self.version, |_| ScanAction::Accept)
       }
     }
   }
@@ -332,11 +338,13 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_prev(&mut n, self.version, |_| true)
+        self
+          .map
+          .move_to_prev(&mut n, self.version, |_| ScanAction::Accept)
       } else {
         self
           .map
-          .move_to_prev_maximum_version(&mut n, self.version, |_| true)
+          .move_to_prev_maximum_version(&mut n, self.version, |_| ScanAction::Accept)
       }
     }
   }
@@ -358,11 +366,13 @@ where
       }
 
       if self.all_versions {
-        self.map.move_to_prev(&mut n, self.version, |_| true)
+        self
+          .map
+          .move_to_prev(&mut n, self.version, |_| ScanAction::Accept)
       } else {
         self
           .map
-          .move_to_prev_maximum_version(&mut n, self.version, |_| true)
+          .move_to_prev_maximum_version(&mut n, self.version, |_| ScanAction::Accept)
       }
     }
   }

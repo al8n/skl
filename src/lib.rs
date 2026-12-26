@@ -131,6 +131,13 @@ struct FindResult<P> {
   curr: Option<P>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanAction {
+  Accept,
+  Skip,
+  Stop,
+}
+
 #[inline]
 pub(crate) const fn splitmix64(mut x: u64) -> u64 {
   x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

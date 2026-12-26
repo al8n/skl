@@ -17,7 +17,8 @@ use crate::{
   ref_counter::RefCounter,
   traits::Constructable,
   types::{internal::ValuePointer as ValuePointerType, Height},
-  FindResult, Header, Inserter, MaybeTombstone, OffsetSplice, Splice, Transfer, Version,
+  FindResult, Header, Inserter, MaybeTombstone, OffsetSplice, ScanAction, Splice, Transfer,
+  Version,
 };
 
 mod entry;
@@ -490,7 +491,7 @@ where
     &'a self,
     nd: &mut <A::Node as Node>::Pointer,
     version: Version,
-    contains_key: impl Fn(&[u8]) -> bool,
+    check_key: impl Fn(&[u8]) -> ScanAction,
   ) -> Option<EntryRef<'a, S, C, A, R>>
   where
     S: Transfer<'a, &'a [u8]>,
@@ -507,13 +508,17 @@ where
         }
 
         let nk = nd.get_key(&self.arena);
-        if contains_key(nk) {
-          let pointer = nd.get_value_pointer::<A>();
-          let value =
-            nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
-          let ent =
-            EntryRef::from_node_with_pointer(version, *nd, self, Some(nk), S::from_input(value));
-          return Some(ent);
+        match check_key(nk) {
+          ScanAction::Accept => {
+            let pointer = nd.get_value_pointer::<A>();
+            let value =
+              nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
+            let ent =
+              EntryRef::from_node_with_pointer(version, *nd, self, Some(nk), S::from_input(value));
+            return Some(ent);
+          }
+          ScanAction::Skip => {}
+          ScanAction::Stop => return None,
         }
 
         *nd = self.get_prev(*nd, 0);
@@ -525,7 +530,7 @@ where
     &'a self,
     nd: &mut <A::Node as Node>::Pointer,
     version: Version,
-    contains_key: impl Fn(&[u8]) -> bool,
+    check_key: impl Fn(&[u8]) -> ScanAction,
   ) -> Option<EntryRef<'a, S, C, A, R>>
   where
     S: Transfer<'a, &'a [u8]>,
@@ -549,7 +554,7 @@ where
             // the current node is valid, we should return it.
             let nk = nd.get_key(&self.arena);
 
-            if contains_key(nk) {
+            if check_key(nk) == ScanAction::Accept {
               let pointer = nd.get_value_pointer::<A>();
               let value =
                 nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
@@ -572,16 +577,24 @@ where
         // we should try to return the current node.
         let nk = nd.get_key(&self.arena);
         let prev_key = prev.get_key(&self.arena);
-        if (prev.version() > version || !self.cmp.equivalent(nk, prev_key))
-          && !nd.tombstone()
-          && contains_key(nk)
-        {
-          let pointer = nd.get_value_pointer::<A>();
-          let value =
-            nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
-          let ent =
-            EntryRef::from_node_with_pointer(version, *nd, self, Some(nk), S::from_input(value));
-          return Some(ent);
+        if prev.version() > version || !self.cmp.equivalent(nk, prev_key) {
+          match check_key(nk) {
+            ScanAction::Accept if !nd.tombstone() => {
+              let pointer = nd.get_value_pointer::<A>();
+              let value =
+                nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
+              let ent = EntryRef::from_node_with_pointer(
+                version,
+                *nd,
+                self,
+                Some(nk),
+                S::from_input(value),
+              );
+              return Some(ent);
+            }
+            ScanAction::Stop => return None,
+            _ => {}
+          }
         }
 
         *nd = prev;
@@ -593,7 +606,7 @@ where
     &'a self,
     nd: &mut <A::Node as Node>::Pointer,
     version: Version,
-    contains_key: impl Fn(&[u8]) -> bool,
+    check_key: impl Fn(&[u8]) -> ScanAction,
   ) -> Option<EntryRef<'a, S, C, A, R>>
   where
     S: Transfer<'a, &'a [u8]>,
@@ -610,13 +623,17 @@ where
         }
 
         let nk = nd.get_key(&self.arena);
-        if contains_key(nk) {
-          let pointer = nd.get_value_pointer::<A>();
-          let value =
-            nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
-          let ent =
-            EntryRef::from_node_with_pointer(version, *nd, self, Some(nk), S::from_input(value));
-          return Some(ent);
+        match check_key(nk) {
+          ScanAction::Accept => {
+            let pointer = nd.get_value_pointer::<A>();
+            let value =
+              nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
+            let ent =
+              EntryRef::from_node_with_pointer(version, *nd, self, Some(nk), S::from_input(value));
+            return Some(ent);
+          }
+          ScanAction::Skip => {}
+          ScanAction::Stop => return None,
         }
 
         *nd = self.get_next(*nd, 0);
@@ -628,7 +645,7 @@ where
     &'a self,
     nd: &mut <A::Node as Node>::Pointer,
     version: Version,
-    contains_key: impl Fn(&[u8]) -> bool,
+    check_key: impl Fn(&[u8]) -> ScanAction,
   ) -> Option<EntryRef<'a, S, C, A, R>>
   where
     S: Transfer<'a, &'a [u8]>,
@@ -669,18 +686,22 @@ where
         }
 
         let nk = nd.get_key(&self.arena);
-        if contains_key(nk) {
-          let pointer = nd.get_value_pointer::<A>();
-          let value =
-            nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
-          let ent = EntryRef::from_node_with_pointer(
-            version,
-            *nd,
-            self,
-            Some(nk),
-            <S as crate::sealed::Sealed<'_, &[u8]>>::from_input(value),
-          );
-          return Some(ent);
+        match check_key(nk) {
+          ScanAction::Accept => {
+            let pointer = nd.get_value_pointer::<A>();
+            let value =
+              nd.get_value_by_value_offset(&self.arena, pointer.value_offset, pointer.value_len);
+            let ent = EntryRef::from_node_with_pointer(
+              version,
+              *nd,
+              self,
+              Some(nk),
+              <S as crate::sealed::Sealed<'_, &[u8]>>::from_input(value),
+            );
+            return Some(ent);
+          }
+          ScanAction::Skip => {}
+          ScanAction::Stop => return None,
         }
 
         *nd = self.get_next(*nd, 0);

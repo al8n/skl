@@ -325,3 +325,69 @@ fn an_entry_that_was_seen_stays() {
   assert!(list.arena().remaining() > 0);
   list.check().unwrap();
 }
+
+/// All writers see the same winner when reviving a removed or expired value. Its trailer
+/// identifies the writer, and must match the bytes that writer published.
+#[test]
+fn a_trailer_and_value_change_together() {
+  use super::trailer::Until;
+
+  let rounds = times(1000, 5);
+  let list: List<_, Shared, false, Until> =
+    List::new_in(super::arena::<Shared>(1 << 20), Ascend).unwrap();
+  let put = |i: usize, until, bytes: Option<&[u8]>, existing| {
+    let key = (i as u64).to_le_bytes();
+    // SAFETY: Every thread reserves bytes in this list's arena.
+    unsafe {
+      list.insert_with_trailer(
+        &mut list.arena(),
+        1,
+        0,
+        key.as_slice(),
+        (Until(until), bytes),
+        existing,
+      )
+    }
+    .unwrap()
+  };
+  for i in 0..rounds {
+    let value = (i % 2 == 0).then_some(&b"expired"[..]);
+    put(i, 1, value, Existing::Replace);
+  }
+  list.check().unwrap();
+
+  let ready = Barrier::new(THREADS);
+  let winners = AtomicUsize::new(0);
+  thread::scope(|scope| {
+    for t in 0..THREADS {
+      let (list, ready, winners) = (&list, &ready, &winners);
+      scope.spawn(move || {
+        ready.wait();
+        for i in 0..rounds {
+          let mine = 5 + (i * THREADS + t) as u64;
+          let winner = match put(i, mine, Some(&mine.to_le_bytes()), Existing::Keep) {
+            Put::Replaced(entry) => {
+              assert_eq!(entry.trailer(), Until(1));
+              assert_eq!(entry.value().is_none(), i % 2 == 1);
+              winners.fetch_add(1, Relaxed);
+              mine
+            }
+            Put::Kept(entry) => {
+              let seen = number(entry.value().unwrap());
+              assert_ne!(mine, seen);
+              assert_eq!(entry.trailer(), Until(seen));
+              seen
+            }
+            Put::New(_) => panic!("duplicate entry"),
+          };
+          let key = (i as u64).to_le_bytes();
+          let entry = list.get_visible(&Key::new(&key, &Ascend), 0).unwrap();
+          assert_eq!(entry.trailer(), Until(winner));
+          assert_eq!(entry.value().unwrap(), winner.to_le_bytes());
+        }
+      });
+    }
+  });
+  assert_eq!(winners.into_inner(), rounds);
+  list.check().unwrap();
+}

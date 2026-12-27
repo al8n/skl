@@ -482,7 +482,9 @@ fn a_full_arena_keeps_what_it_has() {
 #[derive(Debug, Clone)]
 struct Fuse(Rc<core::cell::Cell<usize>>);
 
-impl Order for Fuse {
+byte_order!(Fuse);
+
+impl keyway::Comparator<&[u8]> for Fuse {
   fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
     let left = self.0.get();
     assert!(left > 0, "on purpose");

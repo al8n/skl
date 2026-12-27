@@ -6,8 +6,8 @@ use rarena_allocator::offset::Allocator;
 
 use super::{
   node::{compare, key_at, Code, Node, BACK, LINK, VERSION},
-  order::{code, Order},
-  List, Memory, Word, MAX_HEIGHT,
+  order::{code, Policy},
+  List, Memory, Trailer, Word, MAX_HEIGHT,
 };
 
 /// What is wrong with a list. Nodes are named by their offsets in the arena.
@@ -31,7 +31,7 @@ pub(crate) enum Damage {
   Header { height: usize, len: usize },
 }
 
-impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
+impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
   /// Looks at every link of the list. Nothing is read that does not lie in the arena, whatever the
   /// links say.
   ///
@@ -142,11 +142,16 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
   fn check_entry(&self, prev: Node, node: Node, version: u64) -> Result<(), Damage> {
     // SAFETY: `checked` has looked at the node.
     let (value, back) = unsafe { (self.entry(node).value, self.back(node)) };
-    let room = self
-      .arena
-      .allocated()
-      .saturating_sub(value.offset() as usize);
-    if value.len() > room {
+    let offset = value.offset() as usize;
+    let end = self.arena.allocated();
+    let span = value.span(T::SIZE);
+    // Empty values may have no allocation. A removal without a trailer always has offset zero.
+    if span < T::SIZE
+      || offset > end
+      || span > end - offset
+      || (span != 0 || offset != 0) && offset < self.arena.data_offset()
+      || value.is_removed() && T::SIZE == 0 && offset != 0
+    {
       return Err(Damage::Bytes { node: node.0 });
     }
     if back.load(Relaxed) != prev.0 {

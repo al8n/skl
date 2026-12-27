@@ -7,6 +7,7 @@
 //! So a node that a link has led to is a node for as long as the arena lives.
 
 use core::{
+  marker::PhantomData,
   ptr::NonNull,
   slice,
   sync::atomic::Ordering::{Acquire, Relaxed},
@@ -22,17 +23,19 @@ mod memory;
 mod node;
 mod order;
 mod search;
+mod trailer;
 mod walk;
 mod write;
 
-pub use node::Direction;
-pub use order::{Ascend, Descend, Order};
+pub(crate) use node::Direction;
+pub(crate) use order::{Ascend, Descend, Order};
 
 pub(crate) use check::Damage;
 pub(crate) use memory::{Local, Memory, Shared, Space};
 pub(crate) use node::{Code, MAX_HEIGHT, MAX_KEY};
 pub(crate) use order::{Key, Probe};
 pub(crate) use search::Stand;
+pub(crate) use trailer::Trailer;
 pub(crate) use walk::{Edge, Walk};
 pub(crate) use write::{random_height, Existing, Fill, Put, Source};
 
@@ -43,22 +46,30 @@ use node::{key_at, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION};
 ///
 /// `O` orders the keys, and `M` says who can use the list at the same time. With `VERSIONS`, several
 /// entries can have the same key, each with a version of its own. The newest stands first.
-pub(crate) struct List<O, M: Memory, const VERSIONS: bool> {
+pub(crate) struct List<O, M: Memory, const VERSIONS: bool, T: Trailer = ()> {
   arena: M::Arena,
   /// Where the arena begins. It does not move while there is a handle to it.
   base: NonNull<u8>,
   /// Where the first block of the list begins.
   start: u32,
   order: O,
+  // All handles must agree on the size of a trailer, even across subtype coercions.
+  trailer: PhantomData<fn(T) -> T>,
 }
 
 // SAFETY: What changes in a list are its words, and those of `Shared` are atomic. All other bytes of
 // an entry were written before a link led to it.
-unsafe impl<O: Send, const VERSIONS: bool> Send for List<O, Shared, VERSIONS> {}
+unsafe impl<O: Send, const VERSIONS: bool, T: Trailer + Send> Send
+  for List<O, Shared, VERSIONS, T>
+{
+}
 // SAFETY: As above.
-unsafe impl<O: Sync, const VERSIONS: bool> Sync for List<O, Shared, VERSIONS> {}
+unsafe impl<O: Sync, const VERSIONS: bool, T: Trailer + Sync> Sync
+  for List<O, Shared, VERSIONS, T>
+{
+}
 
-impl<O: Clone, M: Memory, const VERSIONS: bool> Clone for List<O, M, VERSIONS> {
+impl<O: Clone, M: Memory, const VERSIONS: bool, T: Trailer> Clone for List<O, M, VERSIONS, T> {
   /// Makes another handle to the same list.
   fn clone(&self) -> Self {
     Self {
@@ -66,11 +77,12 @@ impl<O: Clone, M: Memory, const VERSIONS: bool> Clone for List<O, M, VERSIONS> {
       base: self.base,
       start: self.start,
       order: self.order.clone(),
+      trailer: PhantomData,
     }
   }
 }
 
-impl<O, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
+impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
   /// Makes an empty list in `arena`.
   pub(crate) fn new_in(arena: M::Arena, order: O) -> Result<Self, ArenaError> {
     let mut block = arena.alloc_uninit_aligned(BLOCK as u32, BLOCK_ALIGN as u32)?;
@@ -86,6 +98,7 @@ impl<O, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
       base,
       start,
       order,
+      trailer: PhantomData,
     };
     // `Relaxed`, because nobody else has the list yet. Whoever gets it synchronizes with this thread.
     let header = list.header();
@@ -149,10 +162,10 @@ impl<O, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
   }
 
   /// # Safety
-  /// A `T` lies at `offset`, and it does not change but through a word.
+  /// A `U` lies at `offset`, and it does not change but through a word.
   #[inline(always)]
-  unsafe fn at<T>(&self, offset: usize) -> &T {
-    self.base.add(offset).cast::<T>().as_ref()
+  unsafe fn at<U>(&self, offset: usize) -> &U {
+    self.base.add(offset).cast::<U>().as_ref()
   }
 
   /// The link of a node on one level.
@@ -229,7 +242,7 @@ impl<O, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
     if value.is_removed() {
       return None;
     }
-    Some(self.bytes(value.offset() as usize, value.len()))
+    Some(self.bytes(value.offset() as usize + T::SIZE, value.len() - T::SIZE))
   }
 
   /// # Safety
@@ -242,7 +255,7 @@ impl<O, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
   /// # Safety
   /// `node` is an entry of this list.
   #[inline(always)]
-  unsafe fn entry(&self, node: Node) -> Entry<'_, O, M, VERSIONS> {
+  unsafe fn entry(&self, node: Node) -> Entry<'_, O, M, VERSIONS, T> {
     // `Acquire`, because the value can be younger than the link that led here.
     let value = Value(self.value(node).load(Acquire));
     Entry {
@@ -254,24 +267,24 @@ impl<O, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
 }
 
 /// An entry of a list, with the value that it had when it was found.
-pub(crate) struct Entry<'a, O, M: Memory, const VERSIONS: bool> {
-  list: &'a List<O, M, VERSIONS>,
+pub(crate) struct Entry<'a, O, M: Memory, const VERSIONS: bool, T: Trailer = ()> {
+  list: &'a List<O, M, VERSIONS, T>,
   node: Node,
   value: Value,
 }
 
-impl<O, M: Memory, const VERSIONS: bool> Clone for Entry<'_, O, M, VERSIONS> {
+impl<O, M: Memory, const VERSIONS: bool, T: Trailer> Clone for Entry<'_, O, M, VERSIONS, T> {
   #[inline(always)]
   fn clone(&self) -> Self {
     *self
   }
 }
 
-impl<O, M: Memory, const VERSIONS: bool> Copy for Entry<'_, O, M, VERSIONS> {}
+impl<O, M: Memory, const VERSIONS: bool, T: Trailer> Copy for Entry<'_, O, M, VERSIONS, T> {}
 
-impl<'a, O, M: Memory, const VERSIONS: bool> Entry<'a, O, M, VERSIONS> {
+impl<'a, O, M: Memory, const VERSIONS: bool, T: Trailer> Entry<'a, O, M, VERSIONS, T> {
   #[inline]
-  pub(crate) const fn list(&self) -> &'a List<O, M, VERSIONS> {
+  pub(crate) const fn list(&self) -> &'a List<O, M, VERSIONS, T> {
     self.list
   }
 
@@ -286,6 +299,24 @@ impl<'a, O, M: Memory, const VERSIONS: bool> Entry<'a, O, M, VERSIONS> {
   pub(crate) fn value(&self) -> Option<&'a [u8]> {
     // SAFETY: `value` was loaded from an entry of the list.
     unsafe { self.list.value_bytes(self.value) }
+  }
+
+  /// A removal keeps its trailer. The value and trailer always come from the same word.
+  #[inline]
+  pub(crate) fn trailer(&self) -> T {
+    // SAFETY: Every published word, including a removal, has T::SIZE initialized bytes there.
+    let bytes = unsafe { self.list.bytes(self.value.offset() as usize, T::SIZE) };
+    T::decode(bytes)
+  }
+
+  #[inline(always)]
+  pub(crate) fn is_valid(&self, now: T::Now) -> bool {
+    self.trailer().is_valid(now)
+  }
+
+  #[inline(always)]
+  fn is_there(&self, now: T::Now) -> bool {
+    !self.value.is_removed() && self.is_valid(now)
   }
 
   /// Returns the version, 0 if entries have none.

@@ -2,52 +2,59 @@
 
 use core::cmp;
 
+pub(crate) use keyway::{Ascend, Descend, Order};
+use keyway::{Comparator, Equivalentor};
+
 use super::node::{compare, Code, Direction};
 
-/// How a list orders its keys.
+/// What a link can decide for this comparator.
 ///
-/// An order that contradicts itself puts entries into the wrong places. It never leads out of the
-/// list.
-pub trait Order {
-  /// The direction, if the order is that of the bytes. Then the links of a list know enough about
-  /// the next key that a search seldom has to go there and look.
-  const BYTES: Option<Direction> = None;
+/// Only an `Order` guarantees that equivalence means identical bytes. Other comparators can group
+/// adjacent keys even when their order, and hence the codes in their links, distinguish them.
+pub(crate) trait Policy: for<'a> Comparator<&'a [u8]> {
+  const DIRECTION: Option<Direction> = None;
+  const COARSER: bool = true;
 
-  /// Compares two keys. Must agree with [`BYTES`](Self::BYTES), if that is not `None`.
-  fn compare(&self, a: &[u8], b: &[u8]) -> cmp::Ordering;
-
-  /// A number that never contradicts the order: if that of `a` is smaller than that of `b`, then `a`
-  /// stands before `b`. The links have it if [`BYTES`](Self::BYTES) is `None`.
   #[inline]
-  fn summary(&self, key: &[u8]) -> u32 {
-    let _ = key;
+  fn hint(&self, _key: &[u8]) -> u32 {
     0
   }
 }
 
-/// The order of the bytes: the smallest key first.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Ascend;
-
-impl Order for Ascend {
-  const BYTES: Option<Direction> = Some(Direction::Up);
+impl<O: Order> Policy for O {
+  const DIRECTION: Option<Direction> = O::BYTES;
+  const COARSER: bool = false;
 
   #[inline]
-  fn compare(&self, a: &[u8], b: &[u8]) -> cmp::Ordering {
-    a.cmp(b)
+  fn hint(&self, key: &[u8]) -> u32 {
+    (self.summary(key) >> 32) as u32
   }
 }
 
-/// The order of the bytes, turned round: the largest key first.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Descend;
+/// Keeps the codes of an order, with a separate equivalence for readers.
+#[derive(Clone, Copy)]
+pub(crate) struct Grouped<O, E>(pub(crate) O, pub(crate) E);
 
-impl Order for Descend {
-  const BYTES: Option<Direction> = Some(Direction::Down);
+impl<'a, O, E: Equivalentor<&'a [u8]>> Equivalentor<&'a [u8]> for Grouped<O, E> {
+  #[inline]
+  fn equivalent(&self, key: &'a [u8], query: &'a [u8]) -> bool {
+    self.1.equivalent(key, query)
+  }
+}
+
+impl<'a, O: Order, E: Equivalentor<&'a [u8]>> Comparator<&'a [u8]> for Grouped<O, E> {
+  #[inline]
+  fn compare(&self, key: &'a [u8], query: &'a [u8]) -> cmp::Ordering {
+    self.0.compare(key, query)
+  }
+}
+
+impl<O: Order, E: for<'a> Equivalentor<&'a [u8]>> Policy for Grouped<O, E> {
+  const DIRECTION: Option<Direction> = O::BYTES;
 
   #[inline]
-  fn compare(&self, a: &[u8], b: &[u8]) -> cmp::Ordering {
-    b.cmp(a)
+  fn hint(&self, key: &[u8]) -> u32 {
+    self.0.hint(key)
   }
 }
 
@@ -62,6 +69,9 @@ pub(crate) trait Probe {
   /// Returns on which side of the probe a key of the list stands, and how many columns both have in
   /// common. At least `known` are known to be the same.
   fn compare(&self, key: &[u8], known: u32) -> (cmp::Ordering, u32);
+
+  /// Whether a key behind the probe is equivalent to it, when equivalence is coarser.
+  fn same(&self, key: &[u8]) -> bool;
 }
 
 /// A probe that has the bytes of its key.
@@ -78,7 +88,7 @@ impl<'a, O> Key<'a, O> {
   }
 }
 
-impl<O: Order> Probe for Key<'_, O> {
+impl<O: Policy> Probe for Key<'_, O> {
   #[inline(always)]
   fn code(&self, shared: u32) -> Code {
     code(self.order, self.bytes, shared)
@@ -86,7 +96,7 @@ impl<O: Order> Probe for Key<'_, O> {
 
   #[inline(always)]
   fn compare(&self, key: &[u8], known: u32) -> (cmp::Ordering, u32) {
-    match O::BYTES {
+    match O::DIRECTION {
       Some(Direction::Up) => compare(key, self.bytes, known),
       Some(Direction::Down) => {
         let (side, shared) = compare(key, self.bytes, known);
@@ -95,14 +105,19 @@ impl<O: Order> Probe for Key<'_, O> {
       None => (self.order.compare(key, self.bytes), 0),
     }
   }
+
+  #[inline(always)]
+  fn same(&self, key: &[u8]) -> bool {
+    self.order.equivalent(key, self.bytes)
+  }
 }
 
 /// The code of a key relative to one that stands before it and has `shared` columns in common with
 /// it.
 #[inline(always)]
-pub(super) fn code<O: Order>(order: &O, key: &[u8], shared: u32) -> Code {
-  match O::BYTES {
+pub(super) fn code<O: Policy>(order: &O, key: &[u8], shared: u32) -> Code {
+  match O::DIRECTION {
     Some(direction) => Code::new(key, shared, direction),
-    None => Code::from_summary(order.summary(key)),
+    None => Code::from_summary(order.hint(key)),
   }
 }

@@ -16,11 +16,13 @@ mod driver {
     cell::Cell,
     env,
     hint::black_box,
+    ops::Bound,
     process,
     sync::atomic::{AtomicBool, Ordering},
   };
 
   use skl::{
+    __list::Bytes,
     generic::{
       multiple_version::sync::SkipMap as MvccSkipMap, unique::sync::SkipMap as GenericSkipMap,
     },
@@ -31,7 +33,8 @@ mod driver {
     build_generic_unique_fixture, build_mvcc_fixture, build_prefix_keys, run_skl_dynamic_insert,
     run_skl_freelist_overwrite_churn, run_skl_generic_get_hit, run_skl_generic_get_miss,
     run_skl_generic_insert, run_skl_generic_prefix_insert, run_skl_generic_range_scan,
-    run_skl_generic_writer_insert, run_skl_mvcc_get_hit, run_skl_mvcc_insert, WorkloadData,
+    run_skl_generic_writer_insert, run_skl_mvcc_get_hit, run_skl_mvcc_insert, splitmix64,
+    SplitMix64, WorkloadData,
   };
 
   const INSERT_N: usize = 512;
@@ -185,12 +188,63 @@ mod driver {
     WriterSeqInsert,
     WriterRandInsert,
     FreelistOverwriteChurn,
+    List {
+      shape: ListShape,
+      versions: bool,
+      work: ListWork,
+    },
+  }
+
+  #[derive(Clone, Copy)]
+  enum ListShape {
+    Random16,
+    Shared24,
+  }
+
+  #[derive(Clone, Copy)]
+  enum ListWork {
+    InsertRandom,
+    InsertOrdered,
+    InsertChunkedRandom,
+    InsertChunkedOrdered,
+    GetHit,
+    GetMiss,
+    Scan,
+    Range,
+    ScanBack,
+    RangeShort,
+  }
+
+  impl ListWork {
+    fn is_insert(self) -> bool {
+      matches!(
+        self,
+        Self::InsertRandom
+          | Self::InsertOrdered
+          | Self::InsertChunkedRandom
+          | Self::InsertChunkedOrdered
+      )
+    }
   }
 
   struct Case {
     name: &'static str,
     kind: CaseKind,
     expect_zero_alloc: bool,
+  }
+
+  macro_rules! list_case {
+    ($name:literal, $shape:ident, $versions:literal, $work:ident, $zero:literal) => {
+      Case {
+        name: $name,
+        kind: CaseKind::List {
+          shape: ListShape::$shape,
+          versions: $versions,
+          work: ListWork::$work,
+        },
+        expect_zero_alloc: $zero,
+      }
+    };
   }
 
   const CASES: &[Case] = &[
@@ -254,7 +308,356 @@ mod driver {
       kind: CaseKind::FreelistOverwriteChurn,
       expect_zero_alloc: false,
     },
+    list_case!(
+      "list_random16_plain_insert_random",
+      Random16,
+      false,
+      InsertRandom,
+      false
+    ),
+    list_case!(
+      "list_random16_plain_insert_ordered",
+      Random16,
+      false,
+      InsertOrdered,
+      false
+    ),
+    list_case!("list_random16_plain_get_hit", Random16, false, GetHit, true),
+    list_case!(
+      "list_random16_plain_get_miss",
+      Random16,
+      false,
+      GetMiss,
+      true
+    ),
+    list_case!("list_random16_plain_scan", Random16, false, Scan, true),
+    list_case!("list_random16_plain_range", Random16, false, Range, true),
+    list_case!(
+      "list_random16_plain_scan_back",
+      Random16,
+      false,
+      ScanBack,
+      true
+    ),
+    list_case!(
+      "list_random16_plain_range_short",
+      Random16,
+      false,
+      RangeShort,
+      true
+    ),
+    list_case!(
+      "list_random16_mvcc_insert_random",
+      Random16,
+      true,
+      InsertRandom,
+      false
+    ),
+    list_case!(
+      "list_random16_mvcc_insert_ordered",
+      Random16,
+      true,
+      InsertOrdered,
+      false
+    ),
+    list_case!("list_random16_mvcc_get_hit", Random16, true, GetHit, true),
+    list_case!("list_random16_mvcc_get_miss", Random16, true, GetMiss, true),
+    list_case!("list_random16_mvcc_scan", Random16, true, Scan, true),
+    list_case!("list_random16_mvcc_range", Random16, true, Range, true),
+    list_case!(
+      "list_random16_mvcc_scan_back",
+      Random16,
+      true,
+      ScanBack,
+      true
+    ),
+    list_case!(
+      "list_random16_mvcc_range_short",
+      Random16,
+      true,
+      RangeShort,
+      true
+    ),
+    list_case!(
+      "list_random16_chunked_insert_random",
+      Random16,
+      false,
+      InsertChunkedRandom,
+      false
+    ),
+    list_case!(
+      "list_random16_chunked_insert_ordered",
+      Random16,
+      false,
+      InsertChunkedOrdered,
+      false
+    ),
+    list_case!(
+      "list_shared24_plain_insert_random",
+      Shared24,
+      false,
+      InsertRandom,
+      false
+    ),
+    list_case!(
+      "list_shared24_plain_insert_ordered",
+      Shared24,
+      false,
+      InsertOrdered,
+      false
+    ),
+    list_case!("list_shared24_plain_get_hit", Shared24, false, GetHit, true),
+    list_case!(
+      "list_shared24_plain_get_miss",
+      Shared24,
+      false,
+      GetMiss,
+      true
+    ),
+    list_case!("list_shared24_plain_scan", Shared24, false, Scan, true),
+    list_case!("list_shared24_plain_range", Shared24, false, Range, true),
+    list_case!(
+      "list_shared24_plain_scan_back",
+      Shared24,
+      false,
+      ScanBack,
+      true
+    ),
+    list_case!(
+      "list_shared24_plain_range_short",
+      Shared24,
+      false,
+      RangeShort,
+      true
+    ),
+    list_case!(
+      "list_shared24_mvcc_insert_random",
+      Shared24,
+      true,
+      InsertRandom,
+      false
+    ),
+    list_case!(
+      "list_shared24_mvcc_insert_ordered",
+      Shared24,
+      true,
+      InsertOrdered,
+      false
+    ),
+    list_case!("list_shared24_mvcc_get_hit", Shared24, true, GetHit, true),
+    list_case!("list_shared24_mvcc_get_miss", Shared24, true, GetMiss, true),
+    list_case!("list_shared24_mvcc_scan", Shared24, true, Scan, true),
+    list_case!("list_shared24_mvcc_range", Shared24, true, Range, true),
+    list_case!(
+      "list_shared24_mvcc_scan_back",
+      Shared24,
+      true,
+      ScanBack,
+      true
+    ),
+    list_case!(
+      "list_shared24_mvcc_range_short",
+      Shared24,
+      true,
+      RangeShort,
+      true
+    ),
+    list_case!(
+      "list_shared24_chunked_insert_random",
+      Shared24,
+      false,
+      InsertChunkedRandom,
+      false
+    ),
+    list_case!(
+      "list_shared24_chunked_insert_ordered",
+      Shared24,
+      false,
+      InsertChunkedOrdered,
+      false
+    ),
   ];
+
+  struct ListData {
+    keys: Vec<Vec<u8>>,
+    sorted: Vec<Vec<u8>>,
+    misses: Vec<Vec<u8>>,
+    starts: Vec<usize>,
+    all: u64,
+  }
+
+  impl ListData {
+    fn new(shape: ListShape, count: usize) -> Self {
+      let mut keys: Vec<_> = (0..count as u64).map(|i| list_key(shape, i)).collect();
+      let mut sorted = keys.clone();
+      sorted.sort_unstable();
+      let mut rng = SplitMix64::new(0x6d65_6d74_6162_6c65);
+      for i in (1..keys.len()).rev() {
+        keys.swap(i, rng.next_usize(i + 1));
+      }
+      let misses = keys
+        .iter()
+        .take(READ_QUERY_N)
+        .map(|key| {
+          let mut miss = key.clone();
+          *miss.last_mut().unwrap() ^= 1;
+          miss
+        })
+        .collect();
+      let starts = (0..RANGE_WINDOWS_N)
+        .map(|i| (i * 197) % (count - RANGE_WIDTH))
+        .collect();
+      let all = sorted.iter().fold(0u64, |sum, key| {
+        sum.wrapping_add(list_digest(key, &list_value(key)))
+      });
+      Self {
+        keys,
+        sorted,
+        misses,
+        starts,
+        all,
+      }
+    }
+
+    fn expected_range(&self, first: usize, width: usize, backward: bool) -> u64 {
+      let keys = &self.sorted[first..first + width];
+      if backward {
+        keys.iter().rev().fold(0u64, |sum, key| {
+          sum
+            .rotate_left(1)
+            .wrapping_add(list_digest(key, &list_value(key)))
+        })
+      } else {
+        keys.iter().fold(0u64, |sum, key| {
+          sum.wrapping_add(list_digest(key, &list_value(key)))
+        })
+      }
+    }
+
+    fn expected(&self, work: ListWork) -> u64 {
+      match work {
+        ListWork::GetHit => self.keys.iter().take(READ_QUERY_N).fold(0u64, |sum, key| {
+          sum.wrapping_add(list_digest(key, &list_value(key)))
+        }),
+        ListWork::GetMiss => self.misses.len() as u64,
+        ListWork::Scan => self.all,
+        ListWork::Range | ListWork::ScanBack => {
+          let backward = matches!(work, ListWork::ScanBack);
+          self.starts.iter().fold(0u64, |sum, &first| {
+            sum.wrapping_add(self.expected_range(first, RANGE_WIDTH, backward))
+          })
+        }
+        ListWork::RangeShort => self.expected_range(5, 10, false),
+        _ => unreachable!("only read cases need expected results"),
+      }
+    }
+  }
+
+  fn list_key(shape: ListShape, i: u64) -> Vec<u8> {
+    match shape {
+      ListShape::Random16 => [i + 1, i ^ 0x6a09_e667_f3bc_c908]
+        .into_iter()
+        .flat_map(|part| splitmix64(part).to_be_bytes())
+        .collect(),
+      ListShape::Shared24 => {
+        let group = i / 1_000;
+        [3 * group + 1, 3 * group + 2, 3 * group + 3, i + 1]
+          .into_iter()
+          .flat_map(|part| splitmix64(part).to_be_bytes())
+          .collect()
+      }
+    }
+  }
+
+  fn list_value(key: &[u8]) -> [u8; 16] {
+    let last = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
+    let mut value = [0; 16];
+    value[..8].copy_from_slice(&splitmix64(last).to_le_bytes());
+    value[8..].copy_from_slice(&last.to_le_bytes());
+    value
+  }
+
+  fn list_digest(key: &[u8], value: &[u8]) -> u64 {
+    u64::from(key[0]) + u64::from_le_bytes(value[..8].try_into().unwrap()) / 2
+  }
+
+  fn list_sum<'a>(entries: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> u64 {
+    entries.fold(0u64, |sum, (key, value)| {
+      sum.wrapping_add(list_digest(key, value))
+    })
+  }
+
+  fn list_capacity(entries: usize) -> u32 {
+    (entries * 128 + (1 << 20)).try_into().unwrap()
+  }
+
+  fn list_populate<const VERSIONS: bool>(data: &ListData) -> Bytes<VERSIONS> {
+    let map = Bytes::new(list_capacity(data.keys.len()));
+    for key in &data.keys {
+      map.insert(1, key, &list_value(key));
+    }
+    map
+  }
+
+  fn list_insert<const VERSIONS: bool>(data: &ListData, work: ListWork) -> u64 {
+    let map = Bytes::<VERSIONS>::new(list_capacity(data.keys.len()));
+    let keys = match work {
+      ListWork::InsertRandom | ListWork::InsertChunkedRandom => &data.keys,
+      ListWork::InsertOrdered | ListWork::InsertChunkedOrdered => &data.sorted,
+      _ => unreachable!("only insert cases create a list"),
+    };
+    if matches!(
+      work,
+      ListWork::InsertChunkedRandom | ListWork::InsertChunkedOrdered
+    ) {
+      map.insert_all(1, keys.iter().map(|key| (key.as_slice(), list_value(key))));
+    } else {
+      for key in keys {
+        map.insert(1, key, &list_value(key));
+      }
+    }
+    let found = list_sum(map.range(2, Bound::Unbounded, Bound::Unbounded));
+    assert_eq!(found, data.all);
+    found
+  }
+
+  fn list_read<const VERSIONS: bool>(
+    map: &Bytes<VERSIONS>,
+    data: &ListData,
+    work: ListWork,
+  ) -> u64 {
+    match work {
+      ListWork::GetHit => data.keys.iter().take(READ_QUERY_N).fold(0u64, |sum, key| {
+        let (key, value) = map.get(2, key).unwrap();
+        sum.wrapping_add(list_digest(key, value))
+      }),
+      ListWork::GetMiss => data
+        .misses
+        .iter()
+        .filter(|key| map.get(2, key).is_none())
+        .count() as u64,
+      ListWork::Scan => list_sum(map.range(2, Bound::Unbounded, Bound::Unbounded)),
+      ListWork::Range | ListWork::ScanBack => data.starts.iter().fold(0u64, |sum, &first| {
+        let start = Bound::Included(data.sorted[first].as_slice());
+        let end = Bound::Excluded(data.sorted[first + RANGE_WIDTH].as_slice());
+        let entries = map.range(2, start, end);
+        let found = if matches!(work, ListWork::ScanBack) {
+          entries.rev().fold(0u64, |sum, (key, value)| {
+            sum.rotate_left(1).wrapping_add(list_digest(key, value))
+          })
+        } else {
+          list_sum(entries)
+        };
+        sum.wrapping_add(found)
+      }),
+      ListWork::RangeShort => list_sum(map.range(
+        2,
+        Bound::Included(data.sorted[5].as_slice()),
+        Bound::Excluded(data.sorted[15].as_slice()),
+      )),
+      _ => unreachable!("only read cases use a populated list"),
+    }
+  }
 
   /// Per-case prebuilt fixture so single-case Callgrind invocations avoid constructing unrelated
   /// maps before the counted loop.
@@ -272,6 +675,17 @@ mod driver {
     MvccRead {
       data: WorkloadData,
       map: MvccSkipMap<[u8], [u8]>,
+    },
+    ListInsert(ListData),
+    ListRead {
+      data: ListData,
+      map: Bytes<false>,
+      expected: u64,
+    },
+    ListReadVersions {
+      data: ListData,
+      map: Bytes<true>,
+      expected: u64,
     },
   }
 
@@ -300,6 +714,40 @@ mod driver {
           let data = WorkloadData::generate(READ_MAP_N, READ_QUERY_N, RANGE_WINDOWS_N, RANGE_WIDTH);
           let map = build_mvcc_fixture(&data);
           Self::MvccRead { data, map }
+        }
+        CaseKind::List {
+          shape,
+          versions,
+          work,
+        } => {
+          let data = ListData::new(
+            shape,
+            if work.is_insert() {
+              INSERT_N
+            } else {
+              READ_MAP_N
+            },
+          );
+          if work.is_insert() {
+            Self::ListInsert(data)
+          } else {
+            let expected = data.expected(work);
+            if versions {
+              let map = list_populate(&data);
+              Self::ListReadVersions {
+                data,
+                map,
+                expected,
+              }
+            } else {
+              let map = list_populate(&data);
+              Self::ListRead {
+                data,
+                map,
+                expected,
+              }
+            }
+          }
         }
       }
     }
@@ -359,6 +807,37 @@ mod driver {
       ),
       (CaseKind::FreelistOverwriteChurn, Fixture::Insert(data)) => {
         run_skl_freelist_overwrite_churn(black_box(&data.rand_keys), black_box(&data.values))
+      }
+      (CaseKind::List { versions, work, .. }, Fixture::ListInsert(data)) => {
+        if versions {
+          list_insert::<true>(black_box(data), work)
+        } else {
+          list_insert::<false>(black_box(data), work)
+        }
+      }
+      (
+        CaseKind::List { work, .. },
+        Fixture::ListRead {
+          data,
+          map,
+          expected,
+        },
+      ) => {
+        let found = list_read(black_box(map), black_box(data), work);
+        assert_eq!(found, *expected);
+        found
+      }
+      (
+        CaseKind::List { work, .. },
+        Fixture::ListReadVersions {
+          data,
+          map,
+          expected,
+        },
+      ) => {
+        let found = list_read(black_box(map), black_box(data), work);
+        assert_eq!(found, *expected);
+        found
       }
       _ => unreachable!("fixture matches case kind"),
     }

@@ -4,9 +4,9 @@ use core::{ops::Bound, sync::atomic::Ordering::Acquire};
 
 use super::{
   node::{Code, Link, Node, MOST},
-  order::{code, Order, Probe},
+  order::{code, Policy, Probe},
   search::{Place, Stand},
-  Entry, List, Memory, Word,
+  Entry, List, Memory, Trailer, Word,
 };
 
 /// An end of a range: a place before all entries with a key, or behind them all.
@@ -60,18 +60,19 @@ impl<P: Probe> Edge<P> {
 
 /// A walk over the entries between two edges, from both of its ends.
 ///
-/// It comes to the newest entry of each key that `version` sees, if that one has a value. With `ALL`
-/// it comes to every entry that `version` sees, and to the removed ones too.
+/// The first entry that `version` sees in each equivalent group inside the range represents that
+/// group, even if removed or invalid. Only `ALL` returns those and the rest of each group.
 ///
 /// It does not have the edges. Whoever has them gives the same ones to every call.
 ///
 /// An entry that another thread inserts meanwhile is on the way, or it is not. None comes twice.
-pub(crate) struct Walk<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool> {
-  list: &'a List<O, M, VERSIONS>,
+pub(crate) struct Walk<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer = ()> {
+  list: &'a List<O, M, VERSIONS, T>,
   version: u64,
+  now: T::Now,
   /// The entries that came last from the two ends.
-  front: Option<Entry<'a, O, M, VERSIONS>>,
-  back: Option<Entry<'a, O, M, VERSIONS>>,
+  front: Option<Entry<'a, O, M, VERSIONS, T>>,
+  back: Option<Entry<'a, O, M, VERSIONS, T>>,
   /// The code of the far edge relative to `front`.
   limit: Code,
   /// How many columns the near edge has in common with `back`.
@@ -79,21 +80,35 @@ pub(crate) struct Walk<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool> 
   finished: bool,
 }
 
-impl<O, M: Memory, const VERSIONS: bool, const ALL: bool> Clone for Walk<'_, O, M, VERSIONS, ALL> {
+impl<O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer> Clone
+  for Walk<'_, O, M, VERSIONS, ALL, T>
+{
   #[inline]
   fn clone(&self) -> Self {
     *self
   }
 }
 
-impl<O, M: Memory, const VERSIONS: bool, const ALL: bool> Copy for Walk<'_, O, M, VERSIONS, ALL> {}
+impl<O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer> Copy
+  for Walk<'_, O, M, VERSIONS, ALL, T>
+{
+}
 
-impl<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O, M, VERSIONS, ALL> {
+impl<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer>
+  Walk<'a, O, M, VERSIONS, ALL, T>
+{
   #[inline]
-  pub(crate) const fn new(list: &'a List<O, M, VERSIONS>, version: u64) -> Self {
+  pub(crate) fn new(list: &'a List<O, M, VERSIONS, T>, version: u64) -> Self {
+    Self::at(list, version, T::now())
+  }
+
+  /// Both ends and every seek use this same observation of the clock.
+  #[inline]
+  pub(crate) const fn at(list: &'a List<O, M, VERSIONS, T>, version: u64, now: T::Now) -> Self {
     Self {
       list,
       version,
+      now,
       front: None,
       back: None,
       limit: Code::END,
@@ -104,20 +119,20 @@ impl<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O, M, VER
 
   /// Returns the entry that came last from the front.
   #[inline]
-  pub(crate) const fn front(&self) -> Option<&Entry<'a, O, M, VERSIONS>> {
+  pub(crate) const fn front(&self) -> Option<&Entry<'a, O, M, VERSIONS, T>> {
     self.front.as_ref()
   }
 
   /// Returns the entry that came last from the back.
   #[inline]
-  pub(crate) const fn back(&self) -> Option<&Entry<'a, O, M, VERSIONS>> {
+  pub(crate) const fn back(&self) -> Option<&Entry<'a, O, M, VERSIONS, T>> {
     self.back.as_ref()
   }
 
   /// Starts again.
   #[inline]
   pub(crate) fn reset(&mut self) {
-    *self = Self::new(self.list, self.version);
+    *self = Self::at(self.list, self.version, self.now);
   }
 
   fn finish(&mut self) {
@@ -126,11 +141,13 @@ impl<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O, M, VER
   }
 }
 
-impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O, M, VERSIONS, ALL> {
+impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer>
+  Walk<'a, O, M, VERSIONS, ALL, T>
+{
   /// A walk that has come to `entry` from the front. It goes on with the next key, or with the next
   /// entry if it gets all of them.
   #[inline]
-  pub(crate) fn behind(entry: Entry<'a, O, M, VERSIONS>, version: u64) -> Self {
+  pub(crate) fn behind(entry: Entry<'a, O, M, VERSIONS, T>, version: u64) -> Self {
     Self {
       front: Some(entry),
       ..Self::new(entry.list, version)
@@ -139,7 +156,7 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
 
   /// A walk that has come to `entry` from the back.
   #[inline]
-  pub(crate) fn before(entry: Entry<'a, O, M, VERSIONS>, version: u64) -> Self {
+  pub(crate) fn before(entry: Entry<'a, O, M, VERSIONS, T>, version: u64) -> Self {
     Self {
       back: Some(entry),
       ..Self::new(entry.list, version)
@@ -152,7 +169,7 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
     &mut self,
     start: Option<&Edge<P>>,
     end: Option<&Edge<P>>,
-  ) -> Option<Entry<'a, O, M, VERSIONS>> {
+  ) -> Option<Entry<'a, O, M, VERSIONS, T>> {
     if self.finished {
       return None;
     }
@@ -173,7 +190,7 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
     &mut self,
     start: Option<&Edge<P>>,
     end: Option<&Edge<P>>,
-  ) -> Option<Entry<'a, O, M, VERSIONS>> {
+  ) -> Option<Entry<'a, O, M, VERSIONS, T>> {
     if self.finished {
       return None;
     }
@@ -197,7 +214,7 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
     edge: Option<&Edge<Q>>,
     start: Option<&Edge<P>>,
     end: Option<&Edge<P>>,
-  ) -> Option<Entry<'a, O, M, VERSIONS>> {
+  ) -> Option<Entry<'a, O, M, VERSIONS, T>> {
     self.reset();
     let list = self.list;
     let Some(edge) = edge else {
@@ -220,7 +237,7 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
     edge: Option<&Edge<Q>>,
     start: Option<&Edge<P>>,
     end: Option<&Edge<P>>,
-  ) -> Option<Entry<'a, O, M, VERSIONS>> {
+  ) -> Option<Entry<'a, O, M, VERSIONS, T>> {
     self.reset();
     let list = self.list;
     let mut last = list.last(edge);
@@ -251,7 +268,7 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
     &mut self,
     first: Option<Node>,
     end: Option<&Edge<P>>,
-  ) -> Option<Entry<'a, O, M, VERSIONS>> {
+  ) -> Option<Entry<'a, O, M, VERSIONS, T>> {
     let next = self.find_forward(first, end);
     if next.is_some() {
       self.front = next;
@@ -266,7 +283,7 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
     &mut self,
     mut first: Option<Node>,
     end: Option<&Edge<P>>,
-  ) -> Option<Entry<'a, O, M, VERSIONS>> {
+  ) -> Option<Entry<'a, O, M, VERSIONS, T>> {
     let list = self.list;
     // An entry that came from the back stands before the far edge. It is on this way, because no
     // entry is ever unlinked.
@@ -311,26 +328,31 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
       first = None;
 
       let before = core::mem::replace(&mut at, node);
-      if VERSIONS {
+      if VERSIONS || O::COARSER {
         if settled && !ALL {
           if unsafe { list.same_key(before, link, node) } {
             continue;
           }
           settled = false;
         }
-        if unsafe { list.version(node) } > self.version {
+        if VERSIONS && unsafe { list.version(node) } > self.version {
           continue;
         }
       }
       let entry = unsafe { list.entry(node) };
       if !ALL {
         settled = true;
-        if entry.value.is_removed() {
+        if !entry.is_there(self.now) {
           continue;
         }
-        if let (true, Some(back)) = (VERSIONS, &self.back) {
-          // A newer version of the key that came last from the back.
-          if list.order.compare(entry.key(), back.key()).is_eq() {
+        if let (true, Some(back)) = (VERSIONS || O::COARSER, &self.back) {
+          // Another entry of the group that came last from the back.
+          let same = if O::COARSER {
+            list.order.equivalent(entry.key(), back.key())
+          } else {
+            list.order.compare(entry.key(), back.key()).is_eq()
+          };
+          if same {
             return None;
           }
         }
@@ -346,7 +368,7 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
     &mut self,
     mut first: Option<Node>,
     start: Option<&Edge<P>>,
-  ) -> Option<Entry<'a, O, M, VERSIONS>> {
+  ) -> Option<Entry<'a, O, M, VERSIONS, T>> {
     let list = self.list;
     // As in `find_forward`: `before` leaves out no entry either.
     let (stop, start) = match &self.front {
@@ -382,18 +404,21 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
       first = None;
 
       let behind = core::mem::replace(&mut at, node);
-      if VERSIONS {
+      if VERSIONS || O::COARSER {
         if settled && !ALL {
           if unsafe { list.same_key(node, link, behind) } {
             continue;
           }
           settled = false;
         }
-        if unsafe { list.version(node) } > self.version {
+        if VERSIONS && unsafe { list.version(node) } > self.version {
           continue;
         }
         if !ALL {
-          // The versions of a key come oldest first this way.
+          // The first visible member of this group comes last this way. Across distinct keys
+          // versions need not be monotone. Remember the edge state at the candidate too, since
+          // the next call resumes there even if we pass over newer entries before it.
+          let mut candidate = (at, self.shared);
           loop {
             let (newer, link) = unsafe { list.before(at) };
             if newer == stop && self.front.is_some() {
@@ -403,20 +428,32 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
               }
               break;
             }
-            if newer == list.head()
-              || !unsafe { list.same_key(newer, link, at) }
-              || unsafe { list.version(newer) } > self.version
-            {
+            if newer == list.head() || !unsafe { list.same_key(newer, link, at) } {
               break;
             }
+            if O::COARSER {
+              if let Some(start) = start {
+                if !unsafe { self.stays_behind(start, newer, link.code()) } {
+                  break;
+                }
+              }
+            }
             at = newer;
+            if VERSIONS && unsafe { list.version(newer) } > self.version {
+              if O::COARSER {
+                continue;
+              }
+              break;
+            }
+            candidate = (at, self.shared);
           }
+          (at, self.shared) = candidate;
         }
       }
       let entry = unsafe { list.entry(at) };
       if !ALL {
         settled = true;
-        if entry.value.is_removed() {
+        if !entry.is_there(self.now) {
           continue;
         }
       }
@@ -439,7 +476,7 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
   unsafe fn stays_behind<P: Probe>(&mut self, edge: &Edge<P>, node: Node, link: Code) -> bool {
     let key = self.list.key(node);
     let mut known = 0;
-    if O::BYTES.is_some() {
+    if O::DIRECTION.is_some() {
       let common = link.shared();
       if common != self.shared {
         return common > self.shared;
@@ -458,7 +495,7 @@ impl<'a, O: Order, M: Memory, const VERSIONS: bool, const ALL: bool> Walk<'a, O,
   }
 }
 
-impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
+impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
   /// Returns the first entry behind an edge, or the tail. Newer versions than `version` of the key of
   /// the edge can be left out.
   #[inline]
@@ -515,7 +552,9 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
   /// Both are entries of this list, the first before the second.
   #[inline(always)]
   unsafe fn same_key(&self, first: Node, link: Link, second: Node) -> bool {
-    if O::BYTES.is_some() {
+    if O::COARSER {
+      self.order.equivalent(self.key(first), self.key(second))
+    } else if O::DIRECTION.is_some() {
       // Everything between two entries with the same key has this key too.
       link.code() == Code::SAME && self.key(first) == self.key(second)
     } else {

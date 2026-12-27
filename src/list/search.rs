@@ -4,8 +4,8 @@ use core::{cmp, sync::atomic::Ordering::Relaxed};
 
 use super::{
   node::{Code, Link, Node},
-  order::{code, Order, Probe},
-  Entry, List, Memory, Word,
+  order::{code, Policy, Probe},
+  Entry, List, Memory, Trailer, Word,
 };
 
 /// Where a probe stands among the entries that have its key.
@@ -35,7 +35,7 @@ pub(super) struct Place {
   pub(super) hit: bool,
 }
 
-impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
+impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
   /// Where a search begins: every key stands between the head and the tail.
   #[inline(always)]
   pub(super) fn start<P: Probe>(&self, probe: &P) -> Place {
@@ -142,16 +142,47 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
     Ok(place)
   }
 
-  /// Returns the newest entry with the key of `probe` that is not newer than `version`, or the only
-  /// one if entries have no versions. It can be a removed one.
+  /// The first equivalent entry at or after the probe that the version sees, even if removed or
+  /// invalid. An exact hit already satisfies both conditions.
   #[inline]
-  pub(crate) fn get<P: Probe>(&self, probe: &P, version: u64) -> Option<Entry<'_, O, M, VERSIONS>> {
+  pub(crate) fn get<P: Probe>(
+    &self,
+    probe: &P,
+    version: u64,
+  ) -> Option<Entry<'_, O, M, VERSIONS, T>> {
     let node = match self.search(probe, Stand::At(version), |_, _| {}) {
       Ok(place) if place.hit => place.next.to(),
+      Ok(place) if O::COARSER => {
+        let mut node = place.next.to();
+        loop {
+          // SAFETY: The search and each lowest link lead to an entry or the tail.
+          if node == self.tail() || !probe.same(unsafe { self.key(node) }) {
+            return None;
+          }
+          // SAFETY: The tail was excluded above.
+          if !VERSIONS || unsafe { self.version(node) } <= version {
+            break node;
+          }
+          // SAFETY: Every entry has the lowest link.
+          node = unsafe { self.next(node, 0) }.to();
+        }
+      }
       Ok(_) => return None,
       Err(node) => node,
     };
-    // SAFETY: The search compared the key of this node, so it is an entry.
+    // SAFETY: The key of this node was compared, so it is an entry.
     Some(unsafe { self.entry(node) })
+  }
+
+  /// A removal or an invalid trailer hides the rest of the group. Only a hit needs the clock.
+  #[inline]
+  pub(crate) fn get_visible<P: Probe>(
+    &self,
+    probe: &P,
+    version: u64,
+  ) -> Option<Entry<'_, O, M, VERSIONS, T>> {
+    self
+      .get(probe, version)
+      .filter(|entry| entry.is_there(T::now()))
   }
 }

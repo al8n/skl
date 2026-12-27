@@ -43,6 +43,60 @@ pub trait Constructable: Sized {
   ) -> Self;
 }
 
+/// Checks the layout before the map is constructed or a writable mapping can repair the arena.
+#[inline]
+pub(crate) fn checked_header<A: Allocator>(arena: &A) -> Result<Header, Error> {
+  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  if arena.magic_version() != crate::options::CURRENT_VERSION {
+    return Err(crate::error::bad_version().into());
+  }
+
+  let max_height = arena.options().max_height().into();
+  let header = arena.calculate_header(max_height, true)?;
+  let (meta, head, tail) = arena.get_pointers(header);
+  // SAFETY: The header calculation checked alignment and bounds against the allocated prefix.
+  // All bit patterns of the metadata fields are valid.
+  let meta = unsafe { meta.as_ref() };
+  let raw_h = meta.height();
+  if raw_h == 0 || raw_h > max_height {
+    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    return Err(Error::IO(std::io::Error::new(
+      std::io::ErrorKind::InvalidData,
+      std::format!("corrupt skiplist height {raw_h} (expected 1..={max_height})"),
+    )));
+    #[cfg(not(all(feature = "memmap", not(target_family = "wasm"))))]
+    return Err(Error::Arena(crate::error::ArenaError::OutOfBounds {
+      offset: raw_h as usize,
+      allocated: max_height as usize,
+    }));
+  }
+
+  if crate::decode_key_size_and_height(head.key_size_and_height()) != (0, max_height)
+    || crate::decode_key_size_and_height(tail.key_size_and_height()) != (0, max_height)
+  {
+    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    return Err(Error::IO(std::io::Error::new(
+      std::io::ErrorKind::InvalidData,
+      "corrupt or mismatched sentinel node height",
+    )));
+    #[cfg(not(all(feature = "memmap", not(target_family = "wasm"))))]
+    return Err(Error::ArenaTooSmall);
+  }
+
+  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  {
+    let flags = meta.flags();
+    let node_flags = A::Node::flags();
+    if flags != node_flags {
+      return Err(crate::error::flags_mismtach(flags, node_flags).into());
+    }
+    if meta.magic_version() != arena.options().magic_version() {
+      return Err(crate::error::bad_magic_version().into());
+    }
+  }
+  Ok(header)
+}
+
 /// The underlying skip list for skip maps
 pub trait List: Sized + From<Self::Constructable> {
   type Constructable: Constructable;
@@ -66,34 +120,8 @@ pub trait List: Sized + From<Self::Constructable> {
     let opts = arena.options();
     let max_height: u8 = opts.max_height().into();
     if arena.read_only() || exist {
-      let header = arena.calculate_header(max_height, true)?;
+      let header = checked_header(&arena)?;
       let (meta, head, tail) = arena.get_pointers(header);
-
-      let raw_h = unsafe { meta.as_ref().height() };
-      if raw_h == 0 || raw_h > max_height {
-        #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-        return Err(Error::IO(std::io::Error::new(
-          std::io::ErrorKind::InvalidData,
-          std::format!("corrupt skiplist height {raw_h} (expected 1..={max_height})"),
-        )));
-        #[cfg(not(all(feature = "memmap", not(target_family = "wasm"))))]
-        return Err(Error::Arena(crate::error::ArenaError::OutOfBounds {
-          offset: raw_h as usize,
-          allocated: max_height as usize,
-        }));
-      }
-
-      if crate::decode_key_size_and_height(head.key_size_and_height()) != (0, max_height)
-        || crate::decode_key_size_and_height(tail.key_size_and_height()) != (0, max_height)
-      {
-        #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-        return Err(Error::IO(std::io::Error::new(
-          std::io::ErrorKind::InvalidData,
-          "corrupt or mismatched sentinel node height",
-        )));
-        #[cfg(not(all(feature = "memmap", not(target_family = "wasm"))))]
-        return Err(Error::ArenaTooSmall);
-      }
 
       return Ok(Self::from(
         <Self::Constructable as Constructable>::construct(

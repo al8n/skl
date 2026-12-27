@@ -20,6 +20,9 @@ mod allocator;
 
 pub use allocator::GenericAllocator;
 
+#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+mod memmap;
+
 #[macro_use]
 mod writer;
 

@@ -20,6 +20,9 @@ pub mod generic;
 #[cfg(test)]
 mod falsifiers;
 
+#[cfg(all(test, feature = "memmap", not(target_family = "wasm"), not(miri)))]
+mod file_open;
+
 #[cfg(any(
   all(test, not(miri)),
   all_skl_tests,
@@ -314,31 +317,32 @@ fn rejects_legacy_v0_mmap_before_construct() {
     },
   };
 
-  fn assert_version_rejected<T>(cap: u32, res: std::io::Result<T>) {
+  fn assert_version_rejected<T>(cap: u32, expected: &str, res: std::io::Result<T>) {
     let err = match res {
       Ok(_) => panic!("expected legacy v0 mmap (cap={cap}) to be rejected"),
       Err(err) => err,
     };
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    let msg = err.to_string();
-    assert!(
-      (msg.contains("expected version 1") && msg.contains("found version 0"))
-        || msg == "bad version",
-      "unexpected error for legacy v0 mmap (cap={cap}): {msg}"
-    );
+    assert_eq!(err.to_string(), expected, "legacy v0 mmap (cap={cap})");
   }
 
   let dir = ::tempfile::tempdir().unwrap();
-  for cap in [512u32, 4096u32] {
-    let path = dir.path().join(::std::format!("legacy_v0_{cap}.skl"));
+  for (cap, magic) in [512u32, 4096u32]
+    .into_iter()
+    .flat_map(|cap| [(cap, 0), (cap, crate::options::CURRENT_VERSION)])
+  {
+    let path = dir
+      .path()
+      .join(::std::format!("legacy_v0_{cap}_{magic}.skl"));
     {
+      // SAFETY: The test owns the file and closes the arena before reopening it.
       let arena = unsafe {
         OffsetOptions::new()
           .with_format_version(FormatVersion::V0)
           .with_capacity(cap)
           .with_unify(true)
           .with_freelist(OffsetFreelist::None)
-          .with_magic_version(0)
+          .with_magic_version(magic)
           .with_create_new(true)
           .with_read(true)
           .with_write(true)
@@ -348,18 +352,35 @@ fn rejects_legacy_v0_mmap_before_construct() {
       arena.flush().unwrap();
     }
 
+    // With the current skl version, the allocator must still reject its own old format.
+    let expected = if magic == 0 {
+      "arena magic version mismatch: expected version 2, found version 0"
+    } else {
+      "arena format version mismatch: expected version 1, found version 0"
+    };
+    // SAFETY: No other handle accesses the file. Both preamble checks precede map construction.
     unsafe {
-      assert_version_rejected(cap, DynamicBuilder::new().map::<DynamicUnique, _>(&path));
       assert_version_rejected(
         cap,
+        expected,
+        DynamicBuilder::new().map::<DynamicUnique, _>(&path),
+      );
+      assert_version_rejected(
+        cap,
+        expected,
         DynamicBuilder::new()
           .with_read(true)
           .with_write(true)
           .map_mut::<DynamicUnique, _>(&path),
       );
-      assert_version_rejected(cap, DynamicBuilder::new().map::<DynamicMvcc, _>(&path));
       assert_version_rejected(
         cap,
+        expected,
+        DynamicBuilder::new().map::<DynamicMvcc, _>(&path),
+      );
+      assert_version_rejected(
+        cap,
+        expected,
         DynamicBuilder::new()
           .with_read(true)
           .with_write(true)
@@ -368,10 +389,12 @@ fn rejects_legacy_v0_mmap_before_construct() {
 
       assert_version_rejected(
         cap,
+        expected,
         GenericBuilder::<Ascend>::new().map::<GenericUnique<[u8], [u8]>, _>(&path),
       );
       assert_version_rejected(
         cap,
+        expected,
         GenericBuilder::<Ascend>::new()
           .with_read(true)
           .with_write(true)
@@ -379,10 +402,12 @@ fn rejects_legacy_v0_mmap_before_construct() {
       );
       assert_version_rejected(
         cap,
+        expected,
         GenericBuilder::<Ascend>::new().map::<GenericMvcc<[u8], [u8]>, _>(&path),
       );
       assert_version_rejected(
         cap,
+        expected,
         GenericBuilder::<Ascend>::new()
           .with_read(true)
           .with_write(true)

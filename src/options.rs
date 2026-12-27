@@ -4,7 +4,7 @@ pub use rarena_allocator::offset::{Freelist, RecoveryMode};
 use crate::types::{Height, KeySize};
 
 /// The memory format version.
-pub(crate) const CURRENT_VERSION: u16 = 1;
+pub(crate) const CURRENT_VERSION: u16 = 2;
 
 #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
@@ -562,13 +562,14 @@ impl Options {
         .with_create(self.create())
         .with_create_new(self.create_new())
         .with_read(self.read())
-        .with_write(self.write())
         .with_append(self.append())
         .with_truncate(self.truncate())
         .with_offset(self.offset())
         .with_stack(self.stack())
         .with_huge(self.huge())
         .with_populate(self.populate())
+        // Both append and truncate enable writes in the allocator, even when set to false.
+        .with_write(self.write())
     }
 
     #[cfg(not(all(feature = "memmap", not(target_family = "wasm"))))]

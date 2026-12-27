@@ -171,6 +171,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
     - uses: actions/checkout@v4
+      with:
+        fetch-depth: ${{ matrix.os == 'ubuntu-latest' && 2 || 1 }}
     - name: Cache cargo build and registry
       uses: actions/cache@v4
       with:
@@ -191,6 +193,38 @@ jobs:
         key: ${{ runner.os }}-coverage-dotcargo
     - name: Run test
       run: cargo test --all-features
+    - name: Verify file-opening regressions against the base
+      if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest' && github.base_ref == 'chore/rarena-main' && github.head_ref == 'fix/validate-arena-open'
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        CARGO_TERM_COLOR: never
+      run: |
+        set -euo pipefail
+        base_dir="$RUNNER_TEMP/file-open-base"
+        result="$RUNNER_TEMP/file-open-base.log"
+        mkdir "$base_dir"
+        git archive "$BASE_SHA" | tar -x -C "$base_dir"
+        mkdir -p "$base_dir/src/tests"
+        cp src/tests/file_open.rs "$base_dir/src/tests/"
+        printf '\n#[cfg(all(test, feature = "memmap", not(target_family = "wasm"), not(miri)))]\nmod file_open;\n' >> "$base_dir/src/tests.rs"
+        if [ -f Cargo.lock ]; then
+          cp Cargo.lock "$base_dir/Cargo.lock"
+        fi
+        if (
+          cd "$base_dir"
+          cargo test --all-features --lib tests::file_open:: -- --test-threads=1
+        ) >"$result" 2>&1; then
+          cat "$result"
+          echo "::error::file-opening regressions passed on the base"
+          exit 1
+        fi
+        cat "$result"
+        for test in rejects_previous_format creates_on_a_blank_file requires_write_access validates_before_recovery; do
+          if ! grep -Fqx "test tests::file_open::$test ... FAILED" "$result"; then
+            echo "::error::$test did not fail on the base"
+            exit 1
+          fi
+        done
 
   sanitizer:
     name: sanitizer

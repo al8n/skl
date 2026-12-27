@@ -6,7 +6,7 @@ use std::vec::Vec;
 
 use crate::list::{
   node::{compare, Code, Direction, Link, Node, Shape, Value, MAX_HEIGHT, MAX_KEY, MOST},
-  order::{code, Ascend, Descend, Key, Order, Probe},
+  order::{code, Ascend, Descend, Key, Probe},
 };
 
 struct Row {
@@ -141,15 +141,18 @@ fn the_larger_code_is_the_earlier_key() {
 /// The order of numbers in little endian, of which the links know the upper half.
 struct Numbers;
 
-impl Order for Numbers {
+impl keyway::Comparator<&[u8]> for Numbers {
   fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
     number(a).cmp(&number(b))
   }
-
-  fn summary(&self, key: &[u8]) -> u32 {
-    (number(key) >> 32) as u32
-  }
 }
+
+byte_order!(
+  Numbers,
+  fn summary(&self, key: &[u8]) -> u64 {
+    number(key)
+  }
+);
 
 fn number(key: &[u8]) -> u64 {
   u64::from_le_bytes(key.try_into().unwrap())

@@ -9,6 +9,7 @@
 //! and a search that comes to a node on level `l` reads the links from `l` down to 0 side by side.
 
 use core::cmp;
+pub(crate) use keyway::Direction;
 
 /// The height of the tallest node. A height has five bits in a node.
 pub(crate) const MAX_HEIGHT: usize = 31;
@@ -88,8 +89,14 @@ impl Shape {
 pub(crate) struct Value(pub(super) u64);
 
 impl Value {
-  /// What a removed entry has.
+  /// A removal without a trailer.
   pub(super) const REMOVED: Self = Self((u32::MAX as u64) << 32);
+
+  /// A removal keeps the offset of its trailer.
+  #[inline(always)]
+  pub(super) const fn removed(offset: u32) -> Self {
+    Self(Self::REMOVED.0 | offset as u64)
+  }
 
   /// `len` is less than `u32::MAX`.
   #[inline(always)]
@@ -107,7 +114,7 @@ impl Value {
     self.0 as u32
   }
 
-  /// The number of its bytes. There are none if it is removed.
+  /// The length of a live value including its trailer, or zero for a removal.
   #[inline(always)]
   pub(super) const fn len(self) -> usize {
     if self.is_removed() {
@@ -115,15 +122,16 @@ impl Value {
     }
     (self.0 >> 32) as usize
   }
-}
 
-/// The direction in which the keys of a list go, if their order is that of their bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-  /// The smallest key stands first.
-  Up,
-  /// The largest key stands first.
-  Down,
+  /// How many bytes the arena keeps for this word.
+  #[inline(always)]
+  pub(super) const fn span(self, trailer: usize) -> usize {
+    if self.is_removed() {
+      trailer
+    } else {
+      self.len()
+    }
+  }
 }
 
 /// How a key differs from a key that stands before it.

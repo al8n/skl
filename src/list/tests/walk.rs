@@ -255,6 +255,10 @@ fn an_entry_leads_to_its_neighbours() {
 struct Counted<'a, O>(Key<'a, O>, &'a Cell<usize>);
 
 impl<O: Order> Probe for Counted<'_, O> {
+  fn same(&self, key: &[u8]) -> bool {
+    self.0.same(key)
+  }
+
   fn code(&self, shared: u32) -> Code {
     self.0.code(shared)
   }

@@ -14,9 +14,9 @@ use crate::error::Error;
 
 use super::{
   node::{key_at, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION},
-  order::{Key, Order, Probe},
+  order::{Key, Policy, Probe},
   search::{Place, Stand},
-  Entry, List, Memory, Space, Word, MAX_HEIGHT, MAX_KEY,
+  Entry, List, Memory, Space, Trailer, Word, MAX_HEIGHT, MAX_KEY,
 };
 
 /// The bytes of a key or of a value, on their way into the arena.
@@ -97,16 +97,68 @@ pub(crate) enum Existing {
 }
 
 /// What an insert did.
-pub(crate) enum Put<'a, O, M: Memory, const VERSIONS: bool> {
+pub(crate) enum Put<'a, O, M: Memory, const VERSIONS: bool, T: Trailer = ()> {
   /// There was no such entry. This is the new one.
-  New(Entry<'a, O, M, VERSIONS>),
+  New(Entry<'a, O, M, VERSIONS, T>),
   /// There was one. It had this value, and it has the new one now.
-  Replaced(Entry<'a, O, M, VERSIONS>),
+  Replaced(Entry<'a, O, M, VERSIONS, T>),
   /// There is one, and it has this value. Nothing was changed.
-  Kept(Entry<'a, O, M, VERSIONS>),
+  Kept(Entry<'a, O, M, VERSIONS, T>),
 }
 
-impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
+/// The bytes covered by one value word.
+struct Payload<T, V> {
+  trailer: T,
+  value: Option<V>,
+}
+
+impl<T: Trailer, V: Source> Payload<T, V> {
+  #[inline(always)]
+  fn size(&self) -> usize {
+    // Even a saturated sum exceeds the largest live length and is rejected before allocation.
+    T::SIZE.saturating_add(self.value.as_ref().map_or(0, V::size))
+  }
+
+  /// # Safety
+  /// The reservation at `offset` has at least `self.size()` private bytes, and that size fits in a
+  /// live value word.
+  #[inline(always)]
+  unsafe fn write(self, base: *mut u8, offset: usize) -> Result<Value, V::Error> {
+    let to = base.add(offset);
+    // A safe encoder may read the whole slice or leave bytes untouched.
+    to.write_bytes(0, T::SIZE);
+    self.trailer.encode(slice::from_raw_parts_mut(to, T::SIZE));
+    match self.value {
+      Some(value) => {
+        let len = value.write(to.add(T::SIZE))?;
+        Ok(Value::new(offset as u32, (T::SIZE + len) as u32))
+      }
+      None if T::SIZE == 0 => Ok(Value::REMOVED),
+      None => Ok(Value::removed(offset as u32)),
+    }
+  }
+}
+
+impl<O: Policy, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
+  /// Inserts a value or removes it without a trailer.
+  ///
+  /// # Safety
+  /// `space` is the arena of this list or a part of it.
+  #[inline(always)]
+  pub(crate) unsafe fn insert<K: Source, V: Source>(
+    &self,
+    space: &mut impl Space<M::Arena>,
+    height: usize,
+    version: u64,
+    key: K,
+    value: Option<V>,
+    existing: Existing,
+  ) -> Result<Put<'_, O, M, VERSIONS>, Among<K::Error, V::Error, Error>> {
+    self.insert_with_trailer(space, height, version, key, ((), value), existing)
+  }
+}
+
+impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
   /// Gives the entry with this key and version a value, or takes it away if `value` is `None`. If
   /// there is no such entry, there is one afterwards, a removed one in the second case.
   ///
@@ -119,15 +171,16 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
   /// # Safety
   /// `space` is the arena of this list or a part of it.
   #[inline]
-  pub(crate) unsafe fn insert<K: Source, V: Source>(
+  pub(crate) unsafe fn insert_with_trailer<K: Source, V: Source>(
     &self,
     space: &mut impl Space<M::Arena>,
     height: usize,
     version: u64,
     key: K,
-    value: Option<V>,
+    (trailer, value): (T, Option<V>),
     existing: Existing,
-  ) -> Result<Put<'_, O, M, VERSIONS>, Among<K::Error, V::Error, Error>> {
+  ) -> Result<Put<'_, O, M, VERSIONS, T>, Among<K::Error, V::Error, Error>> {
+    let payload = Payload { trailer, value };
     assert!((1..=MAX_HEIGHT).contains(&height), "no such height");
     let stand = Stand::At(version);
     let mut places = [MaybeUninit::<Place>::uninit(); MAX_HEIGHT];
@@ -135,19 +188,15 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
     if let Some(bytes) = key.bytes() {
       let probe = Key::new(bytes, &self.order);
       if let Err(node) = self.places(&probe, stand, height, &mut places) {
-        return self.update(space, node, value, existing);
+        return self.update(space, node, payload, existing);
       }
       placed = true;
     }
 
     // The memory of the entry. Until a link leads there, dropping it gives it back.
     let links = LINK * (height - 1);
-    let size = node_size(
-      links + key_at(VERSIONS),
-      key.size(),
-      value.as_ref().map_or(0, V::size),
-    )
-    .map_err(Among::Right)?;
+    let size =
+      node_size(links + key_at(VERSIONS), key.size(), payload.size()).map_err(Among::Right)?;
     let mut memory = space
       .reserve(size, LINK as u32)
       .map_err(|error| Among::Right(error.into()))?;
@@ -161,19 +210,13 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
     if !placed {
       if let Err(node) = self.places(&probe, stand, height, &mut places) {
         drop(memory);
-        return self.update(space, node, value, existing);
+        return self.update(space, node, payload, existing);
       }
     }
 
     let value_start = key_start + key_len;
-    let word = match value {
-      Some(value) => {
-        let len = value.write(base.add(value_start)).map_err(Among::Middle)?;
-        Value::new(value_start as u32, len as u32)
-      }
-      None => Value::REMOVED,
-    };
-    let used = value_start - start + word.len();
+    let word = payload.write(base, value_start).map_err(Among::Middle)?;
+    let used = value_start - start + word.span(T::SIZE);
 
     let at = base.add(node.0 as usize);
     at.add(VALUE).cast::<M::U64>().write(Word::new(word.0));
@@ -335,7 +378,7 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
     }
   }
 
-  /// Does what [`insert`](Self::insert) does if there is such an entry.
+  /// Does what [`insert_with_trailer`](Self::insert_with_trailer) does if there is such an entry.
   ///
   /// # Safety
   /// - `node` is an entry of this list.
@@ -345,24 +388,27 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
     &self,
     space: &mut impl Space<M::Arena>,
     node: Node,
-    value: Option<V>,
+    payload: Payload<T, V>,
     existing: Existing,
-  ) -> Result<Put<'_, O, M, VERSIONS>, Among<E, V::Error, Error>> {
+  ) -> Result<Put<'_, O, M, VERSIONS, T>, Among<E, V::Error, Error>> {
     let entry = self.entry(node);
-    if existing == Existing::Keep && !entry.value.is_removed() {
+    let now = (existing == Existing::Keep).then(T::now);
+    let removing = payload.value.is_none();
+    if entry.keep(removing, now) {
       return Ok(Put::Kept(entry));
     }
-    let Some(value) = value else {
-      return Ok(self.remove(entry));
-    };
-    let size = node_size(0, 0, value.size()).map_err(Among::Right)?;
+    if removing && T::SIZE == 0 {
+      return Ok(self.remove(entry, None));
+    }
+    let size = node_size(0, 0, payload.size()).map_err(Among::Right)?;
     let mut bytes = space
       .reserve(size, 1)
       .map_err(|error| Among::Right(error.into()))?;
-    let start = self.base.as_ptr().add(bytes.offset() as usize);
-    let len = value.write(start).map_err(Among::Middle)?;
-    bytes.advance_init(len);
-    Ok(self.replace(entry, bytes, existing))
+    let word = payload
+      .write(self.base.as_ptr(), bytes.offset() as usize)
+      .map_err(Among::Middle)?;
+    bytes.advance_init(word.span(T::SIZE));
+    Ok(self.replace(entry, bytes, removing, now))
   }
 
   /// Does the same for a value that stands in a new entry already. That one is not needed any more,
@@ -378,30 +424,37 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
     node: Node,
     word: Value,
     existing: Existing,
-  ) -> Put<'_, O, M, VERSIONS> {
+  ) -> Put<'_, O, M, VERSIONS, T> {
     let entry = self.entry(node);
-    if existing == Existing::Keep && !entry.value.is_removed() {
+    let now = (existing == Existing::Keep).then(T::now);
+    if entry.keep(word.is_removed(), now) {
       return Put::Kept(entry);
     }
-    if word.is_removed() {
-      return self.remove(entry);
+    if word.is_removed() && T::SIZE == 0 {
+      return self.remove(entry, None);
     }
-    // The value moves to the front, and everything behind it goes back.
+    // The whole payload, even a removal's trailer, moves to the front of this private reservation.
+    // The ranges can overlap when the payload is larger than the key and node header together.
+    let len = word.span(T::SIZE);
     let base = self.base.as_ptr();
     let start = base.add(new.offset() as usize);
-    start.copy_from(base.add(word.offset() as usize), word.len());
-    new.advance_init(word.len());
-    self.replace(entry, new, existing)
+    start.copy_from(base.add(word.offset() as usize), len);
+    new.advance_init(len);
+    self.replace(entry, new, word.is_removed(), now)
   }
 
   /// Gives an entry the value that stands in `bytes`.
   #[inline]
   fn replace<'a>(
     &'a self,
-    entry: Entry<'a, O, M, VERSIONS>,
+    mut entry: Entry<'a, O, M, VERSIONS, T>,
     bytes: VacantBuffer<'_, M::Arena>,
-    existing: Existing,
-  ) -> Put<'a, O, M, VERSIONS> {
+    removing: bool,
+    now: Option<T::Now>,
+  ) -> Put<'a, O, M, VERSIONS, T> {
+    if removing {
+      return self.remove(entry, Some(bytes));
+    }
     #[cfg(all(test, feature = "std"))]
     super::tests::meanwhile(super::tests::Moment::Found);
 
@@ -410,20 +463,21 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
     let new = Value::new(bytes.offset(), bytes.len());
     // `Release` shows the bytes to those who acquire the word, and `Acquire` shows those of the old
     // value to the caller.
-    let old = match existing {
-      Existing::Replace => Value(word.swap(new.0, AcqRel)),
-      Existing::Keep => {
-        match word.exchange(Value::REMOVED.0, new.0, AcqRel, Acquire) {
-          Ok(_) => Value::REMOVED,
-          Err(now) => {
-            // Another thread was first. Its value stays.
-            return Put::Kept(Entry {
-              value: Value(now),
-              ..entry
-            });
+    let old = match now {
+      None => Value(word.swap(new.0, AcqRel)),
+      Some(now) => loop {
+        // A missing value may be an expired one or any one of many removals. Compare the entire
+        // observed word. On failure, acquire the winner's bytes before checking its trailer.
+        match word.exchange(entry.value.0, new.0, AcqRel, Acquire) {
+          Ok(_) => break entry.value,
+          Err(current) => {
+            entry.value = Value(current);
+            if entry.is_there(now) {
+              return Put::Kept(entry);
+            }
           }
         }
-      }
+      },
     };
     bytes.commit_and_trim();
     self.discard(old);
@@ -435,17 +489,22 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
 
   /// Takes the value of an entry away, unless another thread has changed it since it was found.
   #[inline]
-  fn remove<'a>(&'a self, entry: Entry<'a, O, M, VERSIONS>) -> Put<'a, O, M, VERSIONS> {
-    if entry.value.is_removed() {
-      return Put::Kept(entry);
-    }
+  fn remove<'a>(
+    &'a self,
+    entry: Entry<'a, O, M, VERSIONS, T>,
+    bytes: Option<VacantBuffer<'_, M::Arena>>,
+  ) -> Put<'a, O, M, VERSIONS, T> {
+    let removed = Value::removed(bytes.as_ref().map_or(0, VacantBuffer::offset));
     #[cfg(all(test, feature = "std"))]
     super::tests::meanwhile(super::tests::Moment::Found);
 
     // SAFETY: An `Entry` has an entry of its list.
     let word = unsafe { self.value(entry.node) };
-    match word.exchange(entry.value.0, Value::REMOVED.0, AcqRel, Acquire) {
+    match word.exchange(entry.value.0, removed.0, AcqRel, Acquire) {
       Ok(_) => {
+        if let Some(bytes) = bytes {
+          bytes.commit_and_trim();
+        }
         self.discard(entry.value);
         Put::Replaced(entry)
       }
@@ -460,8 +519,21 @@ impl<O: Order, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
   /// still be reading them.
   #[inline]
   fn discard(&self, value: Value) {
-    if value.len() > 0 {
-      self.arena.increase_discarded(value.len() as u32);
+    let len = value.span(T::SIZE);
+    if len > 0 {
+      self.arena.increase_discarded(len as u32);
+    }
+  }
+}
+
+impl<O, M: Memory, const VERSIONS: bool, T: Trailer> Entry<'_, O, M, VERSIONS, T> {
+  /// `now` is present only for a conditional insert and stays fixed across retries.
+  #[inline(always)]
+  fn keep(&self, removing: bool, now: Option<T::Now>) -> bool {
+    if removing {
+      now.is_some() || self.value.is_removed()
+    } else {
+      now.is_some_and(|now| self.is_there(now))
     }
   }
 }

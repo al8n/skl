@@ -25,7 +25,9 @@ use super::{
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Plain;
 
-impl Order for Plain {
+byte_order!(Plain);
+
+impl keyway::Comparator<&[u8]> for Plain {
   fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
     a.cmp(b)
   }
@@ -35,15 +37,18 @@ impl Order for Plain {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FirstByte;
 
-impl Order for FirstByte {
+impl keyway::Comparator<&[u8]> for FirstByte {
   fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
     a.cmp(b)
   }
-
-  fn summary(&self, key: &[u8]) -> u32 {
-    key.first().map_or(0, |&byte| u32::from(byte))
-  }
 }
+
+byte_order!(
+  FirstByte,
+  fn summary(&self, key: &[u8]) -> u64 {
+    key.first().map_or(0, |&byte| u64::from(byte) << 32)
+  }
+);
 
 /// No order at all.
 #[derive(Debug, Default)]
@@ -56,16 +61,19 @@ impl Lies {
   }
 }
 
-impl Order for Lies {
+impl keyway::Comparator<&[u8]> for Lies {
   fn compare(&self, _: &[u8], _: &[u8]) -> Ordering {
     [Ordering::Less, Ordering::Equal, Ordering::Greater][self.next() as usize % 3]
   }
-
-  fn summary(&self, _: &[u8]) -> u32 {
-    // Often the same one, and often that of the end.
-    u32::MAX << (self.next() % 2) >> (self.next() % 2)
-  }
 }
+
+byte_order!(
+  Lies,
+  fn summary(&self, _: &[u8]) -> u64 {
+    // Often the same one, and often that of the end.
+    u64::MAX << (self.next() % 2) >> (self.next() % 2)
+  }
+);
 
 pub(super) fn some_strange_keys() -> Vec<Vec<u8>> {
   let step = if cfg!(miri) { 4 } else { 1 };
@@ -189,18 +197,6 @@ fn versions<O: Order, M: Memory>(order: O) {
   }
 }
 
-impl<O: Order> Order for &O {
-  const BYTES: Option<crate::list::Direction> = O::BYTES;
-
-  fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
-    O::compare(self, a, b)
-  }
-
-  fn summary(&self, key: &[u8]) -> u32 {
-    O::summary(self, key)
-  }
-}
-
 #[test]
 fn every_key_is_found_and_no_other() {
   unique::<_, Shared>(Ascend);
@@ -234,6 +230,10 @@ struct Asked<'a, O> {
 }
 
 impl<O: Order> Probe for Asked<'_, O> {
+  fn same(&self, key: &[u8]) -> bool {
+    self.probe.same(key)
+  }
+
   fn code(&self, shared: u32) -> Code {
     self.probe.code(shared)
   }

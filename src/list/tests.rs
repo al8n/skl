@@ -7,6 +7,25 @@ use rarena_allocator::offset::{Freelist, Options};
 
 use super::{List, Memory};
 
+/// These orders compare whole keys, so only identical bytes are equivalent.
+macro_rules! byte_order {
+  ($ty:ty $(, $summary:item)?) => {
+    impl keyway::Equivalentor<&[u8]> for $ty {
+      fn equivalent(&self, a: &[u8], b: &[u8]) -> bool {
+        a == b
+      }
+    }
+
+    impl keyway::Order for $ty {
+      fn name(&self) -> &str {
+        stringify!($ty)
+      }
+
+      $($summary)?
+    }
+  };
+}
+
 mod build;
 mod check;
 mod codes;
@@ -14,6 +33,7 @@ mod memory;
 mod model;
 mod search;
 mod threads;
+mod trailer;
 mod walk;
 mod write;
 

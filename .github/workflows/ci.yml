@@ -225,6 +225,58 @@ jobs:
             exit 1
           fi
         done
+    - name: Verify list model tests reject incorrect hooks
+      if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest' && github.base_ref == 'feat/one-list-core' && github.head_ref == 'feat/one-list-trailer'
+      env:
+        CARGO_TERM_COLOR: never
+      run: |
+        set -euo pipefail
+        tree="$RUNNER_TEMP/list-hook-check"
+        file="$tree/src/list/tests/trailer.rs"
+        mkdir "$tree"
+        git archive HEAD | tar -x -C "$tree"
+        if [ -f Cargo.lock ]; then
+          cp Cargo.lock "$tree/Cargo.lock"
+        fi
+        cp "$file" "$RUNNER_TEMP/trailer-original.rs"
+
+        change_hook() {
+          python3 - "$file" "$1" "$2" <<'PY'
+        import pathlib
+        import sys
+
+        path = pathlib.Path(sys.argv[1])
+        source = path.read_text()
+        old, new = sys.argv[2:]
+        if source.count(old) != 1:
+            sys.exit(f"expected exactly one test hook: {old}")
+        path.write_text(source.replace(old, new))
+        PY
+        }
+
+        expect_failure() {
+          local name="$1"
+          local result="$RUNNER_TEMP/list-hook-result.log"
+          if (
+            cd "$tree"
+            cargo test --all-features --lib "$name" -- --exact --test-threads=1
+          ) >"$result" 2>&1; then
+            cat "$result"
+            echo "::error::$name passed with an incorrect hook"
+            return 1
+          fi
+          cat "$result"
+          if ! grep -Fqx "test $name ... FAILED" "$result"; then
+            echo "::error::$name did not report a test failure"
+            return 1
+          fi
+        }
+
+        change_hook 'key.first() == query.first()' 'key == query'
+        expect_failure 'list::tests::trailer::equivalent_keys_follow_the_range'
+        cp "$RUNNER_TEMP/trailer-original.rs" "$file"
+        change_hook 'now < self.0' 'let _ = now; true'
+        expect_failure 'list::tests::trailer::expiry_hides_older_versions'
 
   sanitizer:
     name: sanitizer

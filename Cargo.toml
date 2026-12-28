@@ -56,7 +56,7 @@ std = ["either/default", "dbutils/default", "rarena-allocator/std", "among/defau
 tracing = ["dep:tracing", "rarena-allocator/tracing"]
 
 [dependencies]
-among = { version = "0.1", default-features = false, features = ["either"] }
+among = { version = "1.0", default-features = false, features = ["either"] }
 arbitrary-int = { version = "1", default-features = false }
 bitflags = "2"
 dbutils = { version = "0.14", default-features = false }

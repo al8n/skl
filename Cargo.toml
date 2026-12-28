@@ -59,7 +59,7 @@ tracing = ["dep:tracing", "rarena-allocator/tracing"]
 among = { version = "0.1", default-features = false, features = ["either"] }
 arbitrary-int = { version = "1", default-features = false }
 bitflags = "2"
-dbutils = { version = "0.14", default-features = false }
+dbutils = { version = "0.17", default-features = false }
 
 either = { version = "1", default-features = false }
 

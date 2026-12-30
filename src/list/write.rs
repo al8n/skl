@@ -8,6 +8,7 @@ use core::{
 };
 
 use among::Among;
+use keyway::{fill, Invalid, Out};
 use rarena_allocator::offset::{Allocator, VacantBuffer};
 
 use crate::error::Error;
@@ -84,6 +85,29 @@ where
     let len = (self.fill)(slice::from_raw_parts_mut(to, self.size))?;
     assert!(len <= self.size, "more bytes than there is room for");
     Ok(len)
+  }
+}
+
+/// Bytes that a function writes where they stay.
+pub(crate) struct Write<F> {
+  /// No more than so many.
+  pub(crate) size: usize,
+  pub(crate) write: F,
+}
+
+impl<F: FnOnce(Out<'_>) -> Result<(), Invalid>> Source for Write<F> {
+  type Error = Invalid;
+
+  #[inline(always)]
+  fn size(&self) -> usize {
+    self.size
+  }
+
+  #[inline]
+  unsafe fn write(self, to: *mut u8) -> Result<usize, Invalid> {
+    // The caller has `size` bytes here for nobody else. Nothing stands there yet, so `MaybeUninit`.
+    let room = slice::from_raw_parts_mut(to.cast::<MaybeUninit<u8>>(), self.size);
+    fill(room, self.write).map(|written| written.len())
   }
 }
 

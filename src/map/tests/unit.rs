@@ -1,0 +1,824 @@
+//! Unit and concurrency tests for unversioned `SkipMap` and `unsync::SkipMap`.
+
+use core::ops::Bound;
+use std::{format, string::String, vec::Vec};
+
+use keyway::{Invalid, Natural, Out};
+
+use crate::{error::Error, unsync, By, SkipMap};
+
+use super::{key, make_value, new_value, LeU64, NoCase, Ttl, ARENA_SIZE};
+
+macro_rules! unversioned_suite {
+  ($mod_name:ident, $map:path) => {
+    mod $mod_name {
+      use super::*;
+
+      #[test]
+      fn empty() {
+        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let mut it = l.iter();
+
+        assert!(it.seek_lower_bound(Bound::Unbounded).is_none());
+        assert!(it.seek_upper_bound(Bound::Unbounded).is_none());
+        assert!(it.seek_lower_bound(Bound::Included(b"aaa")).is_none());
+        assert!(it.seek_upper_bound(Bound::Excluded(b"aaa")).is_none());
+        assert!(it.seek_lower_bound(Bound::Excluded(b"aaa")).is_none());
+        assert!(it.seek_upper_bound(Bound::Included(b"aaa")).is_none());
+        assert!(l.first().is_none());
+        assert!(l.last().is_none());
+        assert!(l.get(b"aaa").is_none());
+        assert!(!l.contains(b"aaa"));
+        assert!(l.is_empty());
+        assert_eq!(l.len(), 0);
+        assert!(l.remaining() > 0);
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn too_small_capacity() {
+        assert!(matches!(<$map>::new(0), Err(Error::ArenaTooSmall)));
+        assert!(matches!(<$map>::new(100), Err(Error::ArenaTooSmall)));
+        assert!(matches!(<$map>::new(600), Err(Error::ArenaTooSmall)));
+      }
+
+      #[test]
+      fn full_preserves_map() {
+        let l = <$map>::new(1024).unwrap();
+        let mut inserted = 0usize;
+        let mut saw_full = false;
+
+        for i in 0..100 {
+          let k = key(i);
+          let v = make_value(i);
+          match l.get_or_insert(&k, &v) {
+            Ok(old) => {
+              assert!(old.is_none());
+              inserted += 1;
+            }
+            Err(Error::Full { needs, left }) => {
+              assert!(needs > left);
+              saw_full = true;
+              break;
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+          }
+        }
+
+        assert!(saw_full);
+        assert_eq!(l.len(), inserted);
+        for i in 0..inserted {
+          assert_eq!(l.get(&key(i)).unwrap().value(), make_value(i).as_slice());
+        }
+        assert!(l.get(&key(inserted)).is_none());
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn most_bounds_allocation() {
+        assert_eq!(<$map>::most(10, 20), 271 + 10 + 20);
+        assert_eq!(
+          $map::<[u8], [u8], keyway::Ascend, Ttl>::most(10, 20),
+          271 + 8 + 10 + 20
+        );
+
+        let l = <$map>::new(4096).unwrap();
+        let mut i = 0usize;
+        while l.remaining() >= <$map>::most(5, 6) {
+          l.insert(&key(i), &make_value(i)).unwrap();
+          i += 1;
+        }
+        assert!(i > 0);
+        assert_eq!(l.len(), i);
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn basic() {
+        let l = <$map>::new(ARENA_SIZE).unwrap();
+        l.get_or_insert(b"key1", &make_value(1)).unwrap();
+        l.get_or_insert(b"key3", &make_value(3)).unwrap();
+        l.get_or_insert(b"key2", &make_value(2)).unwrap();
+
+        {
+          let mut it = l.iter();
+          let ent = it.seek_lower_bound(Bound::Included(b"key1")).unwrap();
+          assert_eq!(ent.key(), b"key1");
+          assert_eq!(ent.value(), make_value(1).as_slice());
+          let ent = it.seek_lower_bound(Bound::Included(b"key2")).unwrap();
+          assert_eq!(ent.key(), b"key2");
+          assert_eq!(ent.value(), make_value(2).as_slice());
+          let ent = it.seek_lower_bound(Bound::Included(b"key3")).unwrap();
+          assert_eq!(ent.key(), b"key3");
+          assert_eq!(ent.value(), make_value(3).as_slice());
+          assert_eq!(it.front().unwrap().key(), b"key3");
+        }
+
+        assert!(l.get_or_insert(b"a", b"").unwrap().is_none());
+        let existing = l.get_or_insert(b"a", b"other").unwrap().unwrap();
+        assert_eq!(existing.key(), b"a");
+        assert_eq!(existing.value(), b"");
+
+        assert!(l.get(b"key").is_none());
+        assert_eq!(l.get(b"key1").unwrap().value(), make_value(1).as_slice());
+        assert_eq!(l.get(b"key2").unwrap().value(), make_value(2).as_slice());
+        assert_eq!(l.get(b"key3").unwrap().value(), make_value(3).as_slice());
+        assert!(l.get(b"key4").is_none());
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn get_and_bounds() {
+        let l = <$map>::new(ARENA_SIZE).unwrap();
+        l.get_or_insert(b"key1", &make_value(1)).unwrap();
+        l.get_or_insert(b"key3", &make_value(3)).unwrap();
+        l.get_or_insert(b"key2", &make_value(2)).unwrap();
+
+        assert!(l.get(b"key").is_none());
+        assert_eq!(l.get(b"key1").unwrap().value(), make_value(1).as_slice());
+        assert_eq!(l.get(b"key2").unwrap().value(), make_value(2).as_slice());
+        assert_eq!(l.get(b"key3").unwrap().value(), make_value(3).as_slice());
+        assert!(l.get(b"key4").is_none());
+
+        // gt (lower_bound Excluded)
+        assert_eq!(l.lower_bound(Bound::Excluded(b"key")).unwrap().key(), b"key1");
+        assert_eq!(l.lower_bound(Bound::Excluded(b"key1")).unwrap().key(), b"key2");
+        assert_eq!(l.lower_bound(Bound::Excluded(b"key2")).unwrap().key(), b"key3");
+        assert!(l.lower_bound(Bound::Excluded(b"key3")).is_none());
+
+        // ge (lower_bound Included)
+        assert_eq!(l.lower_bound(Bound::Included(b"key")).unwrap().key(), b"key1");
+        assert_eq!(l.lower_bound(Bound::Included(b"key1")).unwrap().key(), b"key1");
+        assert_eq!(l.lower_bound(Bound::Included(b"key2")).unwrap().key(), b"key2");
+        assert_eq!(l.lower_bound(Bound::Included(b"key3")).unwrap().key(), b"key3");
+        assert!(l.lower_bound(Bound::Included(b"key4")).is_none());
+
+        // le (upper_bound Included)
+        assert!(l.upper_bound(Bound::Included(b"key")).is_none());
+        assert_eq!(l.upper_bound(Bound::Included(b"key1")).unwrap().key(), b"key1");
+        assert_eq!(l.upper_bound(Bound::Included(b"key2")).unwrap().key(), b"key2");
+        assert_eq!(l.upper_bound(Bound::Included(b"key3")).unwrap().key(), b"key3");
+        assert_eq!(l.upper_bound(Bound::Included(b"key4")).unwrap().key(), b"key3");
+
+        // lt (upper_bound Excluded)
+        assert!(l.upper_bound(Bound::Excluded(b"key")).is_none());
+        assert!(l.upper_bound(Bound::Excluded(b"key1")).is_none());
+        assert_eq!(l.upper_bound(Bound::Excluded(b"key2")).unwrap().key(), b"key1");
+        assert_eq!(l.upper_bound(Bound::Excluded(b"key3")).unwrap().key(), b"key2");
+        assert_eq!(l.upper_bound(Bound::Excluded(b"key4")).unwrap().key(), b"key3");
+        l.check().unwrap();
+      }
+
+      #[test]
+      #[cfg(not(miri))]
+      fn basic_large() {
+        const N: usize = 1000;
+        let l = <$map>::new(ARENA_SIZE).unwrap();
+        for i in 0..N {
+          l.get_or_insert(&key(i), &new_value(i)).unwrap();
+        }
+        for i in 0..N {
+          assert_eq!(l.get(&key(i)).unwrap().value(), new_value(i).as_slice());
+        }
+        assert_eq!(l.len(), N);
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn iter_and_range_next_prev() {
+        const N: usize = if cfg!(miri) { 30 } else { 100 };
+        let l = <$map>::new(ARENA_SIZE).unwrap();
+        for i in (0..N).rev() {
+          l.get_or_insert(&key(i), &make_value(i)).unwrap();
+        }
+
+        let mut it = l.iter();
+        let mut ent = it.seek_lower_bound(Bound::Unbounded).unwrap();
+        for i in 0..N {
+          assert_eq!(ent.key(), key(i).as_slice());
+          assert_eq!(ent.value(), make_value(i).as_slice());
+          if i != N - 1 {
+            ent = it.next().unwrap();
+          }
+        }
+        assert!(it.next().is_none());
+
+        let mut it = l.iter();
+        let mut ent = it.seek_upper_bound(Bound::Unbounded).unwrap();
+        for i in (0..N).rev() {
+          assert_eq!(ent.key(), key(i).as_slice());
+          assert_eq!(ent.value(), make_value(i).as_slice());
+          if i != 0 {
+            ent = it.next_back().unwrap();
+          }
+        }
+        assert!(it.next_back().is_none());
+
+        let mid = N / 2;
+        let upper = key(mid);
+        let mut i = 0;
+        for ent in l.range(..=upper.as_slice()) {
+          assert_eq!(ent.key(), key(i).as_slice());
+          assert_eq!(ent.value(), make_value(i).as_slice());
+          i += 1;
+        }
+        assert_eq!(i, mid + 1);
+
+        let lower = key(mid);
+        let mut i = N;
+        for ent in l.range(lower.as_slice()..).rev() {
+          i -= 1;
+          assert_eq!(ent.key(), key(i).as_slice());
+          assert_eq!(ent.value(), make_value(i).as_slice());
+        }
+        assert_eq!(i, mid);
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn iter_seek_ge_and_lt() {
+        const N: usize = if cfg!(miri) { 25 } else { 100 };
+        let l = <$map>::new(ARENA_SIZE).unwrap();
+        for i in (0..N).rev() {
+          let v = i * 10 + 1000;
+          l.get_or_insert(&key(v), &make_value(v)).unwrap();
+        }
+
+        let mut it = l.iter();
+        assert_eq!(it.seek_lower_bound(Bound::Included(b"")).unwrap().key(), key(1000).as_slice());
+        assert_eq!(it.seek_lower_bound(Bound::Included(b"01000")).unwrap().key(), key(1000).as_slice());
+        assert_eq!(it.seek_lower_bound(Bound::Included(b"01005")).unwrap().key(), key(1010).as_slice());
+        assert_eq!(it.seek_lower_bound(Bound::Included(b"01010")).unwrap().key(), key(1010).as_slice());
+        assert!(it.seek_lower_bound(Bound::Included(b"99999")).is_none());
+
+        assert!(it.seek_upper_bound(Bound::Excluded(b"")).is_none());
+        assert!(it.seek_upper_bound(Bound::Excluded(b"01000")).is_none());
+        assert_eq!(it.seek_upper_bound(Bound::Excluded(b"01001")).unwrap().key(), key(1000).as_slice());
+        let last_v = (N - 1) * 10 + 1000;
+        assert_eq!(it.seek_upper_bound(Bound::Excluded(b"99999")).unwrap().key(), key(last_v).as_slice());
+
+        l.get_or_insert(b"", b"").unwrap();
+        assert_eq!(it.seek_lower_bound(Bound::Included(b"")).unwrap().key(), b"");
+        assert!(it.seek_upper_bound(Bound::Excluded(b"")).is_none());
+        assert_eq!(it.seek_upper_bound(Bound::Excluded(b"\x01")).unwrap().key(), b"");
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn range_seeks() {
+        let l = <$map>::new(ARENA_SIZE).unwrap();
+        for i in 1..10 {
+          l.get_or_insert(&key(i), &make_value(i)).unwrap();
+        }
+
+        let k3 = key(3);
+        let k7 = key(7);
+        let mut it = l.range(k3.as_slice()..k7.as_slice()).clone();
+
+        for i in 3..=6 {
+          let ent = it.seek_lower_bound(Bound::Included(&key(i))).unwrap();
+          assert_eq!(ent.key(), key(i).as_slice());
+        }
+        for i in 1..3 {
+          let ent = it.seek_lower_bound(Bound::Included(&key(i))).unwrap();
+          assert_eq!(ent.key(), key(3).as_slice());
+        }
+        for i in 7..10 {
+          assert!(it.seek_lower_bound(Bound::Included(&key(i))).is_none());
+          let ent = it.seek_upper_bound(Bound::Included(&key(i))).unwrap();
+          assert_eq!(ent.key(), key(6).as_slice());
+        }
+
+        assert_eq!(it.seek_lower_bound(Bound::Included(&key(6))).unwrap().key(), key(6).as_slice());
+        assert!(it.next().is_none());
+        assert_eq!(it.seek_upper_bound(Bound::Included(&key(6))).unwrap().key(), key(6).as_slice());
+        assert!(it.next().is_none());
+
+        for i in 4..=7 {
+          let ent = it.seek_upper_bound(Bound::Excluded(&key(i))).unwrap();
+          assert_eq!(ent.key(), key(i - 1).as_slice());
+        }
+        for i in 1..4 {
+          assert!(it.seek_upper_bound(Bound::Excluded(&key(i))).is_none());
+        }
+        assert_eq!(it.seek_upper_bound(Bound::Excluded(&key(4))).unwrap().key(), key(3).as_slice());
+        assert_eq!(it.next_back().unwrap().key(), key(6).as_slice());
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn iter_and_range_latest() {
+        const N: usize = if cfg!(miri) { 20 } else { 100 };
+        let l = <$map>::new(ARENA_SIZE).unwrap();
+        for i in 0..N {
+          l.get_or_insert(&key(i), &make_value(i)).unwrap();
+        }
+        for i in (N / 2)..N {
+          l.insert(&key(i), &make_value(i + 1000)).unwrap();
+        }
+        for i in 0..(N / 2) {
+          l.insert(&key(i), &make_value(i + 1000)).unwrap();
+        }
+
+        for (i, ent) in l.iter().enumerate() {
+          assert_eq!(ent.key(), key(i).as_slice());
+          assert_eq!(ent.value(), make_value(i + 1000).as_slice());
+        }
+        let mut count = 0;
+        for (i, ent) in l.range(..).enumerate() {
+          assert_eq!(ent.key(), key(i).as_slice());
+          assert_eq!(ent.value(), make_value(i + 1000).as_slice());
+          count += 1;
+        }
+        assert_eq!(count, N);
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn insert_replaces_and_returns_old() {
+        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let k = 0u64.to_le_bytes();
+        for i in 0..50 {
+          let v = new_value(i);
+          let old = l.insert(&k, &v).unwrap();
+          if i == 0 {
+            assert!(old.is_none());
+          } else {
+            let old = old.unwrap();
+            assert_eq!(old.key(), k.as_slice());
+            assert_eq!(old.value(), new_value(i - 1).as_slice());
+          }
+        }
+        assert_eq!(l.get(&k).unwrap().value(), new_value(49).as_slice());
+        assert_eq!(l.len(), 1);
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn insert_with_and_get_or_insert_with() {
+        let l = $map::<str, str>::new(ARENA_SIZE).unwrap();
+        assert!(l
+          .get_or_insert_with("alice", 10, |mut out: Out<'_>| {
+            out.put(b"hello ")?;
+            out.put(b"ada")
+          })
+          .unwrap()
+          .is_none());
+        assert_eq!(l.get("alice").unwrap().value(), "hello ada");
+
+        let kept = l
+          .get_or_insert_with("alice", 5, |mut out: Out<'_>| out.put(b"other"))
+          .unwrap()
+          .unwrap();
+        assert_eq!(kept.value(), "hello ada");
+
+        let old = l
+          .insert_with("alice", 16, |mut out: Out<'_>| {
+            let buf = out.zeros(5)?;
+            buf.copy_from_slice(b"world");
+            Ok(())
+          })
+          .unwrap()
+          .unwrap();
+        assert_eq!(old.value(), "hello ada");
+        assert_eq!(l.get("alice").unwrap().value(), "world");
+
+        // Writing invalid UTF-8 for `V = str` returns `Error::Invalid` and leaves the map intact.
+        let before_len = l.len();
+        let err = l
+          .insert_with("alice", 4, |mut out: Out<'_>| out.put(&[0xff, 0xfe]))
+          .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+        assert_eq!(l.get("alice").unwrap().value(), "world");
+        assert_eq!(l.len(), before_len);
+
+        let err = l
+          .insert_with("bob", 4, |mut out: Out<'_>| out.put(&[0xff, 0xfe]))
+          .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+        assert!(l.get("bob").is_none());
+        assert_eq!(l.len(), before_len);
+
+        // Overflowing `size` returns `Error::Invalid` and leaves the map intact.
+        let err = l
+          .get_or_insert_with("carol", 2, |mut out: Out<'_>| out.put(b"too long"))
+          .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+        assert!(l.get("carol").is_none());
+        assert_eq!(l.len(), before_len);
+
+        // Explicit user `Invalid` error leaves the map intact.
+        let err = l
+          .insert_with("dave", 4, |_out: Out<'_>| Err(Invalid::new("rejected")))
+          .unwrap_err();
+        assert!(matches!(err, Error::Invalid(inv) if inv.why() == "rejected"));
+        assert!(l.get("dave").is_none());
+        assert_eq!(l.len(), before_len);
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn remove_semantics() {
+        let l = <$map>::new(ARENA_SIZE).unwrap();
+
+        // Removing an absent key writes nothing and returns `None`.
+        let rem_before = l.remaining();
+        assert!(l.remove(b"missing").is_none());
+        assert_eq!(l.len(), 0);
+        assert_eq!(l.remaining(), rem_before);
+
+        const N: usize = if cfg!(miri) { 20 } else { 100 };
+        for i in 0..N {
+          l.insert(&key(i), &new_value(i)).unwrap();
+        }
+        for i in 0..N {
+          let old = l.remove(&key(i)).unwrap();
+          assert_eq!(old.key(), key(i).as_slice());
+          assert_eq!(old.value(), new_value(i).as_slice());
+          // Second remove sees already removed and returns `None`.
+          assert!(l.remove(&key(i)).is_none());
+        }
+        for i in 0..N {
+          assert!(l.get(&key(i)).is_none());
+          let all = l.all().get(&key(i)).unwrap();
+          assert!(all.is_removed());
+          assert!(all.value().is_none());
+        }
+        // Re-inserting over a removed entry returns `None` (no prior live value).
+        assert!(l.insert(&key(0), b"revived").unwrap().is_none());
+        assert_eq!(l.get(&key(0)).unwrap().value(), b"revived");
+        l.check().unwrap();
+      }
+
+      #[test]
+      fn typed_and_custom_orders() {
+        // README example shape: `str -> u64`, plain types with deref coercion and literal inference.
+        let map = $map::<str, u64>::new(1 << 16).unwrap();
+        let ada = String::from("ada");
+        assert!(map.insert(&ada, 36).unwrap().is_none());
+        assert!(map.insert("grace", 85).unwrap().is_none());
+        assert_eq!(map.get(&ada).map(|e| e.value()), Some(36));
+        assert_eq!(map.get("grace").map(|e| e.value()), Some(85));
+        let keys: Vec<_> = map.range("b"..).map(|e| (e.key(), e.value())).collect();
+        assert_eq!(keys, [("grace", 85)]);
+        map.check().unwrap();
+
+        // `LeU64` (`ORDERED = false`) with `By(Natural)`.
+        let nums =
+          $map::<LeU64, u64, By<Natural>>::with_comparator(1 << 16, By(Natural)).unwrap();
+        for n in [1000u64, 1, 256, 2, 65535, 0] {
+          nums.insert(n, n * 10).unwrap();
+        }
+        let ordered: Vec<_> = nums.iter().map(|e| (e.key(), e.value())).collect();
+        assert_eq!(
+          ordered,
+          [(0, 0), (1, 10), (2, 20), (256, 2560), (1000, 10000), (65535, 655350)]
+        );
+        let back: Vec<_> = nums.iter().rev().map(|e| e.key()).collect();
+        assert_eq!(back, [65535, 1000, 256, 2, 1, 0]);
+        nums.check().unwrap();
+
+        // `By(NoCase)` case-insensitive ordering over `str`.
+        let names = $map::<str, u64, By<NoCase>>::with_comparator(1 << 16, By(NoCase)).unwrap();
+        names.insert("Ada", 1).unwrap();
+        let old = names.insert("ADA", 2).unwrap().unwrap();
+        assert_eq!(old.key(), "Ada");
+        assert_eq!(old.value(), 1);
+        assert_eq!(names.get("ada").unwrap().value(), 2);
+        names.check().unwrap();
+      }
+
+      #[test]
+      fn trailer_and_remove_with_trailer_full() {
+        let map = $map::<str, u64, keyway::Ascend, Ttl>::new(4096).unwrap();
+        map.insert_with_trailer("a", 1, Ttl(10)).unwrap();
+        map.insert_with_trailer("b", 2, Ttl(20)).unwrap();
+        map.insert_with_trailer("c", 3, Ttl(30)).unwrap();
+
+        // Absent key: `remove_with_trailer` writes nothing.
+        let rem_before = map.remaining();
+        assert!(map.remove_with_trailer("missing", Ttl(99)).unwrap().is_none());
+        assert_eq!(map.remaining(), rem_before);
+
+        // `valid_at(now)` filters expired entries and preserves `now` across `next`/`prev`.
+        let v15 = map.valid_at(15);
+        assert!(v15.get("a").is_none());
+        let b = v15.get("b").unwrap();
+        assert_eq!(b.value(), 2);
+        assert_eq!(b.trailer(), Ttl(20));
+        assert!(b.is_valid());
+        assert_eq!(b.next().unwrap().key(), "c");
+        assert!(b.prev().is_none());
+
+        // `all()` shows expired and removed entries with their trailers and `is_valid()`.
+        let removed = map.remove_with_trailer("b", Ttl(100)).unwrap().unwrap();
+        assert_eq!(removed.value(), 2);
+        assert_eq!(removed.trailer(), Ttl(20));
+
+        let b_all = map.all().valid_at(15).get("b").unwrap();
+        assert!(b_all.is_removed());
+        assert!(b_all.value().is_none());
+        assert_eq!(b_all.trailer(), Ttl(100));
+        assert!(b_all.is_valid());
+
+        let a_all = map.all().valid_at(15).get("a").unwrap();
+        assert!(!a_all.is_removed());
+        assert_eq!(a_all.value(), Some(1));
+        assert_eq!(a_all.trailer(), Ttl(10));
+        assert!(!a_all.is_valid());
+
+        // Full map refuses `remove_with_trailer` and leaves the entry intact.
+        let tight = $map::<[u8], [u8], keyway::Ascend, Ttl>::new(1024).unwrap();
+        let mut last = 0usize;
+        for i in 0..100 {
+          if tight
+            .insert_with_trailer(&key(i), b"1234567890", Ttl(100))
+            .is_err()
+          {
+            break;
+          }
+          last = i;
+        }
+        // Fill remaining space with 1-byte values until < 8 bytes remain.
+        let mut pad = 1000usize;
+        while tight.remaining() >= 8 {
+          if tight
+            .insert_with_trailer(&format!("p{pad:04}").into_bytes(), b"", Ttl(100))
+            .is_err()
+          {
+            break;
+          }
+          pad += 1;
+        }
+        if tight.remaining() < 8 {
+          let res = tight.remove_with_trailer(&key(last), Ttl(200));
+          assert!(matches!(res, Err(Error::Full { .. })));
+          assert_eq!(tight.valid_at(0).get(&key(last)).unwrap().value(), b"1234567890");
+        }
+        tight.check().unwrap();
+        map.check().unwrap();
+      }
+
+      #[cfg(feature = "std")]
+      #[test]
+      fn expires_trailer() {
+        use core::time::Duration;
+        use crate::Expires;
+
+        let map = $map::<str, u64, keyway::Ascend, Expires>::new(4096).unwrap();
+        map.insert_with_trailer("past", 1, Expires::at(100)).unwrap();
+        map.insert_with_trailer("future", 2, Expires::never()).unwrap();
+
+        assert_eq!(map.valid_at(50).get("past").unwrap().value(), 1);
+        assert!(map.valid_at(100).get("past").is_none());
+        assert_eq!(map.valid_at(100).get("future").unwrap().value(), 2);
+        assert_eq!(Expires::at(100).seconds(), 100);
+        assert_eq!(Expires::never().seconds(), u64::MAX);
+
+        #[cfg(not(miri))]
+        {
+          let exp = Expires::after(Duration::from_secs(3600));
+          map.insert_with_trailer("live", 3, exp).unwrap();
+          assert_eq!(map.get("live").unwrap().value(), 3);
+        }
+        map.check().unwrap();
+      }
+    }
+  };
+}
+
+unversioned_suite!(sync_map, SkipMap);
+unversioned_suite!(unsync_map, unsync::SkipMap);
+
+#[cfg(feature = "std")]
+mod concurrent {
+  use core::sync::atomic::{AtomicUsize, Ordering};
+  use std::{sync::Mutex, thread, vec::Vec};
+
+  use super::super::int_key;
+  use super::*;
+
+  #[test]
+  fn concurrent_basic() {
+    const THREADS: usize = if cfg!(miri) { 4 } else { 16 };
+    const PER_THREAD: usize = if cfg!(miri) { 10 } else { 64 };
+    const N: usize = THREADS * PER_THREAD;
+
+    let map = SkipMap::new(ARENA_SIZE).unwrap();
+    thread::scope(|s| {
+      for t in 0..THREADS {
+        let map = map.clone();
+        s.spawn(move || {
+          for i in (t * PER_THREAD..(t + 1) * PER_THREAD).rev() {
+            assert!(map.get_or_insert(&key(i), &new_value(i)).unwrap().is_none());
+          }
+        });
+      }
+    });
+    assert_eq!(map.len(), N);
+    thread::scope(|s| {
+      for t in 0..THREADS {
+        let map = map.clone();
+        s.spawn(move || {
+          for i in t * PER_THREAD..(t + 1) * PER_THREAD {
+            assert_eq!(map.get(&key(i)).unwrap().value(), new_value(i).as_slice());
+          }
+        });
+      }
+    });
+    map.check().unwrap();
+  }
+
+  #[test]
+  fn concurrent_basic2() {
+    const THREADS: usize = if cfg!(miri) { 4 } else { 16 };
+    const PER_THREAD: usize = if cfg!(miri) { 8 } else { 64 };
+    const N: usize = THREADS * PER_THREAD;
+
+    let map = SkipMap::new(ARENA_SIZE).unwrap();
+    thread::scope(|s| {
+      for t in 0..THREADS {
+        for _ in 0..2 {
+          let map = map.clone();
+          s.spawn(move || {
+            for i in t * PER_THREAD..(t + 1) * PER_THREAD {
+              map.insert(&int_key(i), &new_value(i)).unwrap();
+            }
+          });
+        }
+      }
+    });
+    assert_eq!(map.len(), N);
+    thread::scope(|s| {
+      for t in 0..THREADS {
+        let map = map.clone();
+        s.spawn(move || {
+          for i in t * PER_THREAD..(t + 1) * PER_THREAD {
+            assert_eq!(
+              map.get(&int_key(i)).unwrap().value(),
+              new_value(i).as_slice()
+            );
+          }
+        });
+      }
+    });
+    map.check().unwrap();
+  }
+
+  #[test]
+  #[cfg(not(miri))]
+  fn concurrent_basic_big_values() {
+    // 64 entries * 1 MiB value in an 80 MiB arena; every thread is joined and must succeed.
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 8;
+    const N: usize = THREADS * PER_THREAD;
+    const VALUE_LEN: usize = 1 << 20;
+
+    fn big_value(i: usize) -> Vec<u8> {
+      let mut v = vec![b'0'; VALUE_LEN];
+      let tag = format!("{i:05}");
+      v[VALUE_LEN - tag.len()..].copy_from_slice(tag.as_bytes());
+      v
+    }
+
+    let map = SkipMap::new(80 << 20).unwrap();
+    thread::scope(|s| {
+      for t in 0..THREADS {
+        let map = map.clone();
+        s.spawn(move || {
+          for i in t * PER_THREAD..(t + 1) * PER_THREAD {
+            assert!(map.get_or_insert(&key(i), &big_value(i)).unwrap().is_none());
+          }
+        });
+      }
+    });
+    assert_eq!(map.len(), N);
+    thread::scope(|s| {
+      for t in 0..THREADS {
+        let map = map.clone();
+        s.spawn(move || {
+          for i in t * PER_THREAD..(t + 1) * PER_THREAD {
+            assert_eq!(map.get(&key(i)).unwrap().value(), big_value(i).as_slice());
+          }
+        });
+      }
+    });
+    map.check().unwrap();
+  }
+
+  #[test]
+  fn concurrent_one_key() {
+    const THREADS: usize = if cfg!(miri) { 4 } else { 16 };
+    const PER_THREAD: usize = if cfg!(miri) { 5 } else { 32 };
+    const N: usize = THREADS * PER_THREAD;
+
+    let map = SkipMap::new(ARENA_SIZE).unwrap();
+    thread::scope(|s| {
+      for t in 0..THREADS {
+        let map = map.clone();
+        s.spawn(move || {
+          for i in t * PER_THREAD..(t + 1) * PER_THREAD {
+            let _ = map.get_or_insert(b"thekey", &make_value(i)).unwrap();
+          }
+        });
+      }
+    });
+
+    let saw = AtomicUsize::new(0);
+    thread::scope(|s| {
+      for _ in 0..THREADS {
+        let map = map.clone();
+        let saw = &saw;
+        s.spawn(move || {
+          for _ in 0..PER_THREAD {
+            let ent = map.get(b"thekey").unwrap();
+            let num: usize = core::str::from_utf8(&ent.value()[1..])
+              .unwrap()
+              .parse()
+              .unwrap();
+            assert!(num < N);
+
+            let mut it = map.iter();
+            let ent = it.seek_lower_bound(Bound::Included(b"thekey")).unwrap();
+            assert_eq!(ent.key(), b"thekey");
+            saw.fetch_add(1, Ordering::Relaxed);
+          }
+        });
+      }
+    });
+    assert_eq!(saw.load(Ordering::Relaxed), N);
+    assert_eq!(map.len(), 1);
+    map.check().unwrap();
+  }
+
+  #[test]
+  fn concurrent_one_key2() {
+    const THREADS: usize = if cfg!(miri) { 4 } else { 16 };
+    const PER_THREAD: usize = if cfg!(miri) { 5 } else { 16 };
+    const N: usize = THREADS * PER_THREAD;
+
+    let map = SkipMap::new(ARENA_SIZE).unwrap();
+    thread::scope(|s| {
+      for t in 0..THREADS {
+        let map = map.clone();
+        s.spawn(move || {
+          for i in t * PER_THREAD..(t + 1) * PER_THREAD {
+            let _ = map.insert(b"thekey", &make_value(i)).unwrap();
+          }
+        });
+      }
+    });
+
+    let ent = map.get(b"thekey").unwrap();
+    let num: usize = core::str::from_utf8(&ent.value()[1..])
+      .unwrap()
+      .parse()
+      .unwrap();
+    assert!(num < N);
+    assert_eq!(map.len(), 1);
+    map.check().unwrap();
+  }
+
+  /// Every value written to a key is claimed as removed or replaced at most once across racing
+  /// writers and removers.
+  #[test]
+  fn concurrent_insert_and_remove_claim_each_value_once() {
+    const WRITERS: usize = if cfg!(miri) { 2 } else { 4 };
+    const OPS: usize = if cfg!(miri) { 12 } else { 200 };
+    const TOTAL: usize = WRITERS * OPS;
+
+    let map = SkipMap::<str, u64>::new(ARENA_SIZE).unwrap();
+    let claimed = Mutex::new(Vec::<u64>::new());
+
+    thread::scope(|s| {
+      for w in 0..WRITERS {
+        let map = map.clone();
+        let claimed = &claimed;
+        s.spawn(move || {
+          let mut local = Vec::new();
+          for i in 0..OPS {
+            let val = (w * OPS + i) as u64;
+            if let Some(old) = map.insert("k", val).unwrap() {
+              local.push(old.value());
+            }
+            if i % 2 == 0 {
+              if let Some(old) = map.remove("k") {
+                local.push(old.value());
+              }
+            }
+          }
+          claimed.lock().unwrap().extend(local);
+        });
+      }
+    });
+
+    let mut all = claimed.into_inner().unwrap();
+    if let Some(final_ent) = map.get("k") {
+      all.push(final_ent.value());
+    }
+    all.sort_unstable();
+    let expected: Vec<u64> = (0..TOTAL as u64).collect();
+    assert_eq!(all, expected);
+    map.check().unwrap();
+  }
+}

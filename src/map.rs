@@ -1011,3 +1011,6 @@ pub(crate) mod unsync {
     concurrency_doc = "A single-threaded, arena-backed skip map."
   );
 }
+
+#[cfg(test)]
+mod tests;

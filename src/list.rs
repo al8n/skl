@@ -33,7 +33,7 @@ pub(crate) use order::{Ascend, Descend, Order};
 pub(crate) use check::Damage;
 pub(crate) use memory::{Local, Memory, Shared, Space};
 pub(crate) use node::{Code, MAX_HEIGHT, MAX_KEY};
-pub(crate) use order::{Key, Probe};
+pub(crate) use order::{Key, Policy, Probe};
 pub(crate) use search::Stand;
 pub use trailer::Trailer;
 pub(crate) use walk::{Edge, Walk};

@@ -65,7 +65,7 @@ among = { version = "0.1", default-features = false, features = ["either"] }
 arbitrary-int = { version = "1", default-features = false }
 bitflags = "2"
 dbutils = { version = "0.14", default-features = false }
-keyway = { git = "https://github.com/al8n/keyway.git", rev = "3acde7c3f891716e0e5e1a5314e9962889a26ea1", default-features = false }
+keyway = { git = "https://github.com/al8n/keyway.git", rev = "73f697e3b3f1820b4327f0d14246d0fd75580637", default-features = false }
 
 either = { version = "1", default-features = false }
 

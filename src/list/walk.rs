@@ -147,19 +147,35 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
   /// A walk that has come to `entry` from the front. It goes on with the next key, or with the next
   /// entry if it gets all of them.
   #[inline]
-  pub(crate) fn behind(entry: Entry<'a, O, M, VERSIONS, T>, version: u64) -> Self {
+  pub(crate) fn behind<P: Probe>(
+    entry: Entry<'a, O, M, VERSIONS, T>,
+    version: u64,
+    now: T::Now,
+    end: Option<&Edge<P>>,
+  ) -> Self {
+    let limit = end.map_or(Code::END, |end| {
+      end.probe.code(end.is_behind(entry.key(), 0).1)
+    });
     Self {
       front: Some(entry),
-      ..Self::new(entry.list, version)
+      limit,
+      ..Self::at(entry.list, version, now)
     }
   }
 
   /// A walk that has come to `entry` from the back.
   #[inline]
-  pub(crate) fn before(entry: Entry<'a, O, M, VERSIONS, T>, version: u64) -> Self {
+  pub(crate) fn before<P: Probe>(
+    entry: Entry<'a, O, M, VERSIONS, T>,
+    version: u64,
+    now: T::Now,
+    start: Option<&Edge<P>>,
+  ) -> Self {
+    let shared = start.map_or(0, |start| start.is_behind(entry.key(), 0).1);
     Self {
       back: Some(entry),
-      ..Self::new(entry.list, version)
+      shared,
+      ..Self::at(entry.list, version, now)
     }
   }
 

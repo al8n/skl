@@ -12,11 +12,12 @@ use crate::{
 };
 
 use super::{
-  at,
+  arena, at,
   build::{build, sort, Row},
   list,
   model::Random,
   search::{some_strange_keys, FirstByte, Lies, Plain},
+  trailer::Until,
   Moment,
 };
 
@@ -241,14 +242,170 @@ fn an_entry_leads_to_its_neighbours() {
   let is = |entry: Option<Entry<'_, _, _, true>>, key: &[u8], version| {
     entry.is_some_and(|entry| (entry.key(), entry.version()) == (key, version))
   };
-  let mut walk = Walk::<_, _, true, false>::behind(entry, 2);
+  let mut walk = Walk::<_, _, true, false>::behind(entry, 2, (), edge);
   assert!(is(walk.next(edge, edge), b"c", 2));
-  let mut walk = Walk::<_, _, true, false>::before(entry, 2);
+  let mut walk = Walk::<_, _, true, false>::before(entry, 2, (), edge);
   assert!(is(walk.next_back(edge, edge), b"a", 2));
-  let mut walk = Walk::<_, _, true, true>::behind(entry, 2);
+  let mut walk = Walk::<_, _, true, true>::behind(entry, 2, (), edge);
   assert!(is(walk.next(edge, edge), b"b", 1));
-  let mut walk = Walk::<_, _, true, true>::before(entry, 2);
+  let mut walk = Walk::<_, _, true, true>::before(entry, 2, (), edge);
   assert!(is(walk.next_back(edge, edge), b"a", 1));
+}
+
+fn check_from_entry<O: Order, M: Memory, const VERSIONS: bool, const ALL: bool>(order: O) {
+  // Keys sharing 0, 3, 4 and 7 octets across column boundaries.
+  const KEYS: &[&[u8]] = &[
+    b"000",
+    b"aaa",
+    b"aaab",
+    b"aaab000",
+    b"aaab000a",
+    b"aaab000b",
+    b"aaab111",
+    b"aaac000",
+    b"zzz",
+  ];
+  let mut rows = Vec::new();
+  for (i, &key) in KEYS.iter().enumerate() {
+    let versions: &[u64] = if VERSIONS { &[1, 3] } else { &[0] };
+    for &version in versions {
+      let mut row = Row::new(key, version);
+      if (i + version as usize) % 5 == 0 {
+        row.value = None;
+      }
+      rows.push(row);
+    }
+  }
+  sort(&order, &mut rows);
+  let (list, _) = build::<O, M, VERSIONS>(order, &rows);
+  let version = if VERSIONS { 3 } else { 0 };
+  let none: Option<&Edge<Key<'_, O>>> = None;
+
+  let mut all_entries = Vec::new();
+  let mut full = Walk::<_, _, VERSIONS, ALL>::new(&list, version);
+  while let Some(entry) = full.next(none, none) {
+    all_entries.push(entry);
+  }
+  let all_wanted = expected(
+    list.order(),
+    &rows,
+    version,
+    (Bound::Unbounded, Bound::Unbounded),
+    ALL,
+  );
+  assert_eq!(all_entries.len(), all_wanted.len());
+
+  for (pos, &entry) in all_entries.iter().enumerate() {
+    let entry_row = row(entry);
+    assert_eq!(entry_row, all_wanted[pos]);
+
+    // Unbounded forwards and backwards from `entry`.
+    let mut walk = Walk::<_, _, VERSIONS, ALL>::behind(entry, version, (), none);
+    let mut got = Vec::new();
+    while let Some(next) = walk.next(none, none) {
+      got.push(row(next));
+    }
+    assert!(walk.next(none, none).is_none());
+    assert_eq!(got, all_wanted[pos + 1..]);
+
+    let mut walk = Walk::<_, _, VERSIONS, ALL>::before(entry, version, (), none);
+    let mut got = Vec::new();
+    while let Some(prev) = walk.next_back(none, none) {
+      got.push(row(prev));
+    }
+    assert!(walk.next_back(none, none).is_none());
+    got.reverse();
+    assert_eq!(got, all_wanted[..pos]);
+
+    for &edge_key in KEYS {
+      let side = list.order().compare(entry.key(), edge_key);
+      for bound in [Bound::Included(edge_key), Bound::Excluded(edge_key)] {
+        let incl = matches!(bound, Bound::Included(_));
+        if side.is_lt() || (incl && side.is_eq()) {
+          let end = Edge::end(probe(bound, list.order()));
+          let mut walk = Walk::<_, _, VERSIONS, ALL>::behind(entry, version, (), end.as_ref());
+          let mut got = Vec::new();
+          while let Some(next) = walk.next(none, end.as_ref()) {
+            got.push(row(next));
+          }
+          assert!(walk.next(none, end.as_ref()).is_none());
+          let wanted = expected(list.order(), &rows, version, (Bound::Unbounded, bound), ALL);
+          let idx = wanted.iter().position(|r| r == &entry_row).unwrap();
+          assert_eq!(got, wanted[idx + 1..]);
+        }
+        if side.is_gt() || (incl && side.is_eq()) {
+          let start = Edge::start(probe(bound, list.order()));
+          let mut walk = Walk::<_, _, VERSIONS, ALL>::before(entry, version, (), start.as_ref());
+          let mut got = Vec::new();
+          while let Some(prev) = walk.next_back(start.as_ref(), none) {
+            got.push(row(prev));
+          }
+          assert!(walk.next_back(start.as_ref(), none).is_none());
+          got.reverse();
+          let wanted = expected(list.order(), &rows, version, (bound, Bound::Unbounded), ALL);
+          let idx = wanted.iter().position(|r| r == &entry_row).unwrap();
+          assert_eq!(got, wanted[..idx]);
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn a_walk_from_an_entry_respects_its_far_edge_and_time() {
+  check_from_entry::<_, Shared, false, false>(Ascend);
+  check_from_entry::<_, Shared, false, true>(Ascend);
+  check_from_entry::<_, Shared, true, false>(Ascend);
+  check_from_entry::<_, Shared, true, true>(Ascend);
+  check_from_entry::<_, Local, false, false>(Descend);
+  check_from_entry::<_, Local, false, true>(Descend);
+  check_from_entry::<_, Local, true, false>(Descend);
+  check_from_entry::<_, Local, true, true>(Descend);
+  check_from_entry::<_, Shared, true, false>(Plain);
+  check_from_entry::<_, Shared, true, true>(Plain);
+  check_from_entry::<_, Local, true, false>(FirstByte);
+  check_from_entry::<_, Local, true, true>(FirstByte);
+
+  // A walk started from an entry keeps its explicit observation time `now` (as in `valid_at`).
+  let list: List<Ascend, Shared, false, Until> =
+    List::new_in(arena::<Shared>(4096), Ascend).unwrap();
+  for (key, until) in [
+    (&b"aaab000a"[..], 10_u64),
+    (&b"aaab000b"[..], 5),
+    (&b"aaab000c"[..], 10),
+    (&b"aaab000d"[..], 10),
+  ] {
+    // SAFETY: This is the arena of the list.
+    unsafe {
+      list.insert_with_trailer(
+        &mut list.arena(),
+        1,
+        0,
+        key,
+        (Until(until), Some(key)),
+        Existing::Replace,
+      )
+    }
+    .unwrap();
+  }
+  let none: Option<&Edge<Key<'_, Ascend>>> = None;
+  let end = Edge::end(probe(Bound::Included(&b"aaab000c"[..]), &Ascend));
+  let start = Edge::start(probe(Bound::Included(&b"aaab000a"[..]), &Ascend));
+  let entry_a = list.get(&Key::new(b"aaab000a", &Ascend), 0).unwrap();
+  let entry_c = list.get(&Key::new(b"aaab000c", &Ascend), 0).unwrap();
+
+  // `Until::now()` is 4, so at `now = 6` entry `aaab000b` (until = 5) must be skipped.
+  let mut fwd = Walk::<_, _, false, false, Until>::behind(entry_a, 0, 6, end.as_ref());
+  let fwd_keys: Vec<&[u8]> = core::iter::from_fn(|| fwd.next(none, end.as_ref()))
+    .map(|e| e.key())
+    .collect();
+  assert_eq!(fwd_keys, [b"aaab000c"]);
+
+  let mut bwd = Walk::<_, _, false, false, Until>::before(entry_c, 0, 6, start.as_ref());
+  let bwd_keys: Vec<&[u8]> = core::iter::from_fn(|| bwd.next_back(start.as_ref(), none))
+    .map(|e| e.key())
+    .collect();
+  assert_eq!(bwd_keys, [b"aaab000a"]);
 }
 
 /// Counts how often it is compared.

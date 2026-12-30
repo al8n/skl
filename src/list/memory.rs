@@ -217,7 +217,7 @@ impl<A: Allocator> Space<A> for SubBumpOwned<A> {
 /// cache line, nor the pair of lines that some processors fetch together.
 #[repr(C, align(128))]
 pub(super) struct Header<M: Memory> {
-  /// No entry has an older version.
+  /// No entry is older; can be wider than what is in the list.
   pub(super) oldest: M::U64,
   /// Where a search begins. A higher node is still being linked.
   pub(super) height: M::U32,
@@ -226,7 +226,7 @@ pub(super) struct Header<M: Memory> {
 
 #[repr(C, align(128))]
 pub(super) struct Counts<M: Memory> {
-  /// No entry has a newer version.
+  /// No entry is newer; can be wider than what is in the list.
   pub(super) newest: M::U64,
   /// The number of entries, the removed ones too.
   pub(super) len: M::U32,

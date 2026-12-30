@@ -608,3 +608,41 @@ fn an_empty_value_with_a_reclaimed_reservation_passes_check() {
   empty_value_behind_reclaimed_reservation::<Shared>();
   empty_value_behind_reclaimed_reservation::<Local>();
 }
+
+fn version_bounds_cover_linked_entry<M: Memory + 'static>() {
+  let list: List<_, M, true> = list(1 << 13, Ascend);
+  for (key, version) in [(&b"b"[..], 5_u64), (&b"a"[..], 2), (&b"c"[..], 9)] {
+    let seen = Rc::new(core::cell::Cell::new(false));
+    let (same, mark) = (list.clone(), seen.clone());
+    at(Moment::Linked, move || {
+      assert!(
+        same.oldest() <= version && version <= same.newest(),
+        "version {version} outside {}..={}",
+        same.oldest(),
+        same.newest()
+      );
+      mark.set(true);
+    });
+    // SAFETY: This is the arena of the list.
+    let res = unsafe {
+      list.insert(
+        &mut list.arena(),
+        1,
+        version,
+        key,
+        Some(key),
+        Existing::Replace,
+      )
+    };
+    super::forget();
+    assert!(matches!(res, Ok(Put::New(_))));
+    assert!(seen.get());
+    list.check().unwrap();
+  }
+}
+
+#[test]
+fn version_bounds_are_updated_before_linking() {
+  version_bounds_cover_linked_entry::<Shared>();
+  version_bounds_cover_linked_entry::<Local>();
+}

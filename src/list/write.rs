@@ -238,6 +238,12 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     // The lowest level. The entry is in the list as soon as a link leads to it here.
     let mut place = places[0].assume_init();
     at.add(BACK).cast::<M::U32>().write(Word::new(place.prev.0));
+    // Before a link leads there: who finds the entry finds its version within the bounds.
+    if VERSIONS {
+      let header = self.header();
+      header.oldest.lower(version, Release);
+      header.counts.newest.raise(version, Release);
+    }
     while !self.link_lowest(node, &place) {
       if let Some(other) = self.walk(0, &probe, stand, &mut place) {
         // Another thread has inserted the same key and version since the search.
@@ -249,7 +255,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     // From here on the bytes are the list's. Neither call panics: `used` is no more than `size`.
     memory.advance_init(used);
     memory.commit_and_trim();
-    self.count(version);
+    self.count();
 
     let height = self.link_upper(node, height, &probe, stand, &places);
     // `Relaxed`: whoever reads it only decides where to begin.
@@ -368,14 +374,9 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
 
   /// Counts a new entry.
   #[inline(always)]
-  fn count(&self, version: u64) {
-    let header = self.header();
-    // `Release`: who acquires one of these numbers finds the entry.
-    header.counts.len.add(1, Release);
-    if VERSIONS {
-      header.oldest.lower(version, Release);
-      header.counts.newest.raise(version, Release);
-    }
+  fn count(&self) {
+    // `Release`: who acquires the length finds the entry.
+    self.header().counts.len.add(1, Release);
   }
 
   /// Does what [`insert_with_trailer`](Self::insert_with_trailer) does if there is such an entry.

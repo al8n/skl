@@ -131,13 +131,15 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
     self.header().counts.len.load(Acquire) as usize
   }
 
-  /// Returns the oldest version of an entry, `u64::MAX` if there is none.
+  /// Returns a lower bound on entry versions (`u64::MAX` if none): no entry is older, though the
+  /// bound can be wider than what is in the list.
   #[inline]
   pub(crate) fn oldest(&self) -> u64 {
     self.header().oldest.load(Acquire)
   }
 
-  /// Returns the newest version of an entry, 0 if there is none.
+  /// Returns an upper bound on entry versions (0 if none): no entry is newer, though the bound can
+  /// be wider than what is in the list.
   #[inline]
   pub(crate) fn newest(&self) -> u64 {
     self.header().counts.newest.load(Acquire)

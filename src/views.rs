@@ -1,0 +1,538 @@
+#![deny(unsafe_code)]
+
+//! Read views (`at`, `all`, `valid_at`) shared by the concurrent and single-threaded maps.
+
+use core::{
+  marker::PhantomData,
+  ops::{Bound, RangeBounds},
+};
+
+use keyway::{Comparator, Stored};
+
+use crate::{
+  entries::{CoreEntry, CoreIter, CoreRange, CoreRangeBy, Snap},
+  list::{self, Edge, Key, List, Memory, Trailer, Walk},
+  typed::{Adapter, Bytes, BytesProbe, KeyOrder, QueryProbe},
+};
+
+/// Internal read view over a list at a fixed snapshot version and optional fixed observation time.
+pub(crate) struct CoreView<
+  'a,
+  K: ?Sized,
+  V: ?Sized,
+  C,
+  T: Trailer,
+  M: Memory,
+  S: Snap,
+  const VERSIONS: bool,
+  const ALL: bool,
+> {
+  list: &'a List<Adapter<K, C>, M, VERSIONS, T>,
+  snapshot: S,
+  now: Option<T::Now>,
+  _value: PhantomData<fn(&V)>,
+}
+
+impl<
+    K: ?Sized,
+    V: ?Sized,
+    C,
+    T: Trailer,
+    M: Memory,
+    S: Snap,
+    const VERSIONS: bool,
+    const ALL: bool,
+  > Clone for CoreView<'_, K, V, C, T, M, S, VERSIONS, ALL>
+{
+  #[inline(always)]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<
+    K: ?Sized,
+    V: ?Sized,
+    C,
+    T: Trailer,
+    M: Memory,
+    S: Snap,
+    const VERSIONS: bool,
+    const ALL: bool,
+  > Copy for CoreView<'_, K, V, C, T, M, S, VERSIONS, ALL>
+{
+}
+
+impl<
+    'a,
+    K: ?Sized,
+    V: ?Sized,
+    C,
+    T: Trailer,
+    M: Memory,
+    S: Snap,
+    const VERSIONS: bool,
+    const ALL: bool,
+  > CoreView<'a, K, V, C, T, M, S, VERSIONS, ALL>
+{
+  #[inline(always)]
+  pub(crate) const fn new(
+    list: &'a List<Adapter<K, C>, M, VERSIONS, T>,
+    snapshot: S,
+    now: Option<T::Now>,
+  ) -> Self {
+    Self {
+      list,
+      snapshot,
+      now,
+      _value: PhantomData,
+    }
+  }
+
+  #[inline(always)]
+  pub(crate) const fn all(&self) -> CoreView<'a, K, V, C, T, M, S, VERSIONS, true> {
+    CoreView::new(self.list, self.snapshot, self.now)
+  }
+
+  #[inline(always)]
+  pub(crate) const fn valid_at(&self, now: T::Now) -> Self {
+    Self::new(self.list, self.snapshot, Some(now))
+  }
+
+  #[inline(always)]
+  fn finish_get(
+    &self,
+    entry: list::Entry<'a, Adapter<K, C>, M, VERSIONS, T>,
+  ) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>> {
+    if ALL {
+      let now = self.now.unwrap_or_else(T::now);
+      return Some(CoreEntry::new(entry, self.snapshot, now));
+    }
+    entry.value()?;
+    let now = self.now.unwrap_or_else(T::now);
+    entry
+      .is_valid(now)
+      .then(|| CoreEntry::new(entry, self.snapshot, now))
+  }
+
+  #[inline]
+  pub(crate) fn get(
+    &self,
+    key: K::View<'_>,
+  ) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>>
+  where
+    K: Stored,
+    C: KeyOrder<K>,
+  {
+    let entry = keyway::with_bytes::<K, _>(&key, |bytes| {
+      self
+        .list
+        .get(&Key::new(bytes, self.list.order()), self.snapshot.get())
+    })
+    .ok()
+    .flatten()?;
+    self.finish_get(entry)
+  }
+
+  #[inline]
+  pub(crate) fn contains(&self, key: K::View<'_>) -> bool
+  where
+    K: Stored,
+    C: KeyOrder<K>,
+  {
+    self.get(key).is_some()
+  }
+
+  #[inline]
+  pub(crate) fn get_by<Q: Copy>(
+    &self,
+    query: Q,
+  ) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>>
+  where
+    K: Stored,
+    C: KeyOrder<K> + for<'k> Comparator<K::View<'k>, Q>,
+  {
+    let probe = QueryProbe::new(self.list.order().inner(), query);
+    let entry = self.list.get(&probe, self.snapshot.get())?;
+    self.finish_get(entry)
+  }
+
+  #[inline]
+  pub(crate) fn contains_by<Q: Copy>(&self, query: Q) -> bool
+  where
+    K: Stored,
+    C: KeyOrder<K> + for<'k> Comparator<K::View<'k>, Q>,
+  {
+    self.get_by(query).is_some()
+  }
+
+  #[inline]
+  pub(crate) fn first(&self) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>>
+  where
+    C: KeyOrder<K>,
+  {
+    self.iter().next()
+  }
+
+  #[inline]
+  pub(crate) fn last(&self) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>>
+  where
+    C: KeyOrder<K>,
+  {
+    self.iter().next_back()
+  }
+
+  #[inline]
+  pub(crate) fn lower_bound(
+    &self,
+    bound: Bound<K::View<'_>>,
+  ) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>>
+  where
+    K: Stored,
+    C: KeyOrder<K>,
+  {
+    self.iter().seek_lower_bound(bound)
+  }
+
+  #[inline]
+  pub(crate) fn upper_bound(
+    &self,
+    bound: Bound<K::View<'_>>,
+  ) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>>
+  where
+    K: Stored,
+    C: KeyOrder<K>,
+  {
+    self.iter().seek_upper_bound(bound)
+  }
+
+  #[inline]
+  pub(crate) fn lower_bound_by<Q: Copy>(
+    &self,
+    bound: Bound<Q>,
+  ) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>>
+  where
+    K: Stored,
+    C: KeyOrder<K> + for<'k> Comparator<K::View<'k>, Q>,
+  {
+    self.iter().seek_lower_bound_by(bound)
+  }
+
+  #[inline]
+  pub(crate) fn upper_bound_by<Q: Copy>(
+    &self,
+    bound: Bound<Q>,
+  ) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>>
+  where
+    K: Stored,
+    C: KeyOrder<K> + for<'k> Comparator<K::View<'k>, Q>,
+  {
+    self.iter().seek_upper_bound_by(bound)
+  }
+
+  #[inline]
+  pub(crate) fn iter(&self) -> CoreIter<'a, K, V, C, T, M, S, VERSIONS, ALL> {
+    let now = self.now.unwrap_or_else(T::now);
+    CoreIter::new(
+      Walk::at(self.list, self.snapshot.get(), now),
+      self.list.order(),
+      self.snapshot,
+      now,
+    )
+  }
+
+  #[inline]
+  pub(crate) fn range<'q, R>(&self, range: R) -> CoreRange<'a, K, V, C, T, M, S, VERSIONS, ALL>
+  where
+    K: Stored,
+    C: KeyOrder<K>,
+    R: RangeBounds<K::View<'q>>,
+  {
+    let order = self.list.order();
+    let start = Edge::start(range.start_bound().map(|view| {
+      let bytes = Bytes::from_view::<K>(view).expect("range start key failed to encode");
+      BytesProbe::new(bytes, order)
+    }));
+    let end = Edge::end(range.end_bound().map(|view| {
+      let bytes = Bytes::from_view::<K>(view).expect("range end key failed to encode");
+      BytesProbe::new(bytes, order)
+    }));
+    let now = self.now.unwrap_or_else(T::now);
+    CoreRange::new(
+      Walk::at(self.list, self.snapshot.get(), now),
+      order,
+      start,
+      end,
+      self.snapshot,
+      now,
+    )
+  }
+
+  #[inline]
+  pub(crate) fn range_by<Q, R>(
+    &self,
+    range: R,
+  ) -> CoreRangeBy<'a, K, V, C, Q, T, M, S, VERSIONS, ALL>
+  where
+    K: Stored,
+    Q: Copy,
+    C: KeyOrder<K> + for<'k> Comparator<K::View<'k>, Q>,
+    R: RangeBounds<Q>,
+  {
+    let order = self.list.order();
+    let start = Edge::start(
+      range
+        .start_bound()
+        .map(|&q| QueryProbe::new(order.inner(), q)),
+    );
+    let end = Edge::end(
+      range
+        .end_bound()
+        .map(|&q| QueryProbe::new(order.inner(), q)),
+    );
+    let now = self.now.unwrap_or_else(T::now);
+    CoreRangeBy::new(
+      Walk::at(self.list, self.snapshot.get(), now),
+      order,
+      start,
+      end,
+      self.snapshot,
+      now,
+    )
+  }
+}
+
+impl<'a, K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const ALL: bool>
+  CoreView<'a, K, V, C, T, M, u64, true, ALL>
+{
+  #[inline(always)]
+  pub(crate) const fn at(&self, version: u64) -> Self {
+    Self::new(self.list, version, self.now)
+  }
+}
+
+/// Defines a public `View` wrapper for one map module.
+macro_rules! define_view {
+  (
+    memory = $mem:ty,
+    snap = $snap:ty,
+    versions = $versions:literal
+    $(, at_method = $has_at:ident)?
+  ) => {
+    /// A read view over a [`SkipMap`].
+    ///
+    /// When `ALL = true` (from [`all`](Self::all)), removed and expired entries are included and
+    /// `Entry::value` returns an `Option`.
+    pub struct View<
+      'a,
+      K: ?Sized = [u8],
+      V: ?Sized = [u8],
+      C = keyway::Ascend,
+      T: crate::Trailer = (),
+      const ALL: bool = false,
+    >(pub(crate) crate::views::CoreView<'a, K, V, C, T, $mem, $snap, $versions, ALL>);
+
+    impl<K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool> Clone
+      for View<'_, K, V, C, T, ALL>
+    {
+      #[inline(always)]
+      fn clone(&self) -> Self {
+        *self
+      }
+    }
+
+    impl<K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool> Copy
+      for View<'_, K, V, C, T, ALL>
+    {
+    }
+
+    impl<'a, K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool>
+      View<'a, K, V, C, T, ALL>
+    {
+      /// Returns a view that includes removed and expired entries, preserving the snapshot version
+      /// and observation time.
+      #[inline(always)]
+      #[must_use]
+      pub const fn all(&self) -> View<'a, K, V, C, T, true> {
+        View(self.0.all())
+      }
+
+      /// Returns a view that evaluates trailer validity at `now`.
+      #[inline(always)]
+      #[must_use]
+      pub const fn valid_at(&self, now: T::Now) -> Self {
+        Self(self.0.valid_at(now))
+      }
+
+      $(
+        /// Returns a view that reads entries with version `<= version`, preserving `ALL` and
+        /// observation time.
+        #[inline(always)]
+        #[must_use]
+        pub const fn $has_at(&self, version: u64) -> Self {
+          Self(self.0.at(version))
+        }
+      )?
+
+      /// Returns the entry for `key`, if visible in this view.
+      ///
+      /// With a custom reader equivalence (`With` or `By`), `get` finds the first equivalent entry
+      /// *from the probe on*.
+      #[inline]
+      #[must_use]
+      pub fn get(&self, key: K::View<'_>) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        self.0.get(key).map(Entry)
+      }
+
+      /// Returns `true` if a visible entry for `key` exists in this view.
+      #[inline]
+      #[must_use]
+      pub fn contains(&self, key: K::View<'_>) -> bool
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        self.0.contains(key)
+      }
+
+      /// Returns the entry matching `query`, decoding keys and asking `C` at each step.
+      ///
+      /// With a custom reader equivalence (`With` or `By`), `get_by` finds the first equivalent
+      /// entry *from the probe on*.
+      #[inline]
+      #[must_use]
+      pub fn get_by<Q: Copy>(&self, query: Q) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+      {
+        self.0.get_by(query).map(Entry)
+      }
+
+      /// Returns `true` if an entry matching `query` exists in this view, asking `C` at each step.
+      #[inline]
+      #[must_use]
+      pub fn contains_by<Q: Copy>(&self, query: Q) -> bool
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+      {
+        self.0.contains_by(query)
+      }
+
+      /// Returns the first entry in this view.
+      #[inline]
+      #[must_use]
+      pub fn first(&self) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        C: crate::KeyOrder<K>,
+      {
+        self.0.first().map(Entry)
+      }
+
+      /// Returns the last entry in this view.
+      #[inline]
+      #[must_use]
+      pub fn last(&self) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        C: crate::KeyOrder<K>,
+      {
+        self.0.last().map(Entry)
+      }
+
+      /// Returns the first entry satisfying `bound`.
+      #[inline]
+      #[must_use]
+      pub fn lower_bound(
+        &self,
+        bound: core::ops::Bound<K::View<'_>>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        self.0.lower_bound(bound).map(Entry)
+      }
+
+      /// Returns the last entry satisfying `bound`.
+      #[inline]
+      #[must_use]
+      pub fn upper_bound(
+        &self,
+        bound: core::ops::Bound<K::View<'_>>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        self.0.upper_bound(bound).map(Entry)
+      }
+
+      /// Returns the first entry satisfying `bound`, asking `C` at each step.
+      #[inline]
+      #[must_use]
+      pub fn lower_bound_by<Q: Copy>(
+        &self,
+        bound: core::ops::Bound<Q>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+      {
+        self.0.lower_bound_by(bound).map(Entry)
+      }
+
+      /// Returns the last entry satisfying `bound`, asking `C` at each step.
+      #[inline]
+      #[must_use]
+      pub fn upper_bound_by<Q: Copy>(
+        &self,
+        bound: core::ops::Bound<Q>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+      {
+        self.0.upper_bound_by(bound).map(Entry)
+      }
+
+      /// Returns a double-ended iterator over all entries in this view.
+      #[inline]
+      #[must_use]
+      pub fn iter(&self) -> Iter<'a, K, V, C, T, ALL> {
+        Iter(self.0.iter())
+      }
+
+      /// Returns a double-ended iterator over entries within `range`.
+      #[inline]
+      #[must_use]
+      pub fn range<'q, R>(&self, range: R) -> Range<'a, K, V, C, T, ALL>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K>,
+        R: core::ops::RangeBounds<K::View<'q>>,
+      {
+        Range(self.0.range(range))
+      }
+
+      /// Returns a double-ended iterator over entries within `range`, asking `C` at each step.
+      #[inline]
+      #[must_use]
+      pub fn range_by<Q, R>(&self, range: R) -> RangeBy<'a, K, V, C, Q, T, ALL>
+      where
+        K: keyway::Stored,
+        Q: Copy,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+        R: core::ops::RangeBounds<Q>,
+      {
+        RangeBy(self.0.range_by(range))
+      }
+    }
+  };
+}
+
+pub(crate) use define_view;

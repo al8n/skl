@@ -38,6 +38,20 @@ mod trailer;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use trailer::Expires;
 
+mod entries;
+mod map;
+mod typed;
+/// Versioned (MVCC) concurrent skip maps.
+pub mod versioned;
+mod views;
+
+pub use keyway::{
+  self, Ascend, Comparable, Comparator, Direction, Equivalent, Equivalentor, Invalid, Natural,
+  Order, Out, Stored,
+};
+pub use map::{Entry, Iter, Range, RangeBy, SkipMap, View};
+pub use typed::{By, KeyOrder, With};
+
 #[macro_use]
 mod writer;
 
@@ -382,7 +396,20 @@ macro_rules! node {
 mod sync;
 
 /// Implementations for single-threaded environments.
-mod unsync;
+#[path = "unsync.rs"]
+mod legacy_unsync;
+
+/// Single-threaded skip maps.
+pub mod unsync {
+  pub use crate::map::unsync::{Entry, Iter, Range, RangeBy, SkipMap, View};
+
+  /// Single-threaded versioned (MVCC) skip maps.
+  pub mod versioned {
+    pub use crate::versioned::unsync::{Entry, Iter, Range, RangeBy, SkipMap, View};
+  }
+
+  pub(crate) use crate::legacy_unsync::{map, multiple_version, RefCounter};
+}
 
 mod ref_counter;
 

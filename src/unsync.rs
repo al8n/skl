@@ -534,9 +534,11 @@ macro_rules! node_pointer {
 }
 
 /// A skipmap implementation with version support. See [`SkipMap`](multiple_version::SkipMap) for more information.
+#[path = "unsync/multiple_version.rs"]
 pub mod multiple_version;
 
 /// A skipmap implementation without version support. See [`SkipMap`](map::SkipMap) for more information.
+#[path = "unsync/map.rs"]
 pub mod map;
 
 const _: () = {

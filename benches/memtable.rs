@@ -514,6 +514,8 @@ impl Table for ArenaSkiplist {
 
 #[path = "memtable/list.rs"]
 mod list;
+#[path = "memtable/options.rs"]
+mod options;
 
 struct Bench<'c> {
   criterion: &'c mut Criterion,
@@ -706,6 +708,88 @@ impl Bench<'_> {
       });
     });
   }
+  /// Runs the targeted rows for `skl_with`, `skl_by`, and `skl_ttl`.
+  fn option_rows<T: Table>(&mut self, insert_random: bool, get_miss: Option<&Keys>) {
+    if !T::holds(self.data.keys.key_len) {
+      return;
+    }
+    let data = self.data;
+    let entries = data.entries();
+    let wanted = data.keys.digest(0..entries);
+
+    if insert_random {
+      self.row("insert_random", entries, |group| {
+        group.bench_function(T::NAME, |b| {
+          b.iter_custom(|iters| {
+            let mut took = Duration::ZERO;
+            for _ in 0..iters {
+              let map = T::new(entries);
+              let start = Instant::now();
+              map.insert_all(black_box(&data.keys), 0..entries);
+              took += start.elapsed();
+              assert_eq!(map.scan(), wanted);
+            }
+            took
+          })
+        });
+      });
+    }
+
+    let map = T::new(entries);
+    map.insert_all(&data.keys, 0..entries);
+
+    self.row("get_hit", entries, |group| {
+      group.bench_function(T::NAME, |b| {
+        b.iter(|| {
+          let found = black_box(&data.hits)
+            .iter()
+            .map(|key| map.get(key).unwrap())
+            .fold(0, u64::wrapping_add);
+          assert_eq!(found, wanted);
+        })
+      });
+    });
+
+    if let Some(misses) = get_miss {
+      self.row("get_miss", entries, |group| {
+        group.bench_function(T::NAME, |b| {
+          b.iter(|| {
+            let mut keys = black_box(misses).iter();
+            assert!(keys.all(|key| map.get(key).is_none()));
+          })
+        });
+      });
+    }
+
+    self.row("scan", entries, |group| {
+      group.bench_function(T::NAME, |b| {
+        b.iter(|| assert_eq!(black_box(&map).scan(), wanted))
+      });
+    });
+
+    let mut rng = SplitMix64::new(0x7363_616e);
+    let scans: Vec<usize> = (0..SCANS)
+      .map(|_| rng.next_usize(entries - SCAN_LEN))
+      .collect();
+    let wanted_back = scans
+      .iter()
+      .map(|&first| data.sorted.digest_back(first..first + SCAN_LEN))
+      .fold(0, u64::wrapping_add);
+    self.row("scan_back", SCANS * SCAN_LEN, |group| {
+      group.bench_function(T::NAME, |b| {
+        b.iter(|| {
+          let found = black_box(&scans)
+            .iter()
+            .map(|&first| {
+              let (from, to) = (data.sorted.get(first), data.sorted.get(first + SCAN_LEN));
+              map.range_back(from, to)
+            })
+            .fold(0, u64::wrapping_add);
+          assert_eq!(found, wanted_back);
+        })
+      });
+    });
+  }
 }
 
 /// The time from when all threads are ready until the last one is done.
@@ -744,6 +828,7 @@ fn sizes() -> Vec<usize> {
 }
 
 use list::SklListWriter;
+use options::{SklBy, SklTtl, SklWith};
 type SklList = list::SklList<false>;
 type SklListVersions = list::SklList<true>;
 
@@ -777,6 +862,15 @@ fn main() {
       every_table!(bench.read);
       every_table!(bench.write_together);
       every_table!(bench.write_and_read);
+      // `skl_with` equates keys by their first 8 bytes, so its miss keys flip byte 7.
+      let misses_first8 = Keys::new(data.hits.iter().map(|key| {
+        let mut miss = key.to_vec();
+        miss[7] ^= 1;
+        miss
+      }));
+      bench.option_rows::<SklWith>(false, Some(&misses_first8));
+      bench.option_rows::<SklBy>(true, Some(&data.misses));
+      bench.option_rows::<SklTtl>(true, None);
     }
   }
   criterion.final_summary();

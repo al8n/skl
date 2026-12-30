@@ -228,14 +228,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_INPUT: ${{ inputs.base || '' }}
           BASE_REF: ${{ github.base_ref || 'main' }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          EXACT_LIST: ${{ github.event_name == 'pull_request' && github.base_ref == 'feat/one-list-core' && github.head_ref == 'feat/one-list-trailer' }}
         run: |
           set -euo pipefail
-          if [ "$EXACT_LIST" = "true" ]; then
-            echo "ICOUNT_MODE=ab" >> "$GITHUB_ENV"
-            echo "ICOUNT_BASE_REV=$BASE_SHA" >> "$GITHUB_ENV"
-          elif [ "$EVENT_NAME" = "pull_request" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
             base_rev="$(bash ci/bench/resolve_base_rev.sh "" "$BASE_REF")"
             echo "ICOUNT_MODE=ab" >> "$GITHUB_ENV"
             echo "ICOUNT_BASE_REV=$base_rev" >> "$GITHUB_ENV"
@@ -271,7 +266,6 @@ jobs:
       - name: Run Valgrind Callgrind + zero-noise allocation gate
         env:
           LABEL: ${{ matrix.label }}
-          EXACT_LIST: ${{ github.event_name == 'pull_request' && github.base_ref == 'feat/one-list-core' && github.head_ref == 'feat/one-list-trailer' }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/icount"
@@ -289,9 +283,6 @@ jobs:
             args+=(--self)
           else
             args+=(--base-rev "$ICOUNT_BASE_REV")
-          fi
-          if [ "$EXACT_LIST" = "true" ]; then
-            args+=(--overlay-head-icount --require-exact-ir)
           fi
           status=0
           python3 -B ci/bench/icount_run.py "${args[@]}" | tee "$summary_md" || status=$?

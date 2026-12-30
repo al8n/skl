@@ -394,7 +394,10 @@ def render_markdown(doc: dict[str, Any]) -> str:
         f"`{eval_res['summary']['geomean_ir_ratio']:.4f}`"
     )
     if meta.get("only_base"):
-        lines.append("- only base declared: " + ", ".join(f"`{c}`" for c in meta["only_base"]))
+        lines.append(
+            "- only base declared (not measured on head): "
+            + ", ".join(f"`{c}`" for c in meta["only_base"])
+        )
 
     lines += [
         "",
@@ -438,7 +441,7 @@ def render_markdown(doc: dict[str, Any]) -> str:
     head_only = doc.get("head_only", [])
     if head_only:
         lines += [
-            "### Cases that only head has (no gate)",
+            "### Cases that only head has (not measured on base, no gate)",
             "",
             "| case | Ir | Dr | Dw | D1mr | DLmr | Bc | Bcm | allocs | bytes | peak |",
             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -835,25 +838,20 @@ def run_check_and_list(binary: str, side: str) -> list[str]:
     return rows
 
 
-def original_case_names(path: str) -> list[str]:
-    """Read the original static case list before replacing the benchmark input."""
-    with open(path, encoding="utf-8") as handle:
-        source = handle.read()
-    marker = "const CASES: &[Case] = &["
-    if source.count(marker) != 1:
-        die("cannot locate the original static icount case list")
-    entries, end, _ = source.split(marker, 1)[1].partition("\n  ];")
-    if not end:
-        die("cannot find the end of the original icount case list")
-    pattern = re.compile(
-        r'Case\s*\{\s*name:\s*"([a-zA-Z0-9_]+)",\s*'
-        r'kind:\s*CaseKind::[a-zA-Z0-9_]+,\s*'
-        r'expect_zero_alloc:\s*(?:true|false),\s*\}'
-    )
-    names = pattern.findall(entries)
-    if not names or len(set(names)) != len(names) or re.sub(r"[\s,]", "", pattern.sub("", entries)):
-        die("cannot read every original icount case")
-    return names
+def partition_cases(
+    base_cases: list[str], head_cases: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    """Split benchmark-listed case names into common, base-only, and head-only lists."""
+    base_set = set(base_cases)
+    head_set = set(head_cases)
+    if len(base_set) != len(base_cases):
+        die(f"`base` `--list` returned duplicate case names: {base_cases}")
+    if len(head_set) != len(head_cases):
+        die(f"`head` `--list` returned duplicate case names: {head_cases}")
+    common = [c for c in head_cases if c in base_set]
+    only_base = [c for c in base_cases if c not in head_set]
+    only_head = [c for c in head_cases if c not in base_set]
+    return common, only_base, only_head
 
 
 def run_alloc_deterministic(binary: str, side: str) -> dict[str, dict[str, int]]:
@@ -1030,11 +1028,9 @@ def run_icount(args: argparse.Namespace) -> int:
         host_facts = collect_host_facts()
         resolve_shared_lock(head_tree, base_tree, repo_root, host_triple)
 
-        original_base_cases: list[str] = []
         if args.overlay_head_icount:
             if self_mode:
                 die("benchmark overlay requires distinct base and head revisions")
-            original_base_cases = original_case_names(os.path.join(base_tree, "benches", "icount.rs"))
             # Only the benchmark input changes; the base library remains untouched.
             shutil.copyfile(
                 os.path.join(head_tree, "benches", "icount.rs"),
@@ -1108,28 +1104,9 @@ def run_icount(args: argparse.Namespace) -> int:
         base_cases = run_check_and_list(base_bin, "base")
         head_cases = run_check_and_list(head_bin, "head")
         base_set = set(base_cases)
-        head_set = set(head_cases)
-        common = [c for c in head_cases if c in base_set]
-        only_base = [c for c in base_cases if c not in head_set]
-        only_head = [c for c in head_cases if c not in base_set]
+        common, only_base, only_head = partition_cases(base_cases, head_cases)
         if not common:
             die(f"base and head share no common icount cases ({base_cases} vs {head_cases})")
-        if args.require_exact_ir:
-            if (len(base_set) != len(base_cases) or len(head_set) != len(head_cases)
-                    or only_base or only_head):
-                die(f"exact comparison requires identical unique cases: {only_base=} {only_head=}")
-            required = set(original_base_cases)
-            if args.overlay_head_icount:
-                for shape in ("random16", "shared24"):
-                    for mode_name in ("plain", "mvcc"):
-                        for work in ("insert_random", "insert_ordered", "get_hit", "get_miss",
-                                     "scan", "range", "scan_back", "range_short"):
-                            required.add(f"list_{shape}_{mode_name}_{work}")
-                    for order in ("random", "ordered"):
-                        required.add(f"list_{shape}_chunked_insert_{order}")
-            missing = sorted(required - base_set)
-            if missing:
-                die(f"exact comparison is missing required cases: {missing}")
 
         if args.filter:
             try:
@@ -1245,14 +1222,17 @@ def selftest() -> int:
 
     root = tempfile.mkdtemp(prefix="icount-run-selftest-")
     try:
-        cases_path = os.path.join(root, "original_cases.rs")
-        with open(cases_path, "w", encoding="utf-8") as handle:
-            handle.write(
-                'const CASES: &[Case] = &[\n'
-                '  Case { name: "old", kind: CaseKind::Old, expect_zero_alloc: true },\n'
-                '  ];\n'
-            )
-        expect("original case inventory is read", original_case_names(cases_path) == ["old"])
+        common, only_base, only_head = partition_cases(
+            ["shared_a", "old_only", "shared_b"],
+            ["shared_b", "new_only", "shared_a"],
+        )
+        expect(
+            "partition_cases separates common, base-only, and head-only cases",
+            common == ["shared_b", "shared_a"]
+            and only_base == ["old_only"]
+            and only_head == ["new_only"],
+            f"{common=} {only_base=} {only_head=}",
+        )
         ev = "Ir Dr Dw I1mr D1mr D1mw ILmr DLmr DLmw Bc Bcm Bi Bim"
         startup = (50_000, 12_000, 8_000, 20, 400, 100, 5, 80, 10, 5_000, 100, 20, 2)
         per_iter = (1_000, 250, 120, 0, 10, 2, 0, 4, 1, 150, 5, 0, 0)

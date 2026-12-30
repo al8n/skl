@@ -159,6 +159,33 @@ impl<O: Policy, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
 }
 
 impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
+  /// Gives the entry with this key and version a value, or takes it away if `value` is `None`,
+  /// using the arena of this list.
+  ///
+  /// # Panics
+  /// If `height` is not from 1 to [`MAX_HEIGHT`].
+  #[inline]
+  pub(crate) fn put<K: Source, V: Source>(
+    &self,
+    height: usize,
+    version: u64,
+    key: K,
+    (trailer, value): (T, Option<V>),
+    existing: Existing,
+  ) -> Result<Put<'_, O, M, VERSIONS, T>, Among<K::Error, V::Error, Error>> {
+    // SAFETY: This is the arena of the list.
+    unsafe {
+      self.insert_with_trailer(
+        &mut self.arena(),
+        height,
+        version,
+        key,
+        (trailer, value),
+        existing,
+      )
+    }
+  }
+
   /// Gives the entry with this key and version a value, or takes it away if `value` is `None`. If
   /// there is no such entry, there is one afterwards, a removed one in the second case.
   ///

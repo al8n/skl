@@ -74,9 +74,7 @@ fn put<'a, O: Policy, M: Memory, const V: bool>(
 ) -> Put<'a, O, M, V, Until> {
   let payload = (Until(until), value);
   let height = height(list.len());
-  // SAFETY: The reservation comes from this list's arena.
-  let result =
-    unsafe { list.insert_with_trailer(&mut list.arena(), height, version, key, payload, existing) };
+  let result = list.put(height, version, key, payload, existing);
   list.check().unwrap();
   result.unwrap()
 }

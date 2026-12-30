@@ -46,17 +46,7 @@ fn put<'a, O: Order, const VERSIONS: bool>(
 ) -> Put<'a, O, Shared, VERSIONS> {
   let value = value.map(u64::to_le_bytes);
   let value = value.as_ref().map(<[u8; 8]>::as_slice);
-  // SAFETY: This is the arena of the list.
-  let put = unsafe {
-    list.insert(
-      &mut list.arena(),
-      height(random),
-      version,
-      key,
-      value,
-      existing,
-    )
-  };
+  let put = list.put(height(random), version, key, ((), value), existing);
   let Ok(put) = put else {
     panic!("the arena is full");
   };

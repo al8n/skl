@@ -170,8 +170,7 @@ fn put<'a, O: Order, M: Memory, const VERSIONS: bool>(
   value: Option<&[u8]>,
   existing: Existing,
 ) -> Put<'a, O, M, VERSIONS> {
-  // SAFETY: This is the arena of the list.
-  unsafe { list.insert(&mut list.arena(), height, 0, key, value, existing) }.unwrap()
+  list.put(height, 0, key, ((), value), existing).unwrap()
 }
 
 /// Another thread changes the value between the moment when it is read and the one when it is

@@ -35,7 +35,7 @@ pub(crate) use memory::{Local, Memory, Shared, Space};
 pub(crate) use node::{Code, MAX_HEIGHT, MAX_KEY};
 pub(crate) use order::{Key, Probe};
 pub(crate) use search::Stand;
-pub(crate) use trailer::Trailer;
+pub use trailer::Trailer;
 pub(crate) use walk::{Edge, Walk};
 pub(crate) use write::{random_height, Existing, Fill, Put, Source, Write};
 

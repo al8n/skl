@@ -30,6 +30,14 @@ mod list;
 #[doc(hidden)]
 pub use list::bench as __list;
 
+pub use list::Trailer;
+
+#[cfg(feature = "std")]
+mod trailer;
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub use trailer::Expires;
+
 #[macro_use]
 mod writer;
 

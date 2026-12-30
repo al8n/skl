@@ -7,6 +7,19 @@ use crate::types::internal::Flags;
 /// Error type for the `SkipMap`s.
 #[derive(Debug)]
 pub enum Error {
+  /// The map has no room for the entry.
+  ///
+  /// A map does not grow: pass a larger capacity in bytes to `new` or `with_comparator`.
+  Full {
+    /// Bytes needed for the entry or value.
+    needs: usize,
+    /// Bytes left in the map.
+    left: usize,
+  },
+
+  /// A key or value could not be encoded or did not decode as its type.
+  Invalid(keyway::Invalid),
+
   /// Indicates that the arena is full
   Arena(ArenaError),
 
@@ -55,6 +68,11 @@ pub enum Error {
 impl core::fmt::Display for Error {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     match self {
+      Self::Full { needs, left } => write!(
+        f,
+        "The entry needs {needs} bytes, and {left} are left. A map does not grow: give `new` a larger capacity."
+      ),
+      Self::Invalid(e) => write!(f, "invalid key or value: {e}"),
       Self::Arena(e) => write!(f, "{e}"),
       Self::ValueTooLarge { size, maximum_size } => write!(
         f,
@@ -86,6 +104,13 @@ impl core::fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+impl From<keyway::Invalid> for Error {
+  #[inline]
+  fn from(e: keyway::Invalid) -> Self {
+    Self::Invalid(e)
+  }
+}
 
 impl From<ArenaError> for Error {
   fn from(e: ArenaError) -> Self {

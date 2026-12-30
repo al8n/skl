@@ -539,3 +539,72 @@ fn an_order_that_panics_leaves_a_list() {
   }
   assert!(panics > 8, "{panics}");
 }
+
+fn empty_value_over_concurrent_insert<M: Memory + 'static>() {
+  let list: List<_, M, false> = list(1 << 13, Ascend);
+  let mut chunk = list
+    .arena()
+    .sub_bump_owned(NonZeroU32::new(512).unwrap())
+    .unwrap();
+  drop(Space::reserve(&mut chunk, 1, 1).unwrap());
+
+  // Misalign the arena tail so the next aligned reservation has padding in front.
+  put(&list, 1, b"a", Some(b""), Existing::Replace);
+  assert_ne!(
+    (list.base.addr().get() + list.arena().allocated()) % 8,
+    0,
+    "expected misaligned arena tail"
+  );
+
+  let same = list.clone();
+  at(Moment::Placed, move || {
+    // SAFETY: `chunk` is a part of this list's arena.
+    let res = unsafe {
+      same.insert(
+        &mut chunk,
+        1,
+        0,
+        &b"k"[..],
+        Some(&b"old"[..]),
+        Existing::Replace,
+      )
+    };
+    assert!(matches!(res, Ok(Put::New(_))));
+  });
+  let replaced = put(&list, 1, b"k", Some(b""), Existing::Replace);
+  super::forget();
+  assert!(matches!(replaced, Put::Replaced(entry) if has(entry, b"old")));
+  let entry = list.get(&Key::new(b"k", &Ascend), 0).unwrap();
+  assert_eq!(entry.value(), Some(&b""[..]));
+  list.check().unwrap();
+}
+
+#[test]
+fn an_empty_value_over_a_concurrent_insert_passes_check() {
+  empty_value_over_concurrent_insert::<Shared>();
+  empty_value_over_concurrent_insert::<Local>();
+}
+
+fn empty_value_behind_reclaimed_reservation<M: Memory>() {
+  let list: List<_, M, false> = list(1 << 13, Ascend);
+  put(&list, 1, b"k", Some(b"old"), Existing::Replace);
+
+  let before = list.arena().allocated();
+  let held = list.arena().alloc_uninit(64).unwrap();
+  assert!(list.arena().allocated() >= before + 64);
+
+  let replaced = put(&list, 1, b"k", Some(b""), Existing::Replace);
+  assert!(matches!(replaced, Put::Replaced(entry) if has(entry, b"old")));
+
+  drop(held);
+  assert_eq!(list.arena().allocated(), before);
+  let entry = list.get(&Key::new(b"k", &Ascend), 0).unwrap();
+  assert_eq!(entry.value(), Some(&b""[..]));
+  list.check().unwrap();
+}
+
+#[test]
+fn an_empty_value_with_a_reclaimed_reservation_passes_check() {
+  empty_value_behind_reclaimed_reservation::<Shared>();
+  empty_value_behind_reclaimed_reservation::<Local>();
+}

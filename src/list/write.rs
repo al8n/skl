@@ -460,7 +460,11 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
 
     // SAFETY: An `Entry` has an entry of its list.
     let word = unsafe { self.value(entry.node) };
-    let new = Value::new(bytes.offset(), bytes.len());
+    // An arena can take a reservation back in which nothing stands. No word may name a place there.
+    let new = match bytes.len() {
+      0 => Value::new(0, 0),
+      len => Value::new(bytes.offset(), len),
+    };
     // `Release` shows the bytes to those who acquire the word, and `Acquire` shows those of the old
     // value to the caller.
     let old = match now {

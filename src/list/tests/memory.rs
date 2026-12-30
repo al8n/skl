@@ -90,6 +90,8 @@ fn empty<M: Memory>() {
   // SAFETY: The tail has a way back.
   let back = unsafe { second.back(second.tail()).load(Relaxed) };
   assert_eq!(back, second.head().0);
+  first.check().unwrap();
+  second.check().unwrap();
 }
 
 #[test]

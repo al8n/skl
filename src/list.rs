@@ -10,7 +10,7 @@ use core::{
   marker::PhantomData,
   ptr::NonNull,
   slice,
-  sync::atomic::Ordering::{Acquire, Relaxed},
+  sync::atomic::Ordering::{Acquire, Relaxed, Release},
 };
 
 use rarena_allocator::offset::{Allocator, Error as ArenaError};
@@ -103,7 +103,6 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
     // `Relaxed`, because nobody else has the list yet. Whoever gets it synchronizes with this thread.
     let header = list.header();
     header.oldest.store(u64::MAX, Relaxed);
-    header.height.store(1, Relaxed);
     let (head, tail) = (list.head(), list.tail());
     let end = Link::new(tail, Code::END);
     for level in 0..MAX_HEIGHT {
@@ -112,6 +111,8 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
     }
     // SAFETY: As above.
     unsafe { list.back(tail).store(head.0, Relaxed) };
+    // Stored last so that a non-zero height marks an initialized list.
+    header.height.store(1, Release);
     Ok(list)
   }
 

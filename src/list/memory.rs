@@ -219,7 +219,7 @@ impl<A: Allocator> Space<A> for SubBumpOwned<A> {
 pub(super) struct Header<M: Memory> {
   /// No entry is older; can be wider than what is in the list.
   pub(super) oldest: M::U64,
-  /// Where a search begins. A higher node is still being linked.
+  /// Where a search begins. 0: no list is here. A higher node is still being linked.
   pub(super) height: M::U32,
   pub(super) counts: Counts<M>,
 }

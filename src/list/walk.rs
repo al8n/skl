@@ -326,8 +326,8 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
       // and `at` is one if `settled` says that it was looked at.
       if let Some(end) = end {
         // The code decides, as in a search. There is none for the first entry.
-        if first.is_some() || link.code() == self.limit {
-          let known = if first.is_some() {
+        if !P::CODED || first.is_some() || link.code() == self.limit {
+          let known = if !P::CODED || first.is_some() {
             0
           } else {
             link.code().columns()
@@ -492,7 +492,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
   unsafe fn stays_behind<P: Probe>(&mut self, edge: &Edge<P>, node: Node, link: Code) -> bool {
     let key = self.list.key(node);
     let mut known = 0;
-    if O::DIRECTION.is_some() {
+    if P::CODED && O::DIRECTION.is_some() {
       let common = link.shared();
       if common != self.shared {
         return common > self.shared;
@@ -518,8 +518,10 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
   fn first<P: Probe>(&self, edge: &Edge<P>, version: u64) -> Node {
     let stand = if edge.behind {
       Stand::Behind
-    } else {
+    } else if P::CODED {
       Stand::At(version)
+    } else {
+      Stand::Before
     };
     match self.search(&edge.probe, stand, |_, _| {}) {
       Ok(place) => place.next.to(),

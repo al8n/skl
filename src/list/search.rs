@@ -68,12 +68,12 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
       let link = self.next(place.prev, level);
       let node = link.to();
       // Never true for the tail, since no code is smaller than its code.
-      if link.code() > place.code {
+      if P::CODED && link.code() > place.code {
         place.prev = node;
         continue;
       }
       place.old = link;
-      if link.code() < place.code || node == self.tail() {
+      if P::CODED && link.code() < place.code || node == self.tail() {
         place.next = link;
         place.hit = false;
         return None;

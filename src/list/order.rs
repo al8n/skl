@@ -62,6 +62,9 @@ impl<O: Order, E: for<'a> Equivalentor<&'a [u8]>> Policy for Grouped<O, E> {
 ///
 /// One that contradicts the order of the list is not found, or something else is.
 pub(crate) trait Probe {
+  /// Whether `code` says where the probe stands. If not, every step asks `compare`.
+  const CODED: bool = true;
+
   /// The code of the key relative to one that stands before it and has `shared` columns in common
   /// with it.
   fn code(&self, shared: u32) -> Code;

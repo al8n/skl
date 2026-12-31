@@ -34,6 +34,11 @@ import sys
 import tempfile
 from typing import Any
 
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:
+    tomllib = None  # type: ignore[assignment]
+
 CALLGRIND_METRICS = ("Ir", "Dr", "Dw", "D1mr", "DLmr", "Bc", "Bcm")
 # Exact execution counters must be strictly monotonic as k grows from k1 to k2.
 MONOTONIC_METRICS = ("Ir", "Dr", "Dw", "Bc")
@@ -70,8 +75,12 @@ TOTALS_SLACK = 64
 
 DEFAULT_K1 = 100
 DEFAULT_K2 = 200
-DEFAULT_MAX_IR_REGRESSION_PCT = 2.0
+DEFAULT_MAX_IR_REGRESSION_PCT = 1.0
+DEFAULT_RELEASE_MAX_IR_REGRESSION_PCT = 2.0
 DEFAULT_MAX_ALLOC_COUNT_DELTA = 0
+DEFAULT_ALLOWED_RELPATH = os.path.join("ci", "bench", "allowed.toml")
+RELEASE_TAG_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+-)?v?\d+\.\d+(?:\.\d+)?$")
+ALLOWED_ENTRY_KEYS = frozenset({"row", "processor", "percent", "reason"})
 
 
 class IcountError(ValueError):
@@ -239,6 +248,182 @@ def parse_alloc_json(text: str, context: str) -> dict[str, dict[str, int]]:
     return out
 
 
+def _strip_toml_comment(line: str) -> str:
+    """Strip an unquoted `# ...` comment from a single TOML line."""
+    in_string = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_string:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _parse_allowed_toml_fallback(text: str, source: str) -> dict[str, Any]:
+    """Minimal strict TOML parser for `allowed.toml` on Python 3.9/3.10."""
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = _strip_toml_comment(raw).strip()
+        if not line:
+            continue
+        if line == "[[allow]]":
+            current = {}
+            entries.append(current)
+            continue
+        if line.startswith("["):
+            raise IcountError(f"{source}:{lineno}: unsupported table header `{line}`")
+        if current is None:
+            raise IcountError(f"{source}:{lineno}: key outside `[[allow]]` table")
+        if "=" not in line:
+            raise IcountError(f"{source}:{lineno}: expected `key = value`")
+        key, val_raw = (part.strip() for part in line.split("=", 1))
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+            raise IcountError(f"{source}:{lineno}: invalid key `{key}`")
+        if key in current:
+            raise IcountError(f"{source}:{lineno}: duplicate key `{key}` in `[[allow]]`")
+        if val_raw.startswith('"'):
+            try:
+                val: Any = json.loads(val_raw)
+            except ValueError as err:
+                raise IcountError(f"{source}:{lineno}: invalid string value: {err}") from err
+        elif val_raw.lower() in ("true", "false"):
+            val = val_raw.lower() == "true"
+        else:
+            try:
+                val = float(val_raw) if ("." in val_raw or "e" in val_raw.lower()) else int(val_raw)
+            except ValueError as err:
+                raise IcountError(f"{source}:{lineno}: invalid value `{val_raw}`") from err
+        current[key] = val
+    return {"allow": entries} if entries else {}
+
+
+def parse_allowed_toml(text: str, source: str) -> list[dict[str, Any]]:
+    """Parse and validate `ci/bench/allowed.toml` entries."""
+    if tomllib is not None:
+        try:
+            doc = tomllib.loads(text)
+        except Exception as err:
+            raise IcountError(f"failed to parse `{source}`: {err}") from err
+    else:
+        doc = _parse_allowed_toml_fallback(text, source)
+
+    if not isinstance(doc, dict):
+        raise IcountError(f"`{source}` root must be a table")
+    unknown_top = set(doc.keys()) - {"allow"}
+    if unknown_top:
+        raise IcountError(f"`{source}` has unexpected top-level key(s): {sorted(unknown_top)}")
+
+    raw_entries = doc.get("allow", [])
+    if not isinstance(raw_entries, list):
+        raise IcountError(f"`{source}` `allow` must be an array of tables (`[[allow]]`)")
+
+    seen: set[tuple[str, str]] = set()
+    validated: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_entries, start=1):
+        if not isinstance(entry, dict):
+            raise IcountError(f"`{source}` allow[{idx}] must be a table")
+        keys = set(entry.keys())
+        missing = ALLOWED_ENTRY_KEYS - keys
+        extra = keys - ALLOWED_ENTRY_KEYS
+        if missing or extra:
+            raise IcountError(
+                f"`{source}` allow[{idx}] keys mismatch: missing={sorted(missing)}, extra={sorted(extra)}"
+            )
+        row = entry["row"]
+        processor = entry["processor"]
+        percent = entry["percent"]
+        reason = entry["reason"]
+        if not isinstance(row, str) or not row.strip() or "\n" in row or "\r" in row:
+            raise IcountError(f"`{source}` allow[{idx}] `row` must be a non-empty single-line string")
+        if (
+            not isinstance(processor, str)
+            or not processor.strip()
+            or "\n" in processor
+            or "\r" in processor
+        ):
+            raise IcountError(
+                f"`{source}` allow[{idx}] `processor` must be a non-empty single-line string"
+            )
+        if (
+            isinstance(percent, bool)
+            or not isinstance(percent, (int, float))
+            or not math.isfinite(float(percent))
+            or float(percent) <= 0.0
+        ):
+            raise IcountError(f"`{source}` allow[{idx}] `percent` must be a positive finite number")
+        if not isinstance(reason, str) or not reason.strip() or "\n" in reason or "\r" in reason:
+            raise IcountError(
+                f"`{source}` allow[{idx}] `reason` must be a non-empty single-line sentence"
+            )
+        pair = (row.strip(), processor.strip())
+        if pair in seen:
+            raise IcountError(
+                f"`{source}` contains duplicate allow entry for row `{pair[0]}` on `{pair[1]}`"
+            )
+        seen.add(pair)
+        validated.append(
+            {
+                "row": pair[0],
+                "processor": pair[1],
+                "percent": float(percent),
+                "reason": reason.strip(),
+            }
+        )
+    return validated
+
+
+def load_allowed_file(path: str) -> list[dict[str, Any]]:
+    with open(path, encoding="utf-8") as handle:
+        return parse_allowed_toml(handle.read(), path)
+
+
+def resolve_ir_limit(
+    case: str,
+    label: str,
+    arch: str,
+    default_limit: float,
+    allowed: list[dict[str, Any]],
+) -> tuple[float, dict[str, Any] | None]:
+    """Return `(effective_ir_limit_pct, matching_allow_entry)` with label > arch > `*` priority."""
+    matches = [entry for entry in allowed if entry["row"] == case]
+    if not matches:
+        return default_limit, None
+    for target in (label, arch, "*"):
+        if not target:
+            continue
+        for entry in matches:
+            if entry["processor"] == target:
+                return float(entry["percent"]), entry
+    return default_limit, None
+
+
+def find_last_release_tag(repo: str) -> str | None:
+    """Return the highest stable release git tag in `repo`, or None if none exist."""
+    proc = subprocess.run(
+        ["git", "-C", repo, "tag", "--sort=-v:refname"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    for raw in proc.stdout.splitlines():
+        tag = raw.strip()
+        if tag and RELEASE_TAG_RE.match(tag):
+            return tag
+    return None
+
+
 def evaluate_results(
     cases: list[str],
     cg_base: dict[str, dict[str, float]],
@@ -251,11 +436,16 @@ def evaluate_results(
     max_alloc_count_delta: int,
     enforce_gate: bool,
     exact_ir: bool = False,
+    label: str = "",
+    arch: str = "",
+    allowed: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compare base vs head metrics and apply regression or `--self` zero-drift gates."""
     rows: list[dict[str, Any]] = []
     ir_ratios: list[float] = []
     failures: list[str] = []
+    applied_allows: list[dict[str, Any]] = []
+    allow_list = allowed or []
 
     for case in cases:
         b_cg = cg_base[case]
@@ -274,6 +464,8 @@ def evaluate_results(
         d_alloc_bytes = h_al["alloc_bytes"] - b_al["alloc_bytes"]
         d_peak_bytes = h_al["peak_bytes"] - b_al["peak_bytes"]
 
+        ir_limit = max_ir_regression_pct
+        allow_entry: dict[str, Any] | None = None
         reasons: list[str] = []
         if self_mode:
             if h_ir != b_ir:
@@ -284,12 +476,28 @@ def evaluate_results(
                     f"{d_alloc_bytes:+d} B, {d_peak_bytes:+d} peak B)"
                 )
         else:
-            if exact_ir and ir_delta != 0:
-                reasons.append(f"Ir delta {ir_delta:+.3f} != 0")
-            elif not exact_ir and ir_delta_pct > max_ir_regression_pct:
-                reasons.append(
-                    f"Ir {ir_delta_pct:+.3f}% > +{max_ir_regression_pct:.2f}% limit"
+            if exact_ir:
+                if ir_delta != 0:
+                    reasons.append(f"Ir delta {ir_delta:+.3f} != 0")
+            else:
+                ir_limit, allow_entry = resolve_ir_limit(
+                    case, label, arch, max_ir_regression_pct, allow_list
                 )
+                if allow_entry is not None:
+                    applied_allows.append(
+                        {
+                            "row": case,
+                            "processor": allow_entry["processor"],
+                            "percent": ir_limit,
+                            "ir_delta_pct": ir_delta_pct,
+                            "reason": allow_entry["reason"],
+                        }
+                    )
+                if ir_delta_pct > ir_limit:
+                    suffix = " (allowed.toml)" if allow_entry is not None else ""
+                    reasons.append(
+                        f"Ir {ir_delta_pct:+.3f}% > +{ir_limit:.2f}% limit{suffix}"
+                    )
             if d_alloc_count > max_alloc_count_delta:
                 reasons.append(
                     f"alloc_count {d_alloc_count:+d} > +{max_alloc_count_delta:d} limit"
@@ -320,6 +528,8 @@ def evaluate_results(
                         "peak_bytes": d_peak_bytes,
                     },
                 },
+                "ir_limit_pct": ir_limit,
+                "allowed": allow_entry,
                 "status": status,
                 "reasons": reasons,
             }
@@ -332,6 +542,7 @@ def evaluate_results(
         "overall": overall,
         "passed": len(failures) == 0 or not enforce_gate,
         "failures": failures,
+        "applied_allows": applied_allows,
         "summary": {
             "cases": len(rows),
             "geomean_ir_ratio": geomean_ir,
@@ -398,6 +609,9 @@ def render_markdown(doc: dict[str, Any]) -> str:
             "- only base declared (not measured on head): "
             + ", ".join(f"`{c}`" for c in meta["only_base"])
         )
+    release_doc = doc.get("release")
+    if isinstance(release_doc, dict) and release_doc.get("status") == "skipped":
+        lines.append(f"- release comparison: {release_doc['reason']}")
 
     lines += [
         "",
@@ -473,10 +687,47 @@ def render_markdown(doc: dict[str, Any]) -> str:
             f"{d['peak_bytes']:+,} | **{row['status']}** |"
         )
 
+    if eval_res.get("applied_allows"):
+        lines += ["", "### Allowed Exceptions (`allowed.toml`)", ""]
+        for item in eval_res["applied_allows"]:
+            lines.append(
+                f"- `{item['row']}` (`{item['processor']}`): observed `{item['ir_delta_pct']:+.3f}%`, "
+                f"limit `+{item['percent']:.2f}%` — {item['reason']}"
+            )
+
     if eval_res["failures"]:
         lines += ["", "### Gate Violations", ""]
         for item in eval_res["failures"]:
             lines.append(f"- {item}")
+
+    if isinstance(release_doc, dict) and release_doc.get("status") == "compared":
+        rel_eval = release_doc["evaluation"]
+        rel_tag = release_doc["tag"]
+        rel_rev = release_doc["rev"][:12]
+        rel_limit = release_doc["max_ir_regression_pct"]
+        lines += [
+            "",
+            f"### Last Release Comparison (`{rel_tag}` `{rel_rev}` vs head, limit `+{rel_limit:.2f}%`)",
+            "",
+            f"- {rel_eval['summary']['cases']} case(s); geometric mean `head Ir / release Ir`: "
+            f"`{rel_eval['summary']['geomean_ir_ratio']:.4f}` -> **{rel_eval['overall']}**",
+            "",
+            "| case | release Ir | head Ir | dIr | Ir % | dAllocs | status |",
+            "|---|---:|---:|---:|---:|---:|:---:|",
+        ]
+        for row in rel_eval["rows"]:
+            cg = row["callgrind"]
+            al = row["alloc"]
+            b, h, d = cg["base"], cg["head"], cg["delta"]
+            lines.append(
+                f"| `{md_escape(row['case'])}` | {b['Ir']:,.1f} | {h['Ir']:,.1f} | "
+                f"{d['Ir']:+,.1f} | {cg['ir_delta_pct']:+.3f}% | "
+                f"{al['delta']['alloc_count']:+,} | **{row['status']}** |"
+            )
+        if rel_eval["failures"]:
+            lines += ["", "### Release Gate Violations", ""]
+            for item in rel_eval["failures"]:
+                lines.append(f"- {item}")
 
     return "\n".join(lines) + "\n"
 
@@ -639,7 +890,9 @@ def detect_host_triple() -> str:
     raise AssertionError("unreachable")
 
 
-def find_icount_package(tree: str, wanted_pkg: str | None) -> str | None:
+def find_icount_package(
+    tree: str, wanted_pkg: str | None, *, allow_fail: bool = False
+) -> str | None:
     """Return package name declaring bench target `icount` in `tree`, or None."""
     manifest = os.path.join(tree, "Cargo.toml")
     if not os.path.isfile(manifest):
@@ -650,6 +903,8 @@ def find_icount_package(tree: str, wanted_pkg: str | None) -> str | None:
         text=True,
     )
     if proc.returncode != 0:
+        if allow_fail:
+            return None
         die(f"`cargo metadata` failed in `{tree}`: {proc.stderr.strip()}")
     meta = json.loads(proc.stdout)
     for pkg in meta.get("packages") or []:
@@ -1124,6 +1379,25 @@ def run_icount(args: argparse.Namespace) -> int:
             if case not in alloc_head or (case in base_set and case not in alloc_base):
                 die(f"case `{case}` missing from `--alloc` output")
 
+        allowed_entries: list[dict[str, Any]] = []
+        allowed_path = ""
+        if getattr(args, "allowed_file", ""):
+            allowed_path = os.path.abspath(args.allowed_file)
+            if not os.path.isfile(allowed_path):
+                die(f"`--allowed-file` does not exist: `{allowed_path}`")
+            try:
+                allowed_entries = load_allowed_file(allowed_path)
+            except IcountError as err:
+                die(str(err))
+        else:
+            default_allowed = os.path.join(head_tree, DEFAULT_ALLOWED_RELPATH)
+            if os.path.isfile(default_allowed):
+                allowed_path = default_allowed
+                try:
+                    allowed_entries = load_allowed_file(default_allowed)
+                except IcountError as err:
+                    die(str(err))
+
         cg_base: dict[str, dict[str, float]] = {}
         cg_head: dict[str, dict[str, float]] = {}
         for idx, case in enumerate(common):
@@ -1143,6 +1417,9 @@ def run_icount(args: argparse.Namespace) -> int:
             }
             for idx, case in enumerate(only_head, start=len(common))
         ]
+        cg_head_all: dict[str, dict[str, float]] = dict(cg_head)
+        for item in head_only:
+            cg_head_all[item["case"]] = item["callgrind"]
 
         evaluation = evaluate_results(
             common,
@@ -1155,7 +1432,178 @@ def run_icount(args: argparse.Namespace) -> int:
             max_alloc_count_delta=args.max_alloc_count_delta,
             enforce_gate=args.enforce_gate,
             exact_ir=args.require_exact_ir,
+            label=args.label,
+            arch=host_facts["arch"],
+            allowed=allowed_entries,
         )
+
+        release_doc: dict[str, Any] | None = None
+        release_req = (getattr(args, "release_rev", "") or "").strip()
+        if release_req:
+            release_tag = (
+                find_last_release_tag(repo_root) if release_req == "auto" else release_req
+            )
+            if not release_tag:
+                reason = "no released git tag found; skipping release comparison"
+                print(f"::notice::icount_run: {reason}", file=sys.stderr)
+                release_doc = {"status": "skipped", "reason": reason}
+            else:
+                rel_rev = git_rev_parse(repo_root, release_tag)
+                if rel_rev == head_rev:
+                    reason = f"last release `{release_tag}` ({rel_rev[:12]}) is HEAD; skipping release comparison"
+                    print(f"::notice::icount_run: {reason}", file=sys.stderr)
+                    release_doc = {
+                        "status": "skipped",
+                        "tag": release_tag,
+                        "rev": rel_rev,
+                        "reason": reason,
+                    }
+                elif not self_mode and rel_rev == base_rev:
+                    rel_eval = evaluate_results(
+                        common,
+                        cg_base,
+                        cg_head,
+                        alloc_base,
+                        alloc_head,
+                        self_mode=False,
+                        max_ir_regression_pct=args.release_max_ir_regression_pct,
+                        max_alloc_count_delta=args.max_alloc_count_delta,
+                        enforce_gate=args.enforce_gate,
+                        exact_ir=False,
+                        label=args.label,
+                        arch=host_facts["arch"],
+                        allowed=allowed_entries,
+                    )
+                    release_doc = {
+                        "status": "compared",
+                        "tag": release_tag,
+                        "rev": rel_rev,
+                        "reused_base": True,
+                        "max_ir_regression_pct": args.release_max_ir_regression_pct,
+                        "only_release": only_base,
+                        "evaluation": rel_eval,
+                    }
+                else:
+                    rel_tree = os.path.join(work_dir, "rtag")
+                    add_wt(rel_tree, rel_rev)
+                    rel_pkg = find_icount_package(
+                        rel_tree, args.package or None, allow_fail=True
+                    )
+                    if not rel_pkg:
+                        reason = (
+                            f"last release `{release_tag}` ({rel_rev[:12]}) has none of the "
+                            "current icount rows (no `icount` bench target); continuing"
+                        )
+                        print(f"::notice::icount_run: {reason}", file=sys.stderr)
+                        release_doc = {
+                            "status": "skipped",
+                            "tag": release_tag,
+                            "rev": rel_rev,
+                            "reason": reason,
+                        }
+                    else:
+                        resolve_shared_lock(head_tree, rel_tree, repo_root, host_triple)
+                        rel_built = build_icount_binary(
+                            "release",
+                            rel_tree,
+                            rel_pkg,
+                            os.path.join(work_dir, "target-rtag"),
+                            host_triple,
+                            args.rustflags,
+                            args.cargo_features,
+                        )
+                        bin_rel_dir = os.path.join(work_dir, "bin-rtag")
+                        os.makedirs(bin_rel_dir, exist_ok=True)
+                        rel_bin = os.path.join(bin_rel_dir, "icount")
+                        shutil.copy2(rel_built, rel_bin)
+                        try:
+                            rel_incompat = probe_base_protocol([rel_bin])
+                        except IcountError as err:
+                            die(str(err))
+                        if rel_incompat is not None:
+                            reason = (
+                                f"last release `{release_tag}` ({rel_rev[:12]}) has none of the "
+                                f"current icount rows ({rel_incompat}); continuing"
+                            )
+                            print(f"::notice::icount_run: {reason}", file=sys.stderr)
+                            release_doc = {
+                                "status": "skipped",
+                                "tag": release_tag,
+                                "rev": rel_rev,
+                                "reason": reason,
+                            }
+                        else:
+                            rel_cases = run_check_and_list(rel_bin, "release")
+                            rel_common, rel_only_base, _ = partition_cases(rel_cases, head_cases)
+                            if args.filter:
+                                rx_rel = re.compile(args.filter)
+                                rel_common = [c for c in rel_common if rx_rel.search(c)]
+                            if not rel_common:
+                                reason = (
+                                    f"last release `{release_tag}` ({rel_rev[:12]}) has none of "
+                                    "the current icount rows; continuing"
+                                )
+                                print(f"::notice::icount_run: {reason}", file=sys.stderr)
+                                release_doc = {
+                                    "status": "skipped",
+                                    "tag": release_tag,
+                                    "rev": rel_rev,
+                                    "reason": reason,
+                                }
+                            else:
+                                alloc_rel = run_alloc_deterministic(rel_bin, "release")
+                                for case in rel_common:
+                                    if case not in alloc_rel or case not in alloc_head:
+                                        die(
+                                            f"case `{case}` missing from release/head `--alloc` output"
+                                        )
+                                cg_rel: dict[str, dict[str, float]] = {}
+                                for idx, case in enumerate(rel_common):
+                                    cg_rel[case] = run_callgrind_case(
+                                        "rtag",
+                                        rel_bin,
+                                        case,
+                                        idx,
+                                        args.k1,
+                                        args.k2,
+                                        cg_dir,
+                                        args.timeout,
+                                    )
+                                    if case not in cg_head_all:
+                                        cg_head_all[case] = run_callgrind_case(
+                                            "head",
+                                            head_bin,
+                                            case,
+                                            idx + len(common) + len(only_head),
+                                            args.k1,
+                                            args.k2,
+                                            cg_dir,
+                                            args.timeout,
+                                        )
+                                rel_eval = evaluate_results(
+                                    rel_common,
+                                    cg_rel,
+                                    cg_head_all,
+                                    alloc_rel,
+                                    alloc_head,
+                                    self_mode=False,
+                                    max_ir_regression_pct=args.release_max_ir_regression_pct,
+                                    max_alloc_count_delta=args.max_alloc_count_delta,
+                                    enforce_gate=args.enforce_gate,
+                                    exact_ir=False,
+                                    label=args.label,
+                                    arch=host_facts["arch"],
+                                    allowed=allowed_entries,
+                                )
+                                release_doc = {
+                                    "status": "compared",
+                                    "tag": release_tag,
+                                    "rev": rel_rev,
+                                    "reused_base": False,
+                                    "max_ir_regression_pct": args.release_max_ir_regression_pct,
+                                    "only_release": rel_only_base,
+                                    "evaluation": rel_eval,
+                                }
 
         doc: dict[str, Any] = {
             "meta": {
@@ -1170,8 +1618,10 @@ def run_icount(args: argparse.Namespace) -> int:
                 "host_triple": host_triple,
                 "host": host_facts,
                 "only_base": only_base,
+                "allowed_file": allowed_path,
                 "gate": {
                     "max_ir_regression_pct": args.max_ir_regression_pct,
+                    "release_max_ir_regression_pct": args.release_max_ir_regression_pct,
                     "max_alloc_count_delta": args.max_alloc_count_delta,
                     "enforce_gate": args.enforce_gate,
                     "exact_ir": args.require_exact_ir,
@@ -1179,6 +1629,7 @@ def run_icount(args: argparse.Namespace) -> int:
             },
             "evaluation": evaluation,
             "head_only": head_only,
+            "release": release_doc,
         }
 
         if args.json_out:
@@ -1187,7 +1638,12 @@ def run_icount(args: argparse.Namespace) -> int:
             write_csv(args.csv_out, doc)
 
         sys.stdout.write(render_markdown(doc))
-        return 0 if evaluation["passed"] else 1
+        release_passed = (
+            release_doc is None
+            or release_doc.get("status") != "compared"
+            or bool(release_doc["evaluation"]["passed"])
+        )
+        return 0 if (evaluation["passed"] and release_passed) else 1
     finally:
         for wt in list(created_wts):
             remove_wt(wt)
@@ -1406,8 +1862,42 @@ def selftest() -> int:
             not res_self_alloc_fail["passed"] and res_self_alloc_fail["overall"] == "FAIL",
         )
 
-        # A/B gate pass (+1.5% Ir, 0 alloc delta) vs fail (+2.5% Ir, and +1 alloc).
+        # Default PR gate is 1.0% Ir and release gate is 2.0% Ir.
+        expect(
+            "default PR limit is 1.0% and release limit is 2.0%",
+            DEFAULT_MAX_IR_REGRESSION_PCT == 1.0
+            and DEFAULT_RELEASE_MAX_IR_REGRESSION_PCT == 2.0,
+        )
+
+        cg_pr_ok = {"version_scan": dict(diff, Ir=1009.0), "name_alloc": dict(diff, Ir=1990.0)}
+        res_pr_ok = evaluate_results(
+            ["version_scan", "name_alloc"],
+            cg_a,
+            cg_pr_ok,
+            al_a,
+            al_a,
+            self_mode=False,
+            max_ir_regression_pct=DEFAULT_MAX_IR_REGRESSION_PCT,
+            max_alloc_count_delta=0,
+            enforce_gate=True,
+        )
+        expect("A/B +0.9% Ir & 0 alloc passes 1.0% PR gate", res_pr_ok["passed"])
+
+        # A/B +1.5% Ir fails 1.0% PR gate, passes 2.0% release gate.
         cg_ab_ok = {"version_scan": dict(diff, Ir=1015.0), "name_alloc": dict(diff, Ir=1980.0)}
+        res_pr_fail = evaluate_results(
+            ["version_scan", "name_alloc"],
+            cg_a,
+            cg_ab_ok,
+            al_a,
+            al_a,
+            self_mode=False,
+            max_ir_regression_pct=DEFAULT_MAX_IR_REGRESSION_PCT,
+            max_alloc_count_delta=0,
+            enforce_gate=True,
+        )
+        expect("A/B +1.5% Ir fails 1.0% PR gate", not res_pr_fail["passed"])
+
         res_ab_ok = evaluate_results(
             ["version_scan", "name_alloc"],
             cg_a,
@@ -1415,11 +1905,127 @@ def selftest() -> int:
             al_a,
             al_a,
             self_mode=False,
-            max_ir_regression_pct=2.0,
+            max_ir_regression_pct=DEFAULT_RELEASE_MAX_IR_REGRESSION_PCT,
             max_alloc_count_delta=0,
             enforce_gate=True,
         )
-        expect("A/B +1.5% Ir & 0 alloc passes 2.0% gate", res_ab_ok["passed"])
+        expect("A/B +1.5% Ir & 0 alloc passes 2.0% release gate", res_ab_ok["passed"])
+
+        # allowed.toml parsing, validation, fallback parser parity, and precedence.
+        allow_text = (
+            "# comment line\n"
+            "[[allow]]\n"
+            'row = "version_scan"\n'
+            'processor = "ubuntu-x86_64"\n'
+            "percent = 2.0\n"
+            'reason = "Expected extra check for version boundary."\n'
+            "[[allow]]\n"
+            'row = "version_scan"\n'
+            'processor = "x86_64"\n'
+            "percent = 1.6\n"
+            'reason = "Arch-wide fallback limit."\n'
+            "[[allow]]\n"
+            'row = "version_scan"\n'
+            'processor = "*"\n'
+            "percent = 1.2\n"
+            'reason = "Wildcard fallback limit."\n'
+        )
+        parsed_allow = parse_allowed_toml(allow_text, "allowed.toml")
+        fallback_doc = _parse_allowed_toml_fallback(allow_text, "allowed.toml")
+        expect(
+            "allowed.toml parses and fallback parser matches",
+            len(parsed_allow) == 3 and len(fallback_doc.get("allow", [])) == 3,
+            f"{parsed_allow=} {fallback_doc=}",
+        )
+        expect("empty/comment-only allowed.toml yields empty list", parse_allowed_toml("# empty\n", "a") == [])
+        lim_lbl, _ = resolve_ir_limit("version_scan", "ubuntu-x86_64", "x86_64", 1.0, parsed_allow)
+        lim_arch, _ = resolve_ir_limit("version_scan", "other-x86", "x86_64", 1.0, parsed_allow)
+        lim_wild, _ = resolve_ir_limit("version_scan", "ubuntu-aarch64", "aarch64", 1.0, parsed_allow)
+        expect(
+            "allowed.toml precedence is label > arch > *",
+            lim_lbl == 2.0 and lim_arch == 1.6 and lim_wild == 1.2,
+            f"{lim_lbl=} {lim_arch=} {lim_wild=}",
+        )
+        res_allowed_ok = evaluate_results(
+            ["version_scan", "name_alloc"],
+            cg_a,
+            cg_ab_ok,
+            al_a,
+            al_a,
+            self_mode=False,
+            max_ir_regression_pct=1.0,
+            max_alloc_count_delta=0,
+            enforce_gate=True,
+            label="ubuntu-x86_64",
+            arch="x86_64",
+            allowed=parsed_allow,
+        )
+        expect(
+            "allowed.toml allows +1.5% Ir under 2.0% entry",
+            res_allowed_ok["passed"] and len(res_allowed_ok["applied_allows"]) == 1,
+            str(res_allowed_ok),
+        )
+        res_allowed_alloc_fail = evaluate_results(
+            ["version_scan", "name_alloc"],
+            cg_a,
+            cg_ab_ok,
+            al_a,
+            al_drift,
+            self_mode=False,
+            max_ir_regression_pct=1.0,
+            max_alloc_count_delta=0,
+            enforce_gate=True,
+            label="ubuntu-x86_64",
+            arch="x86_64",
+            allowed=parsed_allow,
+        )
+        expect(
+            "allowed.toml never exempts +1 allocation",
+            not res_allowed_alloc_fail["passed"],
+        )
+        for bad_name, bad_toml in (
+            ("unknown key", '[[allow]]\nrow="a"\narch="x86_64"\npercent=2.0\nreason="ok"\n'),
+            ("non-positive percent", '[[allow]]\nrow="a"\nprocessor="*"\npercent=0.0\nreason="ok"\n'),
+            ("empty reason", '[[allow]]\nrow="a"\nprocessor="*"\npercent=2.0\nreason=" "\n'),
+            (
+                "duplicate pair",
+                '[[allow]]\nrow="a"\nprocessor="*"\npercent=2.0\nreason="r1"\n'
+                '[[allow]]\nrow="a"\nprocessor="*"\npercent=3.0\nreason="r2"\n',
+            ),
+        ):
+            try:
+                parse_allowed_toml(bad_toml, "bad.toml")
+                expect(f"malformed allowed.toml ({bad_name}) fails", False, "unexpectedly succeeded")
+            except IcountError:
+                expect(f"malformed allowed.toml ({bad_name}) fails", True)
+
+        # find_last_release_tag picks highest stable tag and ignores prereleases.
+        tag_repo = os.path.join(root, "tag-repo")
+        os.makedirs(tag_repo, exist_ok=True)
+        git_env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="t",
+            GIT_AUTHOR_EMAIL="t@example.com",
+            GIT_COMMITTER_NAME="t",
+            GIT_COMMITTER_EMAIL="t@example.com",
+        )
+        subprocess.run(["git", "init", "-q", tag_repo], check=True)
+        with open(os.path.join(tag_repo, "f"), "w", encoding="utf-8") as handle:
+            handle.write("x\n")
+        subprocess.run(["git", "-C", tag_repo, "add", "f"], check=True)
+        subprocess.run(
+            ["git", "-C", tag_repo, "commit", "-q", "--no-gpg-sign", "-m", "init"],
+            check=True,
+            env=git_env,
+        )
+        for tag in ("0.9", "0.11", "v0.23.0", "v0.24.0-rc.1"):
+            subprocess.run(["git", "-C", tag_repo, "tag", tag], check=True)
+        picked_tag = find_last_release_tag(tag_repo)
+        expect(
+            "find_last_release_tag selects highest stable tag and skips rc",
+            picked_tag == "v0.23.0",
+            f"got {picked_tag!r}",
+        )
 
         exact_args = dict(
             self_mode=False,
@@ -1552,7 +2158,8 @@ def selftest() -> int:
                 "host": {"cpu": "EPYC", "arch": "x86_64", "os": "Ubuntu", "valgrind": "valgrind-3.22"},
                 "only_base": [],
                 "gate": {
-                    "max_ir_regression_pct": 2.0,
+                    "max_ir_regression_pct": 1.0,
+                    "release_max_ir_regression_pct": 2.0,
                     "max_alloc_count_delta": 0,
                     "enforce_gate": True,
                 },
@@ -1565,6 +2172,12 @@ def selftest() -> int:
                     "alloc": {key: 7 for key in ALLOC_METRICS},
                 }
             ],
+            "release": {
+                "status": "skipped",
+                "tag": "0.11",
+                "rev": "b" * 40,
+                "reason": "last release `0.11` has none of the current icount rows; continuing",
+            },
         }
         md = render_markdown(doc)
         csv_p = os.path.join(root, "icount.csv")
@@ -1575,6 +2188,24 @@ def selftest() -> int:
             "Markdown renders both Callgrind and Allocation tables with +0.000%",
             "+0.000%" in md and "Zero-noise Allocation Counts" in md and "version_scan" in md,
             md,
+        )
+        expect("Markdown renders one-line release skip notice", "last release `0.11`" in md, md)
+        doc_rel_compared = dict(
+            doc,
+            evaluation=res_allowed_ok,
+            release={
+                "status": "compared",
+                "tag": "v0.23.0",
+                "rev": "c" * 40,
+                "max_ir_regression_pct": 2.0,
+                "evaluation": res_ab_ok,
+            },
+        )
+        md_rel = render_markdown(doc_rel_compared)
+        expect(
+            "Markdown renders release comparison table and allowed.toml section",
+            "Last Release Comparison (`v0.23.0`" in md_rel and "Allowed Exceptions" in md_rel,
+            md_rel,
         )
         expect("Markdown renders a case that only head has", "| `new\\|case` | 1,234.5 |" in md, md)
         expect("CSV and JSON files written", os.path.isfile(csv_p) and os.path.isfile(json_p))
@@ -1631,6 +2262,24 @@ def main() -> int:
         default=float(
             os.environ.get("ICOUNT_MAX_IR_REGRESSION_PCT") or DEFAULT_MAX_IR_REGRESSION_PCT
         ),
+    )
+    parser.add_argument(
+        "--release-rev",
+        default=os.environ.get("ICOUNT_RELEASE_REV", ""),
+        help="Optional git ref/tag (or 'auto') for a second comparison against the last release",
+    )
+    parser.add_argument(
+        "--release-max-ir-regression-pct",
+        type=float,
+        default=float(
+            os.environ.get("ICOUNT_RELEASE_MAX_IR_REGRESSION_PCT")
+            or DEFAULT_RELEASE_MAX_IR_REGRESSION_PCT
+        ),
+    )
+    parser.add_argument(
+        "--allowed-file",
+        default=os.environ.get("ICOUNT_ALLOWED_FILE", ""),
+        help="Optional path to allowed.toml (defaults to ci/bench/allowed.toml if present)",
     )
     parser.add_argument(
         "--max-alloc-count-delta",

@@ -78,6 +78,11 @@ on:
         required: false
         default: 'false'
         type: string
+      icount_only:
+        description: "Run only the icount job (skip bench-check, ab, and matrix): 'true' or 'false'"
+        required: false
+        default: 'false'
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || format('{0}-{1}', github.ref, (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '') }}
@@ -97,7 +102,8 @@ env:
   BENCH_PACKAGE: 'skl'
   ICOUNT_K1: '16'
   ICOUNT_K2: '32'
-  ICOUNT_MAX_IR_REGRESSION_PCT: '2.0'
+  ICOUNT_MAX_IR_REGRESSION_PCT: '1.0'
+  ICOUNT_RELEASE_MAX_IR_REGRESSION_PCT: '2.0'
   ICOUNT_MAX_ALLOC_COUNT_DELTA: '0'
   ICOUNT_ENFORCE_GATE: 'true'
 
@@ -105,6 +111,7 @@ jobs:
   # ── Job 1: cross-platform bench compile, smoke, and fail-fast script selftests ─────────────
   bench-check:
     name: bench-check (${{ matrix.label }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.icount_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -218,7 +225,7 @@ jobs:
           - os: ubuntu-24.04-arm
             label: ubuntu-aarch64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -275,8 +282,16 @@ jobs:
       - name: Run Valgrind Callgrind + zero-noise allocation gate
         env:
           LABEL: ${{ matrix.label }}
+          EVENT_NAME: ${{ github.event_name }}
+          FILTER_INPUT: ${{ inputs.filter || '' }}
         run: |
           set -euo pipefail
+          case "$FILTER_INPUT" in
+            -* | *$'\n'* | *$'\r'*)
+              echo "::error::filter must be single-line and must not start with '-'"
+              exit 1
+              ;;
+          esac
           mkdir -p "$RUNNER_TEMP/icount"
           summary_md="$RUNNER_TEMP/icount/icount-summary.md"
           results_json="$RUNNER_TEMP/icount/icount-results.json"
@@ -285,9 +300,14 @@ jobs:
             --head-tree "$PWD"
             --work-dir "$RUNNER_TEMP/icount/work"
             --label "$LABEL"
+            --release-rev auto
+            --allowed-file "$PWD/ci/bench/allowed.toml"
             --json-out "$results_json"
             --csv-out "$results_csv"
           )
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$FILTER_INPUT" ]; then
+            args+=(--filter "$FILTER_INPUT")
+          fi
           if [ "$ICOUNT_MODE" = "self" ]; then
             args+=(--self)
           else
@@ -319,7 +339,7 @@ jobs:
   # ── Job 3: same-runner alternating ABBA Criterion comparison (dual-arch Linux) ──────────────
   ab:
     name: ab (${{ matrix.label }})
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.icount_only != 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -511,7 +531,7 @@ jobs:
   # ── Job 4: opt-in 5-platform Criterion matrix (workflow_dispatch with matrix=true) ─────────
   matrix-dispatch:
     name: matrix (${{ matrix.label }})
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.matrix == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.matrix == 'true' && inputs.icount_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -685,7 +705,7 @@ jobs:
   matrix-summary:
     name: matrix-summary
     needs: [matrix-dispatch]
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.matrix == 'true' }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.matrix == 'true' && inputs.icount_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

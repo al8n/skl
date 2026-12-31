@@ -1,0 +1,13 @@
+# Allowed instruction-count (Ir) regressions above the default icount gate limit.
+# A release empties this file.
+#
+# Each entry sets the Ir regression percentage limit for one benchmark row on one
+# processor (a runner label such as "ubuntu-x86_64", an arch such as "aarch64",
+# or "*" for all processors). Allocation count increases are never exempted here.
+#
+# Example:
+# [[allow]]
+# row = "get_hit"
+# processor = "ubuntu-x86_64"
+# percent = 2.5
+# reason = "One sentence explaining why this deliberate rise is accepted."

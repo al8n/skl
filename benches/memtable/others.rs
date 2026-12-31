@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 //! Other ordered maps in the Rust ecosystem, each used as its documentation recommends.
 //!
 //! What a map is lent, it copies on insert into the types named at each of them.

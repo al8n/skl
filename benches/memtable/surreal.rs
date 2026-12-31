@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 //! Ordered maps by the authors of SurrealDB, each used the fastest way that it documents.
 //!
 //! None of them keeps the bytes of a key that it is lent: an insert first copies the key and the

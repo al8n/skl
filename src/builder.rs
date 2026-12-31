@@ -334,6 +334,23 @@ impl<C> Builder<C> {
     self.options.zeroed()
   }
 
+  /// Sets the seed used to choose skip list node heights.
+  ///
+  /// See [`Options::with_seed`].
+  #[inline]
+  #[must_use]
+  pub const fn with_seed(mut self, seed: u64) -> Self {
+    self.options = self.options.with_seed(seed);
+    self
+  }
+
+  /// Returns the configured height seed, or `None` if a default seed will be generated.
+  #[inline]
+  #[must_use]
+  pub const fn seed(&self) -> Option<u64> {
+    self.options.seed()
+  }
+
   /// Allocates a heap-backed skip map of type `M` using these options and comparator.
   ///
   /// Works for [`SkipMap`](crate::SkipMap),

@@ -324,7 +324,7 @@ fn a_trailer_and_value_change_together() {
 
   let rounds = times(1000, 5);
   let list: List<_, Shared, false, Until> =
-    List::new_in(super::arena::<Shared>(1 << 20), Ascend).unwrap();
+    List::new_in(super::arena::<Shared>(1 << 20), Ascend, 0).unwrap();
   let put = |i: usize, until, bytes: Option<&[u8]>, existing| {
     let key = (i as u64).to_le_bytes();
     // SAFETY: Every thread reserves bytes in this list's arena.

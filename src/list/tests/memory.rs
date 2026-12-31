@@ -70,8 +70,8 @@ fn empty<M: Memory>() {
   let arena = arena::<M>(4096);
   // Two lists in one arena, behind something else.
   arena.alloc_uninit(3).unwrap().commit();
-  let first: List<_, M, false> = List::new_in(arena.clone(), Ascend).unwrap();
-  let second: List<_, M, true> = List::new_in(arena.clone(), Ascend).unwrap();
+  let first: List<_, M, false> = List::new_in(arena.clone(), Ascend, 0).unwrap();
+  let second: List<_, M, true> = List::new_in(arena.clone(), Ascend, 0).unwrap();
   assert!(first.start as usize + BLOCK <= second.start as usize);
   assert_eq!(
     (first.base.addr().get() + first.start as usize) % BLOCK_ALIGN,
@@ -105,6 +105,6 @@ fn a_new_list_is_empty() {
 
 #[test]
 fn an_arena_can_be_too_small() {
-  let list: Result<List<_, Shared, true>, _> = List::new_in(arena::<Shared>(500), Ascend);
+  let list: Result<List<_, Shared, true>, _> = List::new_in(arena::<Shared>(500), Ascend, 0);
   assert!(list.is_err());
 }

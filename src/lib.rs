@@ -67,48 +67,19 @@ pub(crate) const fn splitmix64(mut x: u64) -> u64 {
 
 #[cfg(feature = "std")]
 #[inline]
-fn next_random_u32() -> u32 {
-  use core::{
-    cell::Cell,
-    sync::atomic::{AtomicU64, Ordering},
-  };
-
-  // Monotonic per-thread seed avoids OS syscalls and pointer-to-integer casts
-  // while assigning each thread an independent xorshift64* stream.
-  static SEED_SEQ: AtomicU64 = AtomicU64::new(1);
-
-  std::thread_local! {
-    static STATE: Cell<u64> = Cell::new({
-      let seq = SEED_SEQ.fetch_add(1, Ordering::Relaxed);
-      let mixed = splitmix64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-      if mixed == 0 {
-        0x9e37_79b9_7f4a_7c15
-      } else {
-        mixed
-      }
-    });
-  }
-
-  STATE.with(|cell| {
-    let mut x = cell.get();
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    cell.set(x);
-    (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32
-  })
+pub(crate) fn default_seed() -> u64 {
+  use core::hash::BuildHasher;
+  std::collections::hash_map::RandomState::new().hash_one(0u64)
 }
 
 #[cfg(not(feature = "std"))]
 #[inline]
-fn next_random_u32() -> u32 {
+pub(crate) fn default_seed() -> u64 {
   use core::sync::atomic::{AtomicU64, Ordering};
 
-  // Wait-free Weyl counter fed through SplitMix64 for allocation-free no_std height sampling.
-  static STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+  static SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
-  let s = STATE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-  (splitmix64(s) >> 32) as u32
+  splitmix64(SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed))
 }
 
 #[cfg(all(test, skl_msan_neg))]

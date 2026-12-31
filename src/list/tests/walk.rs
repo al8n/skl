@@ -368,7 +368,7 @@ fn a_walk_from_an_entry_respects_its_far_edge_and_time() {
 
   // A walk started from an entry keeps its explicit observation time `now` (as in `valid_at`).
   let list: List<Ascend, Shared, false, Until> =
-    List::new_in(arena::<Shared>(4096), Ascend).unwrap();
+    List::new_in(arena::<Shared>(4096), Ascend, 0).unwrap();
   for (key, until) in [
     (&b"aaab000a"[..], 10_u64),
     (&b"aaab000b"[..], 5),

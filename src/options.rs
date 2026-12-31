@@ -46,6 +46,7 @@ pub struct Options {
   lock_meta: bool,
   magic_version: u16,
   zeroed: bool,
+  seed: Option<u64>,
 }
 
 impl Options {
@@ -62,6 +63,7 @@ impl Options {
   /// - `lock_meta`: `false`
   /// - `magic_version`: `0`
   /// - `zeroed`: `false`
+  /// - `seed`: `None`
   ///
   /// # Example
   ///
@@ -76,6 +78,7 @@ impl Options {
   /// assert!(!opts.lock_meta());
   /// assert_eq!(opts.magic_version(), 0);
   /// assert!(!opts.zeroed());
+  /// assert_eq!(opts.seed(), None);
   /// ```
   #[inline]
   #[must_use]
@@ -88,6 +91,7 @@ impl Options {
       lock_meta: false,
       magic_version: 0,
       zeroed: false,
+      seed: None,
     }
   }
 
@@ -289,6 +293,43 @@ impl Options {
     self.zeroed
   }
 
+  /// Sets the seed used to choose skip list node heights.
+  ///
+  /// With a fixed seed, identical single-threaded inserts produce the same heights and arena
+  /// layout, which enables deterministic simulation and reproducible tests.
+  ///
+  /// When left unset (`None`), builds with `std` draw a fresh seed from a new
+  /// `std::collections::hash_map::RandomState`. Builds without `std` fall back to a process-wide
+  /// counter, so a `no_std` map should be given a seed with this method.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// use skl::Options;
+  ///
+  /// let opts = Options::new(64 * 1024).with_seed(42);
+  /// assert_eq!(opts.seed(), Some(42));
+  /// ```
+  #[inline]
+  #[must_use]
+  pub const fn with_seed(mut self, seed: u64) -> Self {
+    self.seed = Some(seed);
+    self
+  }
+
+  /// Returns the configured height seed, or `None` if a default seed will be generated.
+  #[inline]
+  #[must_use]
+  pub const fn seed(&self) -> Option<u64> {
+    self.seed
+  }
+
+  /// Resolves the configured seed or generates a default seed for a new list.
+  #[inline]
+  pub(crate) fn resolve_seed(&self) -> u64 {
+    self.seed.unwrap_or_else(crate::default_seed)
+  }
+
   /// Validates these options and builds the corresponding [`ArenaOptions`].
   pub(crate) fn to_arena_options(self) -> Result<ArenaOptions, Error> {
     // Guard against zero or exhausted capacity before reaching `rarena`, which panics on a
@@ -344,6 +385,7 @@ mod tests {
     assert!(!opts.lock_meta());
     assert_eq!(opts.magic_version(), 0);
     assert!(!opts.zeroed());
+    assert_eq!(opts.seed(), None);
 
     let custom = opts
       .with_capacity(16_384)
@@ -352,7 +394,8 @@ mod tests {
       .with_freelist(Freelist::Pessimistic)
       .with_lock_meta(true)
       .with_magic_version(99)
-      .with_zeroed(true);
+      .with_zeroed(true)
+      .with_seed(12345);
 
     assert_eq!(custom.capacity(), 16_384);
     assert_eq!(custom.maximum_alignment(), 4096);
@@ -361,6 +404,7 @@ mod tests {
     assert!(custom.lock_meta());
     assert_eq!(custom.magic_version(), 99);
     assert!(custom.zeroed());
+    assert_eq!(custom.seed(), Some(12345));
     assert_ne!(opts, custom);
     let copy = custom;
     assert_eq!(custom, copy);

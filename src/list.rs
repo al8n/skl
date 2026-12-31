@@ -37,7 +37,7 @@ pub(crate) use order::{Key, Policy, Probe};
 pub(crate) use search::Stand;
 pub use trailer::Trailer;
 pub(crate) use walk::{Edge, Walk};
-pub(crate) use write::{random_height, Existing, Fill, Put, PutError, Source, Write};
+pub(crate) use write::{Existing, Fill, Put, PutError, Source, Write};
 
 use memory::{Header, Word, BLOCK, BLOCK_ALIGN, HEAD, TAIL};
 use node::{key_at, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION};
@@ -52,6 +52,7 @@ pub(crate) struct List<O, M: Memory, const VERSIONS: bool, T: Trailer = ()> {
   base: NonNull<u8>,
   /// Where the first block of the list begins.
   start: u32,
+  seed: u64,
   order: O,
   // All handles must agree on the size of a trailer, even across subtype coercions.
   trailer: PhantomData<fn(T) -> T>,
@@ -76,6 +77,7 @@ impl<O: Clone, M: Memory, const VERSIONS: bool, T: Trailer> Clone for List<O, M,
       arena: self.arena.clone(),
       base: self.base,
       start: self.start,
+      seed: self.seed,
       order: self.order.clone(),
       trailer: PhantomData,
     }
@@ -84,7 +86,7 @@ impl<O: Clone, M: Memory, const VERSIONS: bool, T: Trailer> Clone for List<O, M,
 
 impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
   /// Makes an empty list in `arena`.
-  pub(crate) fn new_in(arena: M::Arena, order: O) -> Result<Self, ArenaError> {
+  pub(crate) fn new_in(arena: M::Arena, order: O, seed: u64) -> Result<Self, ArenaError> {
     let mut block = arena.alloc_uninit_aligned(BLOCK as u32, BLOCK_ALIGN as u32)?;
     let start = block.offset();
     block
@@ -97,6 +99,7 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
       arena,
       base,
       start,
+      seed,
       order,
       trailer: PhantomData,
     };
@@ -124,6 +127,19 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
   #[inline]
   pub(crate) const fn order(&self) -> &O {
     &self.order
+  }
+
+  /// The height of the next entry: each one half as often as the one below it.
+  ///
+  /// It follows from the seed and from how much memory is taken. So the same inserts give the same
+  /// list, and nobody who does not know the seed can say how high an entry will be.
+  #[inline]
+  pub(crate) fn height(&self) -> usize {
+    let taken = self.arena().allocated() as u64;
+    (crate::splitmix64(self.seed ^ taken.wrapping_mul(0x9e37_79b9_7f4a_7c15)).trailing_zeros()
+      as usize
+      + 1)
+      .min(MAX_HEIGHT)
   }
 
   /// Returns the number of entries, the removed ones too.

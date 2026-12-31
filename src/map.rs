@@ -50,7 +50,7 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
 {
   /// The single entry point that constructs any map over an arena, checking that byte-ordered
   /// comparators are only paired with ordered key encodings.
-  fn new_in(arena: M::Arena, comparator: C) -> Result<Self, Error>
+  fn new_in(arena: M::Arena, comparator: C, seed: u64) -> Result<Self, Error>
   where
     K: Stored,
     V: Stored,
@@ -62,7 +62,7 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
         "Ascend and Descend compare encoded bytes; use By(Natural) or a comparator of your own for keys whose encoding is not ordered",
       );
     }
-    let list = List::new_in(arena, Adapter::new(comparator)).map_err(|err| match err {
+    let list = List::new_in(arena, Adapter::new(comparator), seed).map_err(|err| match err {
       ArenaError::InsufficientSpace { .. } => Error::ArenaTooSmall,
       other => Error::Arena(other),
     })?;
@@ -89,8 +89,9 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
     V: Stored,
     C: KeyOrder<K>,
   {
+    let seed = options.resolve_seed();
     let arena = options.alloc_arena::<M::Arena>()?;
-    Self::new_in(arena, comparator)
+    Self::new_in(arena, comparator, seed)
   }
 
   /// Maximum bytes an entry of `key_len` and `value_len` can take, assuming the tallest tower
@@ -118,6 +119,11 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
   #[inline]
   pub(crate) fn remaining(&self) -> usize {
     self.list.arena().remaining()
+  }
+
+  #[cfg(test)]
+  pub(crate) fn next_height(&self) -> usize {
+    self.list.height()
   }
 
   #[inline(always)]
@@ -191,14 +197,7 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
     V: Stored,
     C: KeyOrder<K>,
   {
-    self.put_value_at_height(
-      list::random_height(),
-      snapshot,
-      key,
-      value,
-      trailer,
-      existing,
-    )
+    self.put_value_at_height(self.list.height(), snapshot, key, value, trailer, existing)
   }
 
   #[inline]
@@ -266,7 +265,7 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
   {
     keyway::with_bytes::<K, _>(&key, |key_bytes| -> Result<_, Error> {
       K::decode(key_bytes)?;
-      let height = list::random_height();
+      let height = self.list.height();
       let source = checked_write::<V, _>(size, write);
       let put = self
         .list
@@ -388,7 +387,7 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory> RawMap<K, V, C, T, M, true>
     keyway::with_bytes::<K, _>(&key, |key_bytes| -> Result<_, Error> {
       K::decode(key_bytes)?;
       loop {
-        let height = list::random_height();
+        let height = self.list.height();
         match self
           .list
           .put(
@@ -433,7 +432,7 @@ impl<K: ?Sized, V: ?Sized, C, M: Memory> RawMap<K, V, C, (), M, true> {
   {
     keyway::with_bytes::<K, _>(&key, |key_bytes| -> Result<_, Error> {
       K::decode(key_bytes)?;
-      let height = list::random_height();
+      let height = self.list.height();
       let put = self
         .list
         .put(
@@ -912,6 +911,12 @@ macro_rules! define_unversioned_map {
         C: crate::KeyOrder<K>,
       {
         self.0.check()
+      }
+
+      #[cfg(test)]
+      #[allow(dead_code)]
+      pub(crate) fn next_height(&self) -> usize {
+        self.0.next_height()
       }
 
       #[cfg(test)]

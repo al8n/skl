@@ -249,6 +249,12 @@ macro_rules! define_versioned_map {
 
       #[cfg(test)]
       #[allow(dead_code)]
+      pub(crate) fn next_height(&self) -> usize {
+        self.0.next_height()
+      }
+
+      #[cfg(test)]
+      #[allow(dead_code)]
       pub(crate) fn insert_at_height(
         &self,
         version: u64,

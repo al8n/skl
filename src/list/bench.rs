@@ -4,7 +4,7 @@ use core::{num::NonZeroU32, ops::Bound};
 
 use rarena_allocator::offset::{Allocator, Freelist, Options};
 
-use super::{random_height, Ascend, Edge, Existing, Key, List, Shared, Walk};
+use super::{Ascend, Edge, Existing, Key, List, Shared, Walk, MAX_HEIGHT};
 
 /// A list in the order of the bytes.
 pub struct Bytes<const VERSIONS: bool>(List<Ascend, Shared, VERSIONS>);
@@ -12,19 +12,24 @@ pub struct Bytes<const VERSIONS: bool>(List<Ascend, Shared, VERSIONS>);
 impl<const VERSIONS: bool> Bytes<VERSIONS> {
   /// Makes an empty list with an arena of its own.
   pub fn new(capacity: u32) -> Self {
+    Self::with_seed(capacity, crate::default_seed())
+  }
+
+  /// Makes an empty list with an arena of its own and an explicit height seed.
+  pub fn with_seed(capacity: u32, seed: u64) -> Self {
     let arena = Options::new()
       .with_capacity(capacity)
       .with_maximum_alignment(128)
       .with_freelist(Freelist::None)
       .alloc()
       .unwrap();
-    Self(List::new_in(arena, Ascend).unwrap())
+    Self(List::new_in(arena, Ascend, seed).unwrap())
   }
 
   /// Inserts one entry.
   #[inline]
   pub fn insert(&self, version: u64, key: &[u8], value: &[u8]) {
-    let height = random_height();
+    let height = self.0.height();
     let replace = Existing::Replace;
     let space = &mut self.0.arena();
     // SAFETY: This is the arena of the list.
@@ -49,8 +54,14 @@ impl<const VERSIONS: bool> Bytes<VERSIONS> {
   ) {
     let chunk = NonZeroU32::new(65_536).unwrap();
     let mut space = self.0.arena().sub_bump(chunk).unwrap();
-    for (key, value) in entries {
-      let (height, value) = (random_height(), Some(value.as_slice()));
+    let base = self.0.arena().allocated() as u64;
+    for (i, (key, value)) in entries.enumerate() {
+      let taken = base.wrapping_add(i as u64);
+      let height = (crate::splitmix64(self.0.seed ^ taken.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .trailing_zeros() as usize
+        + 1)
+        .min(MAX_HEIGHT);
+      let value = Some(value.as_slice());
       let replace = Existing::Replace;
       // SAFETY: This is a chunk of the arena of the list.
       let put = unsafe {

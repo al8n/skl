@@ -841,4 +841,181 @@ mod concurrent {
     assert_eq!(all, expected);
     map.check().unwrap();
   }
+
+  #[test]
+  fn same_seed_gives_same_remaining_and_heights() {
+    use crate::{unsync, Builder, Options};
+
+    const N: usize = if cfg!(miri) { 64 } else { 10_000 };
+    const CAP: u32 = if cfg!(miri) { 32 << 10 } else { 2 << 20 };
+    const SEED: u64 = 0x0123_4567_89ab_cdef;
+
+    let run_sync = || -> (usize, Vec<usize>, Vec<usize>) {
+      let map: SkipMap<[u8], [u8]> = Builder::from(Options::new(CAP).with_seed(SEED))
+        .alloc()
+        .unwrap();
+      let mut heights = Vec::with_capacity(N);
+      let mut used = Vec::with_capacity(N);
+      for i in 0..N {
+        let k = (i as u64).to_be_bytes();
+        let v = (i as u64).to_le_bytes();
+        let h = map.next_height();
+        let before = map.remaining();
+        map.insert(&k, &v).unwrap();
+        let delta = before - map.remaining();
+        heights.push(h);
+        used.push(delta);
+      }
+      // Every entry's arena delta reflects its actual allocated tower height (`+8` bytes per level).
+      let base_delta = used
+        .iter()
+        .zip(heights.iter())
+        .find_map(|(&d, &h)| (h == 1).then_some(d))
+        .unwrap();
+      for (&d, &h) in used.iter().zip(heights.iter()) {
+        assert_eq!(d, base_delta + 8 * (h - 1));
+      }
+      let rem = map.remaining();
+      map.check().unwrap();
+      (rem, heights, used)
+    };
+
+    let (rem1, h1, u1) = run_sync();
+    let (rem2, h2, u2) = run_sync();
+    assert_eq!(rem1, rem2);
+    assert_eq!(h1, h2);
+    assert_eq!(u1, u2);
+
+    let (t1, t2) = thread::scope(|s| {
+      let a = s.spawn(run_sync);
+      let b = s.spawn(run_sync);
+      (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(t1, (rem1, h1.clone(), u1.clone()));
+    assert_eq!(t2, (rem1, h1.clone(), u1.clone()));
+
+    let unsync_map: unsync::SkipMap<[u8], [u8]> =
+      Builder::new(CAP).with_seed(SEED).alloc().unwrap();
+    let mut uh = Vec::with_capacity(N);
+    for i in 0..N {
+      let k = (i as u64).to_be_bytes();
+      let v = (i as u64).to_le_bytes();
+      uh.push(unsync_map.next_height());
+      unsync_map.insert(&k, &v).unwrap();
+    }
+    assert_eq!(unsync_map.remaining(), rem1);
+    assert_eq!(uh, h1);
+    unsync_map.check().unwrap();
+  }
+
+  #[test]
+  fn maps_without_seed_differ() {
+    const N: usize = if cfg!(miri) { 48 } else { 128 };
+    const CAP: u32 = 1 << 16;
+
+    let fill = || -> Vec<usize> {
+      let map = SkipMap::<[u8], [u8]>::new(CAP).unwrap();
+      let mut heights = Vec::with_capacity(N);
+      for i in 0..N {
+        let k = (i as u64).to_be_bytes();
+        heights.push(map.next_height());
+        map.insert(&k, &k).unwrap();
+      }
+      heights
+    };
+
+    let h1 = fill();
+    let h2 = fill();
+    assert_eq!(h1.len(), N);
+    assert_eq!(h2.len(), N);
+    assert_ne!(h1, h2);
+  }
+
+  #[cfg(not(miri))]
+  #[test]
+  fn million_heights_distribution() {
+    use crate::{list::MAX_HEIGHT, unsync, Builder};
+
+    const BATCHES: usize = 10;
+    const PER_BATCH: usize = 100_000;
+    const TOTAL: usize = BATCHES * PER_BATCH;
+
+    let mut fixed_counts = [0usize; MAX_HEIGHT + 1];
+    for batch in 0..BATCHES {
+      let map: unsync::SkipMap<[u8], [u8]> = Builder::new(16 << 20)
+        .with_seed(0x9e37_79b9_7f4a_7c15u64.wrapping_mul((batch + 1) as u64))
+        .alloc()
+        .unwrap();
+      for i in (0..PER_BATCH as u64).rev() {
+        let k = [
+          (i >> 24) as u8,
+          (i >> 16) as u8,
+          (i >> 8) as u8,
+          i as u8,
+          0xaa,
+          0xbb,
+          0xcc,
+          0xdd,
+          0x11,
+          0x22,
+          0x33,
+          0x44,
+          0x55,
+          0x66,
+          0x77,
+          0x88,
+        ];
+        let v = i.to_le_bytes();
+        let h = map.next_height();
+        map.insert(&k, &v).unwrap();
+        fixed_counts[h] += 1;
+      }
+    }
+    assert_eq!(fixed_counts.iter().sum::<usize>(), TOTAL);
+    assert_eq!(fixed_counts[0], 0);
+    assert!(
+      fixed_counts[1].abs_diff(TOTAL / 2) <= TOTAL / 200,
+      "fixed-length height 1 out of 1% bound: {fixed_counts:?}"
+    );
+    assert!(
+      fixed_counts[2].abs_diff(TOTAL / 4) <= TOTAL / 400,
+      "fixed-length height 2 out of 1% bound: {fixed_counts:?}"
+    );
+
+    let mut rand_counts = [0usize; MAX_HEIGHT + 1];
+    let mut key_buf = [0u8; 52];
+    let mut val_buf = [0u8; 16];
+    for batch in 0..BATCHES {
+      let map: unsync::SkipMap<[u8], [u8]> = Builder::new(24 << 20)
+        .with_seed(0xbf58_476d_1ce4_e5b9u64.wrapping_mul((batch + 1) as u64))
+        .alloc()
+        .unwrap();
+      let mut state = 0x243f_6a88_85a3_08d3u64.wrapping_add(batch as u64);
+      for i in (0..PER_BATCH as u64).rev() {
+        state = crate::splitmix64(state.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        let extra_k = (state as usize) % 49;
+        let v_len = ((state >> 16) as usize) % 17;
+        key_buf[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        for (j, byte) in key_buf[4..4 + extra_k].iter_mut().enumerate() {
+          *byte = (state.wrapping_shr(((j % 8) * 8) as u32)) as u8;
+        }
+        val_buf[..v_len].fill((state >> 32) as u8);
+        let h = map.next_height();
+        map
+          .insert(&key_buf[..4 + extra_k], &val_buf[..v_len])
+          .unwrap();
+        rand_counts[h] += 1;
+      }
+    }
+    assert_eq!(rand_counts.iter().sum::<usize>(), TOTAL);
+    assert_eq!(rand_counts[0], 0);
+    assert!(
+      rand_counts[1].abs_diff(TOTAL / 2) <= TOTAL / 200,
+      "random-length height 1 out of 1% bound: {rand_counts:?}"
+    );
+    assert!(
+      rand_counts[2].abs_diff(TOTAL / 4) <= TOTAL / 400,
+      "random-length height 2 out of 1% bound: {rand_counts:?}"
+    );
+  }
 }

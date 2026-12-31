@@ -553,8 +553,10 @@ mod driver {
     (entries * 128 + (1 << 20)).try_into().unwrap()
   }
 
+  const ICOUNT_SEED: u64 = 0x51a7_2026_c0de_0001;
+
   fn list_populate<const VERSIONS: bool>(data: &ListData) -> Bytes<VERSIONS> {
-    let map = Bytes::new(list_capacity(data.keys.len()));
+    let map = Bytes::with_seed(list_capacity(data.keys.len()), ICOUNT_SEED);
     for key in &data.keys {
       map.insert(1, key, &list_value(key));
     }
@@ -562,7 +564,7 @@ mod driver {
   }
 
   fn list_insert<const VERSIONS: bool>(data: &ListData, work: ListWork) -> u64 {
-    let map = Bytes::<VERSIONS>::new(list_capacity(data.keys.len()));
+    let map = Bytes::<VERSIONS>::with_seed(list_capacity(data.keys.len()), ICOUNT_SEED);
     let keys = match work {
       ListWork::InsertRandom | ListWork::InsertChunkedRandom => &data.keys,
       ListWork::InsertOrdered | ListWork::InsertChunkedOrdered => &data.sorted,

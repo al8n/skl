@@ -182,7 +182,7 @@ fn range<O: Order, M: Memory, const V: bool, const ALL: bool>(
 
 fn groups<O: Order, M: Memory, const V: bool>(order: O) {
   use Bound::{Excluded, Included, Unbounded};
-  let list: List<_, M, V, Until> = List::new_in(arena::<M>(8192), Grouped(order, ById)).unwrap();
+  let list: List<_, M, V, Until> = List::new_in(arena::<M>(8192), Grouped(order, ById), 0).unwrap();
   let mut model = BTreeMap::new();
   // At 4 the backward walk must cross a002@9 to reach a001@2. The removal and the expired
   // version each hide another live key, unless the lower bound excludes the first member.
@@ -284,7 +284,7 @@ fn equivalent_keys_follow_the_range() {
 
 #[test]
 fn expiry_hides_older_versions() {
-  let list: List<_, Local, true, Until> = List::new_in(arena::<Local>(4096), Ascend).unwrap();
+  let list: List<_, Local, true, Until> = List::new_in(arena::<Local>(4096), Ascend, 0).unwrap();
   for (key, v, until) in [(b"a", 1, 10), (b"a", 2, 4), (b"b", 1, 9), (b"c", 1, 8)] {
     put(&list, key, v, until, Some(key), Existing::Replace);
   }
@@ -323,7 +323,7 @@ fn expiry_hides_older_versions() {
 
 #[test]
 fn one_word_keeps_a_snapshot_and_accounts_for_every_trailer() {
-  let list: List<_, Shared, false, Until> = List::new_in(arena::<Shared>(4096), Ascend).unwrap();
+  let list: List<_, Shared, false, Until> = List::new_in(arena::<Shared>(4096), Ascend, 0).unwrap();
   let old = Some(&b"old"[..]);
   let probe = Key::new(b"k", list.order());
   put(&list, b"k", 0, 3, old, Existing::Replace);
@@ -353,7 +353,7 @@ fn one_word_keeps_a_snapshot_and_accounts_for_every_trailer() {
 #[test]
 fn a_losing_insert_keeps_the_whole_payload() {
   for removing in [true, false] {
-    let list: List<_, Local, false, Until> = List::new_in(arena::<Local>(4096), Ascend).unwrap();
+    let list: List<_, Local, false, Until> = List::new_in(arena::<Local>(4096), Ascend, 0).unwrap();
     let other = list.clone();
     at(Moment::Placed, move || {
       put(&other, b"k", 0, 3, Some(b"first"), Existing::Replace);
@@ -379,7 +379,8 @@ fn a_losing_insert_keeps_the_whole_payload() {
 #[test]
 fn a_conditional_insert_rechecks_the_winning_word() {
   for (until, value) in [(9, Some(&b"live"[..])), (1, Some(&b"old"[..])), (7, None)] {
-    let list: List<_, Shared, false, Until> = List::new_in(arena::<Shared>(4096), Ascend).unwrap();
+    let list: List<_, Shared, false, Until> =
+      List::new_in(arena::<Shared>(4096), Ascend, 0).unwrap();
     put(&list, b"k", 0, 2, Some(b"expired"), Existing::Replace);
     let other = list.clone();
     at(Moment::Found, move || {
@@ -408,7 +409,7 @@ fn a_conditional_insert_rechecks_the_winning_word() {
 
 #[test]
 fn a_bad_size_or_encoder_cannot_publish() {
-  let list: List<_, Local, false, Until> = List::new_in(arena::<Local>(4096), Ascend).unwrap();
+  let list: List<_, Local, false, Until> = List::new_in(arena::<Local>(4096), Ascend, 0).unwrap();
   put(&list, b"k", 0, 8, Some(b"kept"), Existing::Replace);
   let before = list.arena().remaining();
   for key in [&b"k"[..], b"new"] {
@@ -443,7 +444,7 @@ fn a_bad_size_or_encoder_cannot_publish() {
 
 #[test]
 fn a_removal_needs_only_its_trailer() {
-  let list: List<_, Shared, false, Until> = List::new_in(arena::<Shared>(4096), Ascend).unwrap();
+  let list: List<_, Shared, false, Until> = List::new_in(arena::<Shared>(4096), Ascend, 0).unwrap();
   put(&list, b"k", 0, 8, Some(b"old"), Existing::Replace);
   let arena = list.arena();
   let remaining = arena.remaining() as u32;
@@ -497,7 +498,7 @@ fn a_removal_needs_only_its_trailer() {
 
 #[test]
 fn check_rejects_short_or_misplaced_trailers() {
-  let list: List<_, Local, false, Until> = List::new_in(arena::<Local>(4096), Ascend).unwrap();
+  let list: List<_, Local, false, Until> = List::new_in(arena::<Local>(4096), Ascend, 0).unwrap();
   put(&list, b"k", 0, 8, Some(b"v"), Existing::Replace);
   let entry = list.get(&Key::new(b"k", list.order()), 0).unwrap();
   let short = list.arena().allocated() as u32 - 7;

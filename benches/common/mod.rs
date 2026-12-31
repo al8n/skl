@@ -9,7 +9,7 @@ use std::{
   thread,
 };
 
-use skl::{versioned::SkipMap as VersionedSkipMap, SkipMap};
+use skl::{versioned::SkipMap as VersionedSkipMap, Builder, SkipMap};
 
 pub const KEY_LEN: usize = 16;
 pub const VAL_LEN: usize = 16;
@@ -193,7 +193,10 @@ pub const fn arena_capacity_for(count: usize) -> u32 {
 }
 
 pub fn build_skl_fixture(data: &WorkloadData) -> SkipMap {
-  let map = SkipMap::new(arena_capacity_for(data.rand_keys.len())).expect("allocate SkipMap");
+  let map: SkipMap = Builder::new(arena_capacity_for(data.rand_keys.len()))
+    .with_seed(SEED_DEFAULT)
+    .alloc()
+    .expect("allocate SkipMap");
   for (k, v) in data.rand_keys.iter().zip(data.values.iter()) {
     map
       .insert(k.as_slice(), v.as_slice())
@@ -203,7 +206,9 @@ pub fn build_skl_fixture(data: &WorkloadData) -> SkipMap {
 }
 
 pub fn build_mvcc_fixture(data: &WorkloadData) -> VersionedSkipMap {
-  let map = VersionedSkipMap::new(arena_capacity_for(data.rand_keys.len()))
+  let map: VersionedSkipMap = Builder::new(arena_capacity_for(data.rand_keys.len()))
+    .with_seed(SEED_DEFAULT)
+    .alloc()
     .expect("allocate versioned SkipMap");
   for (k, v) in data.rand_keys.iter().zip(data.values.iter()) {
     map
@@ -214,7 +219,10 @@ pub fn build_mvcc_fixture(data: &WorkloadData) -> VersionedSkipMap {
 }
 
 pub fn run_skl_insert(keys: &[[u8; KEY_LEN]], values: &[[u8; VAL_LEN]]) -> u64 {
-  let map: SkipMap = SkipMap::new(arena_capacity_for(keys.len())).expect("allocate SkipMap");
+  let map: SkipMap = Builder::new(arena_capacity_for(keys.len()))
+    .with_seed(SEED_DEFAULT)
+    .alloc()
+    .expect("allocate SkipMap");
   for (k, v) in keys.iter().zip(values.iter()) {
     map
       .insert(k.as_slice(), v.as_slice())
@@ -232,8 +240,10 @@ pub fn run_skl_insert(keys: &[[u8; KEY_LEN]], values: &[[u8; VAL_LEN]]) -> u64 {
 
 pub fn run_skl_mvcc_insert(keys: &[[u8; KEY_LEN]], versions_per_key: u64) -> u64 {
   let total_entries = keys.len() * (versions_per_key as usize);
-  let map: VersionedSkipMap =
-    VersionedSkipMap::new(arena_capacity_for(total_entries)).expect("allocate versioned SkipMap");
+  let map: VersionedSkipMap = Builder::new(arena_capacity_for(total_entries))
+    .with_seed(SEED_DEFAULT)
+    .alloc()
+    .expect("allocate versioned SkipMap");
   for ver in 1..=versions_per_key {
     for (idx, k) in keys.iter().enumerate() {
       let val = value_for(idx as u64, ver);

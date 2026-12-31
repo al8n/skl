@@ -47,7 +47,7 @@ fn arena<M: Memory>(capacity: u32) -> M::Arena {
 }
 
 fn list<O, M: Memory, const VERSIONS: bool>(capacity: u32, order: O) -> List<O, M, VERSIONS> {
-  List::new_in(arena::<M>(capacity), order).unwrap()
+  List::new_in(arena::<M>(capacity), order, 0).unwrap()
 }
 
 /// A moment in an insert at which it matters what others do.

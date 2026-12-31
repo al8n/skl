@@ -160,7 +160,7 @@ const TOP: u32 = 0x00ff_ffff;
 
 impl Code {
   /// The code of the end of a list. No other is smaller.
-  pub(super) const END: Self = Self(0);
+  pub(crate) const END: Self = Self(0);
   /// The code between keys that differ in no column that counts. They can still differ: one can
   /// have more zeros at its end, or more columns than a code can count.
   pub(super) const SAME: Self = Self(MOST << 24);

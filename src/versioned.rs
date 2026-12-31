@@ -57,8 +57,8 @@ macro_rules! define_versioned_map {
       /// [`with_comparator`](Self::with_comparator) instead:
       ///
       /// ```compile_fail
-      /// use keyway::{Invalid, Out, Stored};
-      #[doc = concat!("use ", $path, ";")]
+      /// use skl::{Invalid, Out, Stored};
+      #[doc = concat!(" use ", $path, ";")]
       ///
       /// struct LeU64;
       ///

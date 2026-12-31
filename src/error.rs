@@ -1,10 +1,8 @@
-use super::Height;
+#![deny(unsafe_code)]
+
 pub use rarena_allocator::offset::Error as ArenaError;
 
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-use crate::types::internal::Flags;
-
-/// Error type for the `SkipMap`s.
+/// Error type for skip map operations.
 #[derive(Debug)]
 pub enum Error {
   /// The map has no room for the entry.
@@ -20,7 +18,7 @@ pub enum Error {
   /// A key or value could not be encoded or did not decode as its type.
   Invalid(keyway::Invalid),
 
-  /// Indicates that the arena is full
+  /// An underlying arena allocator error.
   Arena(ArenaError),
 
   /// Indicates that the value is too large to be stored in the `SkipMap`.
@@ -47,19 +45,10 @@ pub enum Error {
     maximum_size: u64,
   },
 
-  /// Indicates that the height of the `SkipMap` is too large.
-  InvalidHeight {
-    /// The height of the `SkipMap`.
-    height: Height,
-
-    /// The max height of the `SkipMap`.
-    max_height: Height,
-  },
-
-  /// Arena too small
+  /// Arena capacity is too small to initialize a map.
   ArenaTooSmall,
 
-  /// I/O error
+  /// I/O error.
   #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
   #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
   IO(std::io::Error),
@@ -87,16 +76,6 @@ impl core::fmt::Display for Error {
         "entry size {size} larger than the maximum size {maximum_size}",
       ),
       Self::ArenaTooSmall => write!(f, "ARENA capacity is too small"),
-      Self::InvalidHeight { height, max_height } => {
-        if height.to_u8() == 0 {
-          write!(f, "height must be greater than 0")
-        } else {
-          write!(
-            f,
-            "height {height} is larger than the max height {max_height}"
-          )
-        }
-      }
       #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
       Self::IO(e) => write!(f, "{e}"),
     }
@@ -126,15 +105,10 @@ impl From<rarena_allocator::offset::LayoutError> for Error {
 }
 
 impl Error {
-  /// Returns a read only error.
+  /// Returns a read-only error.
   #[inline]
   pub const fn read_only() -> Self {
     Self::Arena(ArenaError::ReadOnly)
-  }
-
-  #[inline]
-  pub(crate) const fn invalid_height(height: Height, max_height: Height) -> Self {
-    Self::InvalidHeight { height, max_height }
   }
 
   #[inline]
@@ -167,66 +141,4 @@ impl From<std::io::Error> for Error {
   fn from(e: std::io::Error) -> Self {
     Self::IO(e)
   }
-}
-
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-pub(super) fn invalid_data<E: std::error::Error + Send + Sync + 'static>(e: E) -> std::io::Error {
-  std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-}
-
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-pub(super) fn bad_magic_version() -> std::io::Error {
-  std::io::Error::new(std::io::ErrorKind::InvalidData, "bad magic version")
-}
-
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-pub(super) fn bad_version() -> std::io::Error {
-  std::io::Error::new(std::io::ErrorKind::InvalidData, "bad version")
-}
-
-#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
-pub(super) fn flags_mismtach(create: Flags, open: Flags) -> std::io::Error {
-  #[derive(Debug)]
-  struct Mismatch {
-    /// The map was created with this flags.
-    create: Flags,
-    /// Trying to open the map with this flags.
-    open: Flags,
-  }
-
-  impl core::fmt::Display for Mismatch {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-      write!(
-        f,
-        "the wal was {}, cannot be {}",
-        self.create.display_created_err_msg(),
-        self.open.display_open_err_msg()
-      )
-    }
-  }
-
-  impl core::error::Error for Mismatch {}
-
-  #[allow(non_local_definitions)]
-  impl Flags {
-    #[inline]
-    const fn display_created_err_msg(&self) -> &'static str {
-      if self.contains(Flags::MULTIPLE_VERSION) {
-        "created with multiple versions support"
-      } else {
-        "created without multiple versions support"
-      }
-    }
-
-    #[inline]
-    const fn display_open_err_msg(&self) -> &'static str {
-      if self.contains(Flags::MULTIPLE_VERSION) {
-        "opened with multiple versions support"
-      } else {
-        "opened without multiple versions support"
-      }
-    }
-  }
-
-  std::io::Error::new(std::io::ErrorKind::InvalidData, Mismatch { create, open })
 }

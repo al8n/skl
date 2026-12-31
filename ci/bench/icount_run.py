@@ -439,6 +439,7 @@ def evaluate_results(
     label: str = "",
     arch: str = "",
     allowed: list[dict[str, Any]] | None = None,
+    missing_cases: list[str] | None = None,
 ) -> dict[str, Any]:
     """Compare base vs head metrics and apply regression or `--self` zero-drift gates."""
     rows: list[dict[str, Any]] = []
@@ -446,6 +447,7 @@ def evaluate_results(
     failures: list[str] = []
     applied_allows: list[dict[str, Any]] = []
     allow_list = allowed or []
+    missing_list = list(missing_cases or [])
 
     for case in cases:
         b_cg = cg_base[case]
@@ -535,6 +537,10 @@ def evaluate_results(
             }
         )
 
+    if not self_mode:
+        for case in missing_list:
+            failures.append(f"{case}: benchmark row disappeared (present on base, missing on head)")
+
     geomean_ir = math.exp(sum(math.log(r) for r in ir_ratios) / len(ir_ratios)) if ir_ratios else 1.0
     overall = "PASS" if not failures else ("FAIL" if enforce_gate else "WARN")
 
@@ -543,8 +549,10 @@ def evaluate_results(
         "passed": len(failures) == 0 or not enforce_gate,
         "failures": failures,
         "applied_allows": applied_allows,
+        "missing_cases": missing_list,
         "summary": {
             "cases": len(rows),
+            "missing_cases": len(missing_list),
             "geomean_ir_ratio": geomean_ir,
             "failed_cases": len(failures),
         },
@@ -606,7 +614,7 @@ def render_markdown(doc: dict[str, Any]) -> str:
     )
     if meta.get("only_base"):
         lines.append(
-            "- only base declared (not measured on head): "
+            "- disappeared rows (present on base, missing on head): "
             + ", ".join(f"`{c}`" for c in meta["only_base"])
         )
     release_doc = doc.get("release")
@@ -1363,6 +1371,7 @@ def run_icount(args: argparse.Namespace) -> int:
         if not common:
             die(f"base and head share no common icount cases ({base_cases} vs {head_cases})")
 
+        missing_base = list(only_base)
         if args.filter:
             try:
                 rx = re.compile(args.filter)
@@ -1370,7 +1379,8 @@ def run_icount(args: argparse.Namespace) -> int:
                 die(f"invalid `--filter` regex `{args.filter}`: {err}")
             common = [c for c in common if rx.search(c)]
             only_head = [c for c in only_head if rx.search(c)]
-            if not common and not only_head:
+            missing_base = [c for c in missing_base if rx.search(c)]
+            if not common and not only_head and not missing_base:
                 die(f"`--filter {args.filter}` matched zero icount cases")
 
         alloc_base = run_alloc_deterministic(base_bin, "base")
@@ -1435,6 +1445,7 @@ def run_icount(args: argparse.Namespace) -> int:
             label=args.label,
             arch=host_facts["arch"],
             allowed=allowed_entries,
+            missing_cases=missing_base,
         )
 
         release_doc: dict[str, Any] | None = None
@@ -1473,6 +1484,7 @@ def run_icount(args: argparse.Namespace) -> int:
                         label=args.label,
                         arch=host_facts["arch"],
                         allowed=allowed_entries,
+                        missing_cases=missing_base,
                     )
                     release_doc = {
                         "status": "compared",
@@ -1535,10 +1547,12 @@ def run_icount(args: argparse.Namespace) -> int:
                         else:
                             rel_cases = run_check_and_list(rel_bin, "release")
                             rel_common, rel_only_base, _ = partition_cases(rel_cases, head_cases)
+                            rel_missing = list(rel_only_base)
                             if args.filter:
                                 rx_rel = re.compile(args.filter)
                                 rel_common = [c for c in rel_common if rx_rel.search(c)]
-                            if not rel_common:
+                                rel_missing = [c for c in rel_missing if rx_rel.search(c)]
+                            if not rel_common and not rel_missing:
                                 reason = (
                                     f"last release `{release_tag}` ({rel_rev[:12]}) has none of "
                                     "the current icount rows; continuing"
@@ -1594,6 +1608,7 @@ def run_icount(args: argparse.Namespace) -> int:
                                     label=args.label,
                                     arch=host_facts["arch"],
                                     allowed=allowed_entries,
+                                    missing_cases=rel_missing,
                                 )
                                 release_doc = {
                                     "status": "compared",
@@ -2085,6 +2100,45 @@ def selftest() -> int:
             enforce_gate=True,
         )
         expect("A/B +1 alloc fails max_alloc_count_delta=0 gate", not res_ab_alloc_bad["passed"])
+
+        # Disappeared row (present on base, missing on head) fails the gate.
+        res_missing_fail = evaluate_results(
+            ["version_scan", "name_alloc"],
+            cg_a,
+            cg_a,
+            al_a,
+            al_a,
+            self_mode=False,
+            max_ir_regression_pct=1.0,
+            max_alloc_count_delta=0,
+            enforce_gate=True,
+            missing_cases=["removed_row"],
+        )
+        expect(
+            "disappeared row fails enforced gate",
+            not res_missing_fail["passed"]
+            and res_missing_fail["overall"] == "FAIL"
+            and res_missing_fail["missing_cases"] == ["removed_row"]
+            and any("removed_row" in item and "disappeared" in item for item in res_missing_fail["failures"]),
+            str(res_missing_fail),
+        )
+        res_missing_warn = evaluate_results(
+            ["version_scan", "name_alloc"],
+            cg_a,
+            cg_a,
+            al_a,
+            al_a,
+            self_mode=False,
+            max_ir_regression_pct=1.0,
+            max_alloc_count_delta=0,
+            enforce_gate=False,
+            missing_cases=["removed_row"],
+        )
+        expect(
+            "disappeared row downgrades to WARN when enforce_gate=False",
+            res_missing_warn["passed"] and res_missing_warn["overall"] == "WARN",
+            str(res_missing_warn),
+        )
 
         # Base protocol probe checks: compliant vs legacy exit-2 / missing confirmation vs real exit-1 failure.
         mock_ok = os.path.join(root, "mock_ok.py")

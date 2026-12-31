@@ -13,7 +13,7 @@ fn main() {
   const THREADS: usize = 8;
   const PER_THREAD: usize = N / THREADS;
 
-  let map = SkipMap::new(1 << 20).unwrap();
+  let map: SkipMap = SkipMap::new(1 << 20).unwrap();
 
   std::thread::scope(|s| {
     for t in 0..THREADS {

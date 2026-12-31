@@ -4,7 +4,7 @@ use skl::{versioned::SkipMap as VersionedSkipMap, SkipMap};
 fn main() {
   {
     const N: usize = 10;
-    let map = SkipMap::new(1 << 20).unwrap();
+    let map: SkipMap = SkipMap::new(1 << 20).unwrap();
     std::thread::scope(|s| {
       for i in 0..N {
         let map = map.clone();
@@ -30,7 +30,7 @@ fn main() {
 
   {
     const N2: usize = 10;
-    let map = SkipMap::new(120 << 20).unwrap();
+    let map: SkipMap = SkipMap::new(120 << 20).unwrap();
     std::thread::scope(|s| {
       for i in 0..N2 {
         let map = map.clone();
@@ -58,7 +58,7 @@ fn main() {
   {
     const WRITERS: usize = 2;
     const PER_WRITER: usize = 32;
-    let map = VersionedSkipMap::new(1 << 20).unwrap();
+    let map: VersionedSkipMap = VersionedSkipMap::new(1 << 20).unwrap();
     for i in 0..PER_WRITER {
       map.insert(1, &key(i), &new_value(i)).unwrap();
     }

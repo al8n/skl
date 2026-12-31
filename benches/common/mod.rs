@@ -214,7 +214,7 @@ pub fn build_mvcc_fixture(data: &WorkloadData) -> VersionedSkipMap {
 }
 
 pub fn run_skl_insert(keys: &[[u8; KEY_LEN]], values: &[[u8; VAL_LEN]]) -> u64 {
-  let map = SkipMap::new(arena_capacity_for(keys.len())).expect("allocate SkipMap");
+  let map: SkipMap = SkipMap::new(arena_capacity_for(keys.len())).expect("allocate SkipMap");
   for (k, v) in keys.iter().zip(values.iter()) {
     map
       .insert(k.as_slice(), v.as_slice())
@@ -232,7 +232,7 @@ pub fn run_skl_insert(keys: &[[u8; KEY_LEN]], values: &[[u8; VAL_LEN]]) -> u64 {
 
 pub fn run_skl_mvcc_insert(keys: &[[u8; KEY_LEN]], versions_per_key: u64) -> u64 {
   let total_entries = keys.len() * (versions_per_key as usize);
-  let map =
+  let map: VersionedSkipMap =
     VersionedSkipMap::new(arena_capacity_for(total_entries)).expect("allocate versioned SkipMap");
   for ver in 1..=versions_per_key {
     for (idx, k) in keys.iter().enumerate() {
@@ -305,7 +305,7 @@ pub fn run_skl_concurrent_rw_mix(
   reader_queries: &[Vec<usize>],
 ) -> u64 {
   let total_writes: usize = writer_keys.iter().map(Vec::len).sum();
-  let map = SkipMap::new(arena_capacity_for(pre_keys.len() + total_writes))
+  let map: SkipMap = SkipMap::new(arena_capacity_for(pre_keys.len() + total_writes))
     .expect("allocate concurrent SkipMap");
 
   for (k, v) in pre_keys.iter().zip(pre_vals.iter()) {
@@ -392,7 +392,8 @@ impl ConcurrentWriteScalingData {
 /// Multi-threaded 4-writer scaling workload using direct `SkipMap::insert`.
 pub fn run_skl_concurrent_write_scaling(data: &ConcurrentWriteScalingData) -> u64 {
   let total_writes: usize = data.writer_keys.iter().map(Vec::len).sum();
-  let map = SkipMap::new(arena_capacity_for(total_writes)).expect("allocate scaling SkipMap");
+  let map: SkipMap =
+    SkipMap::new(arena_capacity_for(total_writes)).expect("allocate scaling SkipMap");
   let barrier = Barrier::new(data.writer_keys.len());
 
   thread::scope(|s| {
@@ -431,8 +432,9 @@ pub fn run_skl_mvcc_concurrent_rw_mix(
   reader_queries: &[Vec<usize>],
 ) -> u64 {
   let total_writes: usize = writer_keys.iter().map(Vec::len).sum();
-  let map = VersionedSkipMap::new(arena_capacity_for(pre_keys.len() + total_writes))
-    .expect("allocate concurrent versioned SkipMap");
+  let map: VersionedSkipMap =
+    VersionedSkipMap::new(arena_capacity_for(pre_keys.len() + total_writes))
+      .expect("allocate concurrent versioned SkipMap");
 
   for (k, v) in pre_keys.iter().zip(pre_vals.iter()) {
     map

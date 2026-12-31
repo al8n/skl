@@ -29,7 +29,10 @@ impl Table for SklWith {
   }
 
   fn new(entries: usize) -> Self {
-    Self(SkipMap::with_comparator(arena_size(entries), With(Ascend, FirstEight)).unwrap())
+    Self(
+      SkipMap::<[u8], [u8], _>::with_comparator(arena_size(entries), With(Ascend, FirstEight))
+        .unwrap(),
+    )
   }
 
   fn insert(&self, key: &[u8], value: &[u8]) {
@@ -69,7 +72,7 @@ impl Table for SklBy {
   const NAME: &'static str = "skl_by";
 
   fn new(entries: usize) -> Self {
-    Self(SkipMap::with_comparator(arena_size(entries), By(Natural)).unwrap())
+    Self(SkipMap::<[u8], [u8], _>::with_comparator(arena_size(entries), By(Natural)).unwrap())
   }
 
   fn insert(&self, key: &[u8], value: &[u8]) {

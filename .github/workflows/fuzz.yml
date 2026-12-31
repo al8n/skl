@@ -1,0 +1,75 @@
+name: Fuzz
+
+on:
+  pull_request:
+    paths-ignore:
+      - 'README'
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - '**.md'
+      - '**.txt'
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: 'Per-target run time in seconds (default 30)'
+        required: false
+        default: '30'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fuzz:
+    name: fuzz (libFuzzer)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ hashFiles('Cargo.toml', 'fuzz/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-
+      - name: Install nightly
+        run: rustup update nightly --no-self-update && rustup default nightly
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Run all fuzz targets
+        working-directory: fuzz
+        env:
+          SECONDS_PER_TARGET: >-
+            ${{ github.event.inputs.seconds || (github.event_name == 'schedule' && '300' || '30') }}
+        run: |
+          set -euo pipefail
+          targets="$(cargo fuzz list)"
+          if [ -z "$targets" ]; then
+            echo "::error::cargo fuzz list printed no target"
+            exit 1
+          fi
+          for target in $targets; do
+            echo "::group::fuzz ${target} (${SECONDS_PER_TARGET}s)"
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- \
+              -max_total_time="$SECONDS_PER_TARGET"
+            echo "::endgroup::"
+          done
+      - name: Upload crash artifacts (if any)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

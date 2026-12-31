@@ -465,8 +465,8 @@ macro_rules! model_unversioned {
         const WITH_EXTRA: &[(&str, usize, u64)] = &[("ab0b", 1, 110), ("ab4b", 1, 114)];
 
         macro_rules! check_order {
-          ($map:expr, $descending:expr, $coarser:expr) => {{
-            let map = $map;
+          ($target:expr, $descending:expr, $coarser:expr) => {{
+            let map = $target;
             let mut rows: Vec<(&'static str, u64, Option<u64>)> = Vec::new();
             for &(k, h, v) in BASE {
               map.insert_at_height(h, k, v, ()).unwrap();
@@ -768,8 +768,8 @@ macro_rules! model_versioned {
         const WITH_EXTRA: &[(&str, usize, u64)] = &[("ab0b", 1, 110), ("ab4b", 1, 114)];
 
         macro_rules! check_versioned_order {
-          ($map:expr, $descending:expr, $coarser:expr) => {{
-            let map = $map;
+          ($target:expr, $descending:expr, $coarser:expr) => {{
+            let map = $target;
             let mut rows: Vec<(&'static str, u64, Option<u64>)> = Vec::new();
             for &(k, h, v) in BASE {
               map.insert_at_height(5, h, k, v, ()).unwrap();

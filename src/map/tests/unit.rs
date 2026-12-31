@@ -1,7 +1,7 @@
 //! Unit and concurrency tests for unversioned `SkipMap` and `unsync::SkipMap`.
 
 use core::ops::Bound;
-use std::{format, string::String, vec::Vec};
+use std::{string::String, vec::Vec};
 
 use keyway::{Invalid, Natural, Out};
 
@@ -533,32 +533,34 @@ macro_rules! unversioned_suite {
 
         // Full map refuses `remove_with_trailer` and leaves the entry intact.
         let tight = Map::<[u8], [u8], keyway::Ascend, Ttl>::new(1024).unwrap();
-        let mut last = 0usize;
-        for i in 0..100 {
+        tight
+          .insert_with_trailer(&key(0), b"1234567890", Ttl(100))
+          .unwrap();
+        for i in 1..100 {
           if tight
             .insert_with_trailer(&key(i), b"1234567890", Ttl(100))
             .is_err()
           {
             break;
           }
-          last = i;
         }
-        // Fill remaining space with 1-byte values until < 8 bytes remain.
-        let mut pad = 1000usize;
-        while tight.remaining() >= 8 {
-          if tight
-            .insert_with_trailer(&format!("p{pad:04}").into_bytes(), b"", Ttl(100))
-            .is_err()
-          {
-            break;
-          }
-          pad += 1;
-        }
-        if tight.remaining() < 8 {
-          let res = tight.remove_with_trailer(&key(last), Ttl(200));
-          assert!(matches!(res, Err(Error::Full { .. })));
-          assert_eq!(tight.valid_at(0).get(&key(last)).unwrap().value(), b"1234567890");
-        }
+        // Drain remaining space below 8 bytes by overwriting `key(0)` (needs no node header).
+        let expected_zero = if tight.remaining() >= 8 {
+          let fill = std::vec![b'x'; tight.remaining() - 8];
+          tight
+            .insert_with_trailer(&key(0), &fill, Ttl(100))
+            .unwrap();
+          fill
+        } else {
+          b"1234567890".to_vec()
+        };
+        assert!(tight.remaining() < 8);
+        let res = tight.remove_with_trailer(&key(0), Ttl(200));
+        assert!(matches!(res, Err(Error::Full { .. })));
+        assert_eq!(
+          tight.valid_at(0).get(&key(0)).unwrap().value(),
+          expected_zero.as_slice()
+        );
         tight.check().unwrap();
         map.check().unwrap();
       }
@@ -566,7 +568,6 @@ macro_rules! unversioned_suite {
       #[cfg(feature = "std")]
       #[test]
       fn expires_trailer() {
-        use core::time::Duration;
         use crate::Expires;
 
         let map = Map::<str, u64, keyway::Ascend, Expires>::new(4096).unwrap();
@@ -581,6 +582,8 @@ macro_rules! unversioned_suite {
 
         #[cfg(not(miri))]
         {
+          use core::time::Duration;
+
           let exp = Expires::after(Duration::from_secs(3600));
           map.insert_with_trailer("live", 3, exp).unwrap();
           assert_eq!(map.get("live").unwrap().value(), 3);
@@ -680,7 +683,7 @@ mod concurrent {
 
     fn big_value(i: usize) -> Vec<u8> {
       let mut v = vec![b'0'; VALUE_LEN];
-      let tag = format!("{i:05}");
+      let tag = std::format!("{i:05}");
       v[VALUE_LEN - tag.len()..].copy_from_slice(tag.as_bytes());
       v
     }
@@ -805,7 +808,7 @@ mod concurrent {
             if let Some(old) = map.insert("k", val).unwrap() {
               local.push(old.value());
             }
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
               if let Some(old) = map.remove("k") {
                 local.push(old.value());
               }

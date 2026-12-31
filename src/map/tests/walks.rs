@@ -317,12 +317,14 @@ fn a_search_compares_no_node_twice() {
     for i in (0..LARGE / 5).step_by(37) {
       let k = key(i);
       let equal = probe.equal.load(Atomic::Relaxed);
-      once(&k, &|| assert_eq!(map.get(&k).is_some(), i % 2 == 0));
+      once(&k, &|| {
+        assert_eq!(map.get(&k).is_some(), i.is_multiple_of(2))
+      });
       // Under `By`, a miss before the tail checks `equivalent` once against the node behind it.
       let before_tail = i < 2 * (LARGE / 10 - 1);
       assert_eq!(
         probe.equal.load(Atomic::Relaxed) - equal,
-        usize::from(i % 2 == 1 && before_tail)
+        usize::from(!i.is_multiple_of(2) && before_tail)
       );
     }
   });
@@ -377,7 +379,7 @@ fn an_iterator_that_has_ended_stays_so() {
 
         let mut it = $it;
         for i in 0..$len {
-          assert!(if i % 2 == 0 {
+          assert!(if i.is_multiple_of(2) {
             it.next()
           } else {
             it.next_back()
@@ -796,7 +798,7 @@ fn removals_and_readers_do_not_disturb_each_other() {
       let mut rng = Random(11);
       for r in 0..ROUNDS {
         let k = key(rng.below(KEYS));
-        if r % 2 == 0 {
+        if r.is_multiple_of(2) {
           let _ = map_ref.remove(&k);
         } else {
           let _ = map_ref.insert(&k, b"next").unwrap();

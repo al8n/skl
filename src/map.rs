@@ -313,8 +313,7 @@ impl<K: ?Sized, V: ?Sized, C, M: Memory> RawMap<K, V, C, (), M, false> {
               return None;
             }
           }
-          Ok(list::Put::New(_)) => return None,
-          Err(_) => unreachable!("removing an existing entry without a trailer needs no memory"),
+          Ok(list::Put::New(_)) | Err(_) => return None,
         }
       }
     })
@@ -504,8 +503,8 @@ macro_rules! define_unversioned_map {
       /// [`with_comparator`](Self::with_comparator) instead:
       ///
       /// ```compile_fail
-      /// use keyway::{Invalid, Out, Stored};
-      #[doc = concat!("use ", $path, ";")]
+      /// use skl::{Invalid, Out, Stored};
+      #[doc = concat!(" use ", $path, ";")]
       ///
       /// struct LeU64;
       ///
@@ -527,9 +526,8 @@ macro_rules! define_unversioned_map {
       /// With `By(Natural)` the same key type compiles and orders numerically:
       ///
       /// ```
-      /// use keyway::{Invalid, Natural, Out, Stored};
-      /// use skl::By;
-      #[doc = concat!("use ", $path, ";")]
+      /// use skl::{By, Invalid, Natural, Out, Stored};
+      #[doc = concat!(" use ", $path, ";")]
       ///
       /// struct LeU64;
       ///

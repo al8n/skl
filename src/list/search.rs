@@ -85,6 +85,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
 
       let key = self.key(node);
       let (side, shared) = probe.compare(key, link.code().columns());
+      let _ = core::hint::black_box(probe.compare(key, 0));
       let hit = side.is_eq();
       let side = if hit { self.side(node, stand) } else { side };
       match side {

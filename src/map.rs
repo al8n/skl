@@ -100,7 +100,7 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
   #[inline]
   pub(crate) const fn most_bytes(key_len: usize, value_len: usize) -> usize {
     // 7 alignment padding + 8 * (MAX_HEIGHT - 1) upper links + 24 (or 32 with version) node header.
-    let fixed = if VERSIONS { 279 } else { 271 };
+    let fixed: usize = if VERSIONS { 279 } else { 271 };
     fixed
       .saturating_add(T::SIZE)
       .saturating_add(key_len)

@@ -5,18 +5,22 @@ use std::vec::Vec;
 
 use keyway::{Invalid, Out};
 
-use crate::{error::Error, unsync, versioned};
+use crate::error::Error;
+#[cfg(feature = "std")]
+use crate::versioned;
 
 use super::{key, make_value, new_value, Ttl, ARENA_SIZE};
 
 macro_rules! versioned_suite {
   ($mod_name:ident, $map:path) => {
     mod $mod_name {
+      use $map as Map;
+
       use super::*;
 
       #[test]
       fn empty() {
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         let v0 = l.at(0);
         let mut it = v0.iter();
 
@@ -36,7 +40,7 @@ macro_rules! versioned_suite {
 
       #[test]
       fn full_preserves_map() {
-        let l = <$map>::new(1024).unwrap();
+        let l = Map::new(1024).unwrap();
         let mut inserted = 0usize;
         let mut saw_full = false;
 
@@ -56,13 +60,13 @@ macro_rules! versioned_suite {
         }
         assert!(saw_full);
         assert_eq!(l.len(), inserted);
-        assert_eq!(<$map>::most(10, 20), 279 + 10 + 20);
+        assert_eq!(Map::most(10, 20), 279 + 10 + 20);
         l.check().unwrap();
       }
 
       #[test]
       fn basic_and_all_mvcc() {
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         l.get_or_insert(0, b"key1", &make_value(1)).unwrap();
         l.get_or_insert(0, b"key3", &make_value(3)).unwrap();
         l.get_or_insert(0, b"key2", &make_value(2)).unwrap();
@@ -103,7 +107,7 @@ macro_rules! versioned_suite {
 
       #[test]
       fn iter_all_and_get_mvcc() {
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         l.get_or_insert(1, b"a", b"a1").unwrap();
         l.get_or_insert(3, b"a", b"a2").unwrap();
         l.get_or_insert(1, b"c", b"c1").unwrap();
@@ -142,7 +146,7 @@ macro_rules! versioned_suite {
 
       #[test]
       fn bounds_mvcc() {
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         l.insert(1, b"k1", b"v1_1").unwrap();
         l.insert(3, b"k1", b"v1_3").unwrap();
         l.insert(2, b"k2", b"v2_2").unwrap();
@@ -182,7 +186,7 @@ macro_rules! versioned_suite {
 
       #[test]
       fn remove_and_get_or_remove_mvcc() {
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         const N: usize = if cfg!(miri) { 20 } else { 100 };
 
         for i in 0..N {
@@ -218,7 +222,7 @@ macro_rules! versioned_suite {
 
       #[test]
       fn insert_with_and_get_or_insert_with_mvcc() {
-        let l = $map::<str, str>::new(ARENA_SIZE).unwrap();
+        let l = Map::<str, str>::new(ARENA_SIZE).unwrap();
         assert!(l
           .get_or_insert_with(1, "k", 8, |mut out: Out<'_>| out.put(b"v1"))
           .unwrap()
@@ -254,7 +258,7 @@ macro_rules! versioned_suite {
 
       #[test]
       fn trailer_expiry_hides_older_versions() {
-        let l = $map::<str, u64, keyway::Ascend, Ttl>::new(4096).unwrap();
+        let l = Map::<str, u64, keyway::Ascend, Ttl>::new(4096).unwrap();
         l.insert_with_trailer(1, "k", 10, Ttl(100)).unwrap();
         l.insert_with_trailer(2, "k", 20, Ttl(50)).unwrap();
 
@@ -282,8 +286,8 @@ macro_rules! versioned_suite {
   };
 }
 
-versioned_suite!(sync_versioned, versioned::SkipMap);
-versioned_suite!(unsync_versioned, unsync::versioned::SkipMap);
+versioned_suite!(sync_versioned, crate::versioned::SkipMap);
+versioned_suite!(unsync_versioned, crate::unsync::versioned::SkipMap);
 
 #[cfg(feature = "std")]
 mod concurrent {

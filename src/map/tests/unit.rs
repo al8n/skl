@@ -5,18 +5,22 @@ use std::{format, string::String, vec::Vec};
 
 use keyway::{Invalid, Natural, Out};
 
-use crate::{error::Error, unsync, By, SkipMap};
+#[cfg(feature = "std")]
+use crate::SkipMap;
+use crate::{error::Error, By};
 
 use super::{key, make_value, new_value, LeU64, NoCase, Ttl, ARENA_SIZE};
 
 macro_rules! unversioned_suite {
   ($mod_name:ident, $map:path) => {
     mod $mod_name {
+      use $map as Map;
+
       use super::*;
 
       #[test]
       fn empty() {
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         let mut it = l.iter();
 
         assert!(it.seek_lower_bound(Bound::Unbounded).is_none());
@@ -37,14 +41,14 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn too_small_capacity() {
-        assert!(matches!(<$map>::new(0), Err(Error::ArenaTooSmall)));
-        assert!(matches!(<$map>::new(100), Err(Error::ArenaTooSmall)));
-        assert!(matches!(<$map>::new(600), Err(Error::ArenaTooSmall)));
+        assert!(matches!(Map::new(0), Err(Error::ArenaTooSmall)));
+        assert!(matches!(Map::new(100), Err(Error::ArenaTooSmall)));
+        assert!(matches!(Map::new(600), Err(Error::ArenaTooSmall)));
       }
 
       #[test]
       fn full_preserves_map() {
-        let l = <$map>::new(1024).unwrap();
+        let l = Map::new(1024).unwrap();
         let mut inserted = 0usize;
         let mut saw_full = false;
 
@@ -76,15 +80,15 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn most_bounds_allocation() {
-        assert_eq!(<$map>::most(10, 20), 271 + 10 + 20);
+        assert_eq!(Map::most(10, 20), 271 + 10 + 20);
         assert_eq!(
-          $map::<[u8], [u8], keyway::Ascend, Ttl>::most(10, 20),
+          Map::<[u8], [u8], keyway::Ascend, Ttl>::most(10, 20),
           271 + 8 + 10 + 20
         );
 
-        let l = <$map>::new(4096).unwrap();
+        let l = Map::new(4096).unwrap();
         let mut i = 0usize;
-        while l.remaining() >= <$map>::most(5, 6) {
+        while l.remaining() >= Map::most(5, 6) {
           l.insert(&key(i), &make_value(i)).unwrap();
           i += 1;
         }
@@ -95,7 +99,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn basic() {
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         l.get_or_insert(b"key1", &make_value(1)).unwrap();
         l.get_or_insert(b"key3", &make_value(3)).unwrap();
         l.get_or_insert(b"key2", &make_value(2)).unwrap();
@@ -129,7 +133,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn get_and_bounds() {
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         l.get_or_insert(b"key1", &make_value(1)).unwrap();
         l.get_or_insert(b"key3", &make_value(3)).unwrap();
         l.get_or_insert(b"key2", &make_value(2)).unwrap();
@@ -173,7 +177,7 @@ macro_rules! unversioned_suite {
       #[cfg(not(miri))]
       fn basic_large() {
         const N: usize = 1000;
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         for i in 0..N {
           l.get_or_insert(&key(i), &new_value(i)).unwrap();
         }
@@ -187,7 +191,7 @@ macro_rules! unversioned_suite {
       #[test]
       fn iter_and_range_next_prev() {
         const N: usize = if cfg!(miri) { 30 } else { 100 };
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         for i in (0..N).rev() {
           l.get_or_insert(&key(i), &make_value(i)).unwrap();
         }
@@ -238,7 +242,7 @@ macro_rules! unversioned_suite {
       #[test]
       fn iter_seek_ge_and_lt() {
         const N: usize = if cfg!(miri) { 25 } else { 100 };
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         for i in (0..N).rev() {
           let v = i * 10 + 1000;
           l.get_or_insert(&key(v), &make_value(v)).unwrap();
@@ -266,7 +270,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn range_seeks() {
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         for i in 1..10 {
           l.get_or_insert(&key(i), &make_value(i)).unwrap();
         }
@@ -309,7 +313,7 @@ macro_rules! unversioned_suite {
       #[test]
       fn iter_and_range_latest() {
         const N: usize = if cfg!(miri) { 20 } else { 100 };
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         for i in 0..N {
           l.get_or_insert(&key(i), &make_value(i)).unwrap();
         }
@@ -336,7 +340,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn insert_replaces_and_returns_old() {
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
         let k = 0u64.to_le_bytes();
         for i in 0..50 {
           let v = new_value(i);
@@ -356,7 +360,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn insert_with_and_get_or_insert_with() {
-        let l = $map::<str, str>::new(ARENA_SIZE).unwrap();
+        let l = Map::<str, str>::new(ARENA_SIZE).unwrap();
         assert!(l
           .get_or_insert_with("alice", 10, |mut out: Out<'_>| {
             out.put(b"hello ")?;
@@ -419,7 +423,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn remove_semantics() {
-        let l = <$map>::new(ARENA_SIZE).unwrap();
+        let l = Map::new(ARENA_SIZE).unwrap();
 
         // Removing an absent key writes nothing and returns `None`.
         let rem_before = l.remaining();
@@ -453,7 +457,7 @@ macro_rules! unversioned_suite {
       #[test]
       fn typed_and_custom_orders() {
         // README example shape: `str -> u64`, plain types with deref coercion and literal inference.
-        let map = $map::<str, u64>::new(1 << 16).unwrap();
+        let map = Map::<str, u64>::new(1 << 16).unwrap();
         let ada = String::from("ada");
         assert!(map.insert(&ada, 36).unwrap().is_none());
         assert!(map.insert("grace", 85).unwrap().is_none());
@@ -465,7 +469,7 @@ macro_rules! unversioned_suite {
 
         // `LeU64` (`ORDERED = false`) with `By(Natural)`.
         let nums =
-          $map::<LeU64, u64, By<Natural>>::with_comparator(1 << 16, By(Natural)).unwrap();
+          Map::<LeU64, u64, By<Natural>>::with_comparator(1 << 16, By(Natural)).unwrap();
         for n in [1000u64, 1, 256, 2, 65535, 0] {
           nums.insert(n, n * 10).unwrap();
         }
@@ -479,7 +483,7 @@ macro_rules! unversioned_suite {
         nums.check().unwrap();
 
         // `By(NoCase)` case-insensitive ordering over `str`.
-        let names = $map::<str, u64, By<NoCase>>::with_comparator(1 << 16, By(NoCase)).unwrap();
+        let names = Map::<str, u64, By<NoCase>>::with_comparator(1 << 16, By(NoCase)).unwrap();
         names.insert("Ada", 1).unwrap();
         let old = names.insert("ADA", 2).unwrap().unwrap();
         assert_eq!(old.key(), "Ada");
@@ -490,7 +494,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn trailer_and_remove_with_trailer_full() {
-        let map = $map::<str, u64, keyway::Ascend, Ttl>::new(4096).unwrap();
+        let map = Map::<str, u64, keyway::Ascend, Ttl>::new(4096).unwrap();
         map.insert_with_trailer("a", 1, Ttl(10)).unwrap();
         map.insert_with_trailer("b", 2, Ttl(20)).unwrap();
         map.insert_with_trailer("c", 3, Ttl(30)).unwrap();
@@ -528,7 +532,7 @@ macro_rules! unversioned_suite {
         assert!(!a_all.is_valid());
 
         // Full map refuses `remove_with_trailer` and leaves the entry intact.
-        let tight = $map::<[u8], [u8], keyway::Ascend, Ttl>::new(1024).unwrap();
+        let tight = Map::<[u8], [u8], keyway::Ascend, Ttl>::new(1024).unwrap();
         let mut last = 0usize;
         for i in 0..100 {
           if tight
@@ -565,7 +569,7 @@ macro_rules! unversioned_suite {
         use core::time::Duration;
         use crate::Expires;
 
-        let map = $map::<str, u64, keyway::Ascend, Expires>::new(4096).unwrap();
+        let map = Map::<str, u64, keyway::Ascend, Expires>::new(4096).unwrap();
         map.insert_with_trailer("past", 1, Expires::at(100)).unwrap();
         map.insert_with_trailer("future", 2, Expires::never()).unwrap();
 
@@ -587,8 +591,8 @@ macro_rules! unversioned_suite {
   };
 }
 
-unversioned_suite!(sync_map, SkipMap);
-unversioned_suite!(unsync_map, unsync::SkipMap);
+unversioned_suite!(sync_map, crate::SkipMap);
+unversioned_suite!(unsync_map, crate::unsync::SkipMap);
 
 #[cfg(feature = "std")]
 mod concurrent {

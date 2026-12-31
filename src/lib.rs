@@ -407,8 +407,6 @@ pub mod unsync {
   pub mod versioned {
     pub use crate::versioned::unsync::{Entry, Iter, Range, RangeBy, SkipMap, View};
   }
-
-  pub(crate) use crate::legacy_unsync::{map, multiple_version, RefCounter};
 }
 
 mod ref_counter;

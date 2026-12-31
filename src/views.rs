@@ -302,8 +302,8 @@ impl<
   }
 }
 
-impl<'a, K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const ALL: bool>
-  CoreView<'a, K, V, C, T, M, u64, true, ALL>
+impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const ALL: bool>
+  CoreView<'_, K, V, C, T, M, u64, true, ALL>
 {
   #[inline(always)]
   pub(crate) const fn at(&self, version: u64) -> Self {

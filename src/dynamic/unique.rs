@@ -24,7 +24,7 @@ use super::{
 pub mod unsync {
   use dbutils::equivalentor::Ascend;
 
-  pub use crate::unsync::{map::Allocator, RefCounter};
+  pub use crate::legacy_unsync::{map::Allocator, RefCounter};
 
   #[cfg(any(all(test, not(miri)), all_skl_tests, test_dynamic_unsync_map,))]
   mod tests {

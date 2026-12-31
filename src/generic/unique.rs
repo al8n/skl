@@ -30,7 +30,7 @@ use super::{
 /// Implementations for single-threaded environments.
 pub mod unsync {
   use crate::generic::Ascend;
-  pub use crate::unsync::{map::Allocator, RefCounter};
+  pub use crate::legacy_unsync::{map::Allocator, RefCounter};
 
   #[cfg(any(all(test, not(miri)), all_skl_tests, test_generic_unsync_map,))]
   mod tests {

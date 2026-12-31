@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, vec, vec::Vec};
 
 use keyway::{Ascend, Descend, Natural};
 
-use crate::{unsync, versioned, By, SkipMap, With};
+use crate::{By, With};
 
 use super::{ByPersonId, FirstByte, LeU64, Person, PersonStore, Random, Ttl, ARENA_SIZE};
 
@@ -21,13 +21,15 @@ fn check_bounds<T: PartialEq + core::fmt::Debug>(fwd: &[T], mut bwd: Vec<T>, mod
 macro_rules! model_unversioned {
   ($mod_name:ident, $map:path) => {
     mod $mod_name {
+      use $map as Map;
+
       use super::*;
 
       #[test]
       fn ascend_and_descend_against_btreemap() {
         let mut rng = Random(0x1111_2222);
-        let up = $map::<u64, u64>::new(ARENA_SIZE).unwrap();
-        let down = $map::<u64, u64, Descend>::with_comparator(ARENA_SIZE, Descend).unwrap();
+        let up = Map::<u64, u64>::new(ARENA_SIZE).unwrap();
+        let down = Map::<u64, u64, Descend>::with_comparator(ARENA_SIZE, Descend).unwrap();
         let mut model = BTreeMap::<u64, u64>::new();
 
         for step in 0..OPS {
@@ -127,8 +129,7 @@ macro_rules! model_unversioned {
       #[test]
       fn by_natural_and_query_by_against_btreemap() {
         let mut rng = Random(0x3333_4444);
-        let map =
-          $map::<LeU64, u64, By<Natural>>::with_comparator(ARENA_SIZE, By(Natural)).unwrap();
+        let map = Map::<LeU64, u64, By<Natural>>::with_comparator(ARENA_SIZE, By(Natural)).unwrap();
         let mut model = BTreeMap::<u64, u64>::new();
 
         for step in 0..OPS {
@@ -156,7 +157,7 @@ macro_rules! model_unversioned {
 
         // `By(ByPersonId)` with `*_by` queries taking `u64` directly.
         let people =
-          $map::<PersonStore, u64, By<ByPersonId>>::with_comparator(ARENA_SIZE, By(ByPersonId))
+          Map::<PersonStore, u64, By<ByPersonId>>::with_comparator(ARENA_SIZE, By(ByPersonId))
             .unwrap();
         let rows = [
           (Person { id: 1, name: "ada" }, 10u64),
@@ -208,7 +209,7 @@ macro_rules! model_unversioned {
       #[test]
       fn with_coarser_equivalence_against_model() {
         let mut rng = Random(0x5555_6666);
-        let map = $map::<[u8], u64, With<Ascend, FirstByte>>::with_comparator(
+        let map = Map::<[u8], u64, With<Ascend, FirstByte>>::with_comparator(
           ARENA_SIZE,
           With(Ascend, FirstByte),
         )
@@ -294,7 +295,7 @@ macro_rules! model_unversioned {
       #[test]
       fn trailer_against_btreemap() {
         let mut rng = Random(0x7777_8888);
-        let map = $map::<u64, u64, Ascend, Ttl>::new(ARENA_SIZE).unwrap();
+        let map = Map::<u64, u64, Ascend, Ttl>::new(ARENA_SIZE).unwrap();
         // Exact state: key -> (Option<value>, expiry)
         let mut model = BTreeMap::<u64, (Option<u64>, u64)>::new();
 
@@ -379,14 +380,16 @@ macro_rules! model_unversioned {
 macro_rules! model_versioned {
   ($mod_name:ident, $map:path) => {
     mod $mod_name {
+      use $map as Map;
+
       use super::*;
 
       #[test]
       fn versioned_ascend_descend_by_with_trailer_against_btreemap() {
         let mut rng = Random(0x9999_aaaa);
-        let up = $map::<u64, u64, Ascend, Ttl>::new(ARENA_SIZE).unwrap();
+        let up = Map::<u64, u64, Ascend, Ttl>::new(ARENA_SIZE).unwrap();
         let by =
-          $map::<LeU64, u64, By<Natural>, Ttl>::with_comparator(ARENA_SIZE, By(Natural)).unwrap();
+          Map::<LeU64, u64, By<Natural>, Ttl>::with_comparator(ARENA_SIZE, By(Natural)).unwrap();
         // Model: (key, Reverse(version)) -> (Option<value>, expiry)
         let mut model = BTreeMap::<(u64, core::cmp::Reverse<u64>), (Option<u64>, u64)>::new();
 
@@ -469,7 +472,7 @@ macro_rules! model_versioned {
         by.check().unwrap();
 
         // Also test `With(Ascend, FirstByte)` on versioned maps forwards and backwards.
-        let with_map = $map::<[u8], u64, With<Ascend, FirstByte>>::with_comparator(
+        let with_map = Map::<[u8], u64, With<Ascend, FirstByte>>::with_comparator(
           ARENA_SIZE,
           With(Ascend, FirstByte),
         )
@@ -518,7 +521,7 @@ macro_rules! model_versioned {
   };
 }
 
-model_unversioned!(sync_unversioned, SkipMap);
-model_unversioned!(unsync_unversioned, unsync::SkipMap);
-model_versioned!(sync_versioned, versioned::SkipMap);
-model_versioned!(unsync_versioned, unsync::versioned::SkipMap);
+model_unversioned!(sync_unversioned, crate::SkipMap);
+model_unversioned!(unsync_unversioned, crate::unsync::SkipMap);
+model_versioned!(sync_versioned, crate::versioned::SkipMap);
+model_versioned!(unsync_versioned, crate::unsync::versioned::SkipMap);

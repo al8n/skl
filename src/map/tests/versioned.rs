@@ -5,11 +5,14 @@ use std::vec::Vec;
 
 use keyway::{Invalid, Out};
 
-use crate::error::Error;
 #[cfg(feature = "std")]
 use crate::versioned;
+use crate::{error::Error, By};
 
-use super::{key, make_value, new_value, RejectingKey, RejectingVal, Ttl, ARENA_SIZE};
+use super::{
+  key, make_value, new_value, ByPersonId, Person, PersonStore, RejectingKey, RejectingVal, Ttl,
+  ARENA_SIZE,
+};
 
 macro_rules! versioned_suite {
   ($mod_name:ident, $map:path) => {
@@ -514,6 +517,58 @@ macro_rules! versioned_suite {
         ));
         assert_eq!(map.len(), 1);
         assert_eq!(map.at(1).get(b"good").unwrap().value(), 1);
+        map.check().unwrap();
+      }
+
+      #[test]
+      fn seek_by_range_by_and_clone_mvcc() {
+        let map =
+          Map::<PersonStore, u64, By<ByPersonId>>::with_comparator(16 * 1024, By(ByPersonId))
+            .unwrap();
+        map.insert(1, Person { id: 1, name: "ada" }, 10).unwrap();
+        map.insert(1, Person { id: 2, name: "bob" }, 20).unwrap();
+        map.insert(2, Person { id: 2, name: "bob" }, 200).unwrap();
+        map.insert(1, Person { id: 3, name: "carol" }, 30).unwrap();
+        map.insert(2, Person { id: 3, name: "cindy" }, 31).unwrap();
+        map.insert(1, Person { id: 4, name: "dave" }, 40).unwrap();
+        map.remove(2, Person { id: 4, name: "dave" }).unwrap();
+        map.insert(1, Person { id: 5, name: "eve" }, 50).unwrap();
+
+        let v2 = map.at(2);
+        let mut it = v2.iter();
+        assert_eq!(
+          it.seek_lower_bound_by(Bound::Included(2u64))
+            .unwrap()
+            .value(),
+          200
+        );
+        assert_eq!(
+          it.seek_upper_bound_by(Bound::Included(4u64))
+            .unwrap()
+            .value(),
+          31
+        );
+
+        let mut rb = v2.range_by(2u64..=5u64);
+        assert_eq!(rb.next().unwrap().value(), 200);
+        assert_eq!(rb.next_back().unwrap().value(), 50);
+        let mut rb_clone = rb.clone();
+        assert_eq!(
+          rb.seek_lower_bound_by(Bound::Included(3u64))
+            .unwrap()
+            .value(),
+          30
+        );
+        assert_eq!(
+          rb.seek_upper_bound_by(Bound::Included(4u64))
+            .unwrap()
+            .value(),
+          31
+        );
+        assert_eq!(rb_clone.front().unwrap().value(), 200);
+        assert_eq!(rb_clone.back().unwrap().value(), 50);
+        let mid: Vec<u64> = rb_clone.map(|e| e.value()).collect();
+        assert_eq!(mid, [30, 31]);
         map.check().unwrap();
       }
     }

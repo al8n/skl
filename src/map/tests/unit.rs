@@ -10,7 +10,8 @@ use crate::SkipMap;
 use crate::{error::Error, By, With};
 
 use super::{
-  key, make_value, new_value, FirstByte, LeU64, NoCase, RejectingKey, RejectingVal, Ttl, ARENA_SIZE,
+  key, make_value, new_value, ByPersonId, FirstByte, LeU64, NoCase, Person, PersonStore,
+  RejectingKey, RejectingVal, Ttl, ARENA_SIZE,
 };
 
 macro_rules! unversioned_suite {
@@ -836,6 +837,220 @@ macro_rules! unversioned_suite {
         let map = Map::<RejectingKey, u64>::new(4096).unwrap();
         let mut it = map.iter();
         let _ = it.seek_upper_bound(Bound::Excluded(b"!bad"));
+      }
+
+      #[test]
+      fn seek_by_and_range_by_cursors() {
+        let map =
+          Map::<PersonStore, u64, By<ByPersonId>>::with_comparator(16 * 1024, By(ByPersonId))
+            .unwrap();
+        let rows = [
+          (Person { id: 1, name: "ada" }, 10u64),
+          (Person { id: 1, name: "alan" }, 11),
+          (Person { id: 2, name: "bob" }, 20),
+          (Person { id: 3, name: "carol" }, 30),
+          (Person { id: 3, name: "cindy" }, 31),
+          (Person { id: 4, name: "dave" }, 40),
+          (Person { id: 5, name: "eve" }, 50),
+        ];
+        for (p, v) in rows {
+          map.insert(p, v).unwrap();
+        }
+
+        // `Iter::seek_lower_bound_by` and `Iter::seek_upper_bound_by`.
+        let mut it = map.iter();
+        assert_eq!(
+          it.seek_lower_bound_by(Bound::Included(2u64)).unwrap().key(),
+          Person { id: 2, name: "bob" }
+        );
+        assert_eq!(it.front().unwrap().key(), Person { id: 2, name: "bob" });
+        assert_eq!(
+          it.seek_lower_bound_by(Bound::Excluded(2u64)).unwrap().key(),
+          Person { id: 3, name: "carol" }
+        );
+        assert!(it.seek_lower_bound_by(Bound::Included(6u64)).is_none());
+        assert_eq!(
+          it.seek_lower_bound_by(Bound::<u64>::Unbounded)
+            .unwrap()
+            .key(),
+          Person { id: 1, name: "ada" }
+        );
+
+        assert_eq!(
+          it.seek_upper_bound_by(Bound::Included(3u64)).unwrap().key(),
+          Person { id: 3, name: "cindy" }
+        );
+        assert_eq!(
+          it.seek_upper_bound_by(Bound::Excluded(3u64)).unwrap().key(),
+          Person { id: 2, name: "bob" }
+        );
+        assert!(it.seek_upper_bound_by(Bound::Excluded(1u64)).is_none());
+        assert_eq!(
+          it.seek_upper_bound_by(Bound::<u64>::Unbounded)
+            .unwrap()
+            .key(),
+          Person { id: 5, name: "eve" }
+        );
+
+        // `Range::seek_lower_bound_by` and `Range::seek_upper_bound_by` clamp to range bounds.
+        let mut r = map.range(
+          Person { id: 2, name: "bob" }..=Person {
+            id: 4,
+            name: "dave",
+          },
+        );
+        assert_eq!(
+          r.seek_lower_bound_by(Bound::Included(1u64)).unwrap().key(),
+          Person { id: 2, name: "bob" }
+        );
+        assert_eq!(
+          r.seek_lower_bound_by(Bound::Included(3u64)).unwrap().key(),
+          Person { id: 3, name: "carol" }
+        );
+        assert!(r.seek_lower_bound_by(Bound::Included(5u64)).is_none());
+        assert_eq!(
+          r.seek_upper_bound_by(Bound::Included(5u64)).unwrap().key(),
+          Person { id: 4, name: "dave" }
+        );
+        assert_eq!(
+          r.seek_upper_bound_by(Bound::Excluded(3u64)).unwrap().key(),
+          Person { id: 2, name: "bob" }
+        );
+        assert!(r.seek_upper_bound_by(Bound::Included(1u64)).is_none());
+
+        // `RangeBy::{front, back, seek_lower_bound, seek_upper_bound, seek_*_by}` clamp to `2..=4`.
+        let mut rb = map.range_by(2u64..=4u64);
+        assert!(rb.front().is_none());
+        assert!(rb.back().is_none());
+        assert_eq!(rb.next().unwrap().key(), Person { id: 2, name: "bob" });
+        assert_eq!(rb.front().unwrap().key(), Person { id: 2, name: "bob" });
+        assert!(rb.back().is_none());
+        assert_eq!(
+          rb.next_back().unwrap().key(),
+          Person { id: 4, name: "dave" }
+        );
+        assert_eq!(rb.back().unwrap().key(), Person { id: 4, name: "dave" });
+
+        assert_eq!(
+          rb.seek_lower_bound(Bound::Included(Person { id: 1, name: "ada" }))
+            .unwrap()
+            .key(),
+          Person { id: 2, name: "bob" }
+        );
+        assert_eq!(
+          rb.seek_lower_bound(Bound::Excluded(Person {
+            id: 3,
+            name: "carol",
+          }))
+          .unwrap()
+          .key(),
+          Person { id: 3, name: "cindy" }
+        );
+        assert!(rb
+          .seek_lower_bound(Bound::Included(Person { id: 5, name: "eve" }))
+          .is_none());
+
+        assert_eq!(
+          rb.seek_upper_bound(Bound::Included(Person { id: 5, name: "eve" }))
+            .unwrap()
+            .key(),
+          Person { id: 4, name: "dave" }
+        );
+        assert_eq!(
+          rb.seek_upper_bound(Bound::Excluded(Person {
+            id: 3,
+            name: "cindy",
+          }))
+          .unwrap()
+          .key(),
+          Person { id: 3, name: "carol" }
+        );
+        assert!(rb
+          .seek_upper_bound(Bound::Included(Person {
+            id: 1,
+            name: "alan",
+          }))
+          .is_none());
+
+        assert_eq!(
+          rb.seek_lower_bound_by(Bound::Included(1u64)).unwrap().key(),
+          Person { id: 2, name: "bob" }
+        );
+        assert_eq!(
+          rb.seek_lower_bound_by(Bound::Excluded(3u64)).unwrap().key(),
+          Person { id: 4, name: "dave" }
+        );
+        assert!(rb.seek_lower_bound_by(Bound::Included(5u64)).is_none());
+
+        assert_eq!(
+          rb.seek_upper_bound_by(Bound::Included(5u64)).unwrap().key(),
+          Person { id: 4, name: "dave" }
+        );
+        assert_eq!(
+          rb.seek_upper_bound_by(Bound::Excluded(4u64)).unwrap().key(),
+          Person { id: 3, name: "cindy" }
+        );
+        assert!(rb.seek_upper_bound_by(Bound::Included(1u64)).is_none());
+        map.check().unwrap();
+      }
+
+      #[test]
+      fn mid_walk_iterator_clone_independence() {
+        let map =
+          Map::<PersonStore, u64, By<ByPersonId>>::with_comparator(16 * 1024, By(ByPersonId))
+            .unwrap();
+        for (id, name, val) in [
+          (1u64, "a", 10u64),
+          (2, "b", 20),
+          (3, "c", 30),
+          (4, "d", 40),
+          (5, "e", 50),
+          (6, "f", 60),
+        ] {
+          map.insert(Person { id, name }, val).unwrap();
+        }
+
+        // `Iter::clone` mid-walk.
+        let mut it = map.iter();
+        assert_eq!(it.next().unwrap().value(), 10);
+        assert_eq!(it.next_back().unwrap().value(), 60);
+        let mut it_clone = it.clone();
+        let orig_rest: Vec<u64> = it.map(|e| e.value()).collect();
+        assert_eq!(orig_rest, [20, 30, 40, 50]);
+        assert_eq!(it_clone.front().unwrap().value(), 10);
+        assert_eq!(it_clone.back().unwrap().value(), 60);
+        assert_eq!(it_clone.next_back().unwrap().value(), 50);
+        assert_eq!(it_clone.next().unwrap().value(), 20);
+        let clone_rest: Vec<u64> = it_clone.map(|e| e.value()).collect();
+        assert_eq!(clone_rest, [30, 40]);
+
+        // `Range::clone` mid-walk.
+        let mut r = map.range(
+          Person { id: 2, name: "b" }..=Person { id: 5, name: "e" },
+        );
+        assert_eq!(r.next().unwrap().value(), 20);
+        let mut r_clone = r.clone();
+        assert_eq!(r.next().unwrap().value(), 30);
+        assert_eq!(r.next_back().unwrap().value(), 50);
+        assert_eq!(r.next().unwrap().value(), 40);
+        assert!(r.next().is_none());
+        assert_eq!(r_clone.front().unwrap().value(), 20);
+        assert!(r_clone.back().is_none());
+        let r_clone_rest: Vec<u64> = r_clone.rev().map(|e| e.value()).collect();
+        assert_eq!(r_clone_rest, [50, 40, 30]);
+
+        // `RangeBy::clone` mid-walk.
+        let mut rb = map.range_by(2u64..=5u64);
+        assert_eq!(rb.next().unwrap().value(), 20);
+        assert_eq!(rb.next_back().unwrap().value(), 50);
+        let mut rb_clone = rb.clone();
+        let rb_rest: Vec<u64> = rb.map(|e| e.value()).collect();
+        assert_eq!(rb_rest, [30, 40]);
+        assert_eq!(rb_clone.front().unwrap().value(), 20);
+        assert_eq!(rb_clone.back().unwrap().value(), 50);
+        let rb_clone_rest: Vec<u64> = rb_clone.rev().map(|e| e.value()).collect();
+        assert_eq!(rb_clone_rest, [40, 30]);
+        map.check().unwrap();
       }
 
       #[cfg(feature = "std")]

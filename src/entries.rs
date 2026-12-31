@@ -263,21 +263,14 @@ impl<
 {
   #[inline]
   fn clone(&self) -> Self {
-    *self
+    Self {
+      walk: self.walk,
+      order: self.order,
+      snapshot: self.snapshot,
+      now: self.now,
+      _value: PhantomData,
+    }
   }
-}
-
-impl<
-    K: ?Sized,
-    V: ?Sized,
-    C,
-    T: Trailer,
-    M: Memory,
-    S: Snap,
-    const VERSIONS: bool,
-    const ALL: bool,
-  > Copy for CoreIter<'_, K, V, C, T, M, S, VERSIONS, ALL>
-{
 }
 
 impl<
@@ -369,7 +362,7 @@ impl<
     K: Stored,
     C: KeyOrder<K> + for<'k> Comparator<K::View<'k>, Q>,
   {
-    let edge = Edge::start(bound.map(|q| QueryProbe::new(self.order.inner(), q)));
+    let edge = Edge::start(bound.map(|q| QueryProbe::<K, _, _>::new(self.order.inner(), q)));
     self
       .walk
       .seek_forward(edge.as_ref(), None::<&Edge<Key<'_, Adapter<K, C>>>>, None)
@@ -385,7 +378,7 @@ impl<
     K: Stored,
     C: KeyOrder<K> + for<'k> Comparator<K::View<'k>, Q>,
   {
-    let edge = Edge::end(bound.map(|q| QueryProbe::new(self.order.inner(), q)));
+    let edge = Edge::end(bound.map(|q| QueryProbe::<K, _, _>::new(self.order.inner(), q)));
     self
       .walk
       .seek_backward(edge.as_ref(), None::<&Edge<Key<'_, Adapter<K, C>>>>, None)
@@ -588,7 +581,7 @@ impl<
     K: Stored,
     C: KeyOrder<K> + for<'k> Comparator<K::View<'k>, Q>,
   {
-    let edge = Edge::start(bound.map(|q| QueryProbe::new(self.order.inner(), q)));
+    let edge = Edge::start(bound.map(|q| QueryProbe::<K, _, _>::new(self.order.inner(), q)));
     self
       .walk
       .seek_forward(edge.as_ref(), self.start.as_ref(), self.end.as_ref())
@@ -604,7 +597,7 @@ impl<
     K: Stored,
     C: KeyOrder<K> + for<'k> Comparator<K::View<'k>, Q>,
   {
-    let edge = Edge::end(bound.map(|q| QueryProbe::new(self.order.inner(), q)));
+    let edge = Edge::end(bound.map(|q| QueryProbe::<K, _, _>::new(self.order.inner(), q)));
     self
       .walk
       .seek_backward(edge.as_ref(), self.start.as_ref(), self.end.as_ref())
@@ -717,20 +710,6 @@ impl<
 }
 
 impl<
-    K: ?Sized,
-    V: ?Sized,
-    C,
-    Q: Copy,
-    T: Trailer,
-    M: Memory,
-    S: Snap,
-    const VERSIONS: bool,
-    const ALL: bool,
-  > Copy for CoreRangeBy<'_, K, V, C, Q, T, M, S, VERSIONS, ALL>
-{
-}
-
-impl<
     'a,
     K: ?Sized,
     V: ?Sized,
@@ -827,7 +806,7 @@ impl<
     Q: Copy,
     C: KeyOrder<K> + for<'k> Comparator<K::View<'k>, Q> + for<'k> Comparator<K::View<'k>, Q2>,
   {
-    let edge = Edge::start(bound.map(|q| QueryProbe::new(self.order.inner(), q)));
+    let edge = Edge::start(bound.map(|q| QueryProbe::<K, _, _>::new(self.order.inner(), q)));
     self
       .walk
       .seek_forward(edge.as_ref(), self.start.as_ref(), self.end.as_ref())
@@ -844,7 +823,7 @@ impl<
     Q: Copy,
     C: KeyOrder<K> + for<'k> Comparator<K::View<'k>, Q> + for<'k> Comparator<K::View<'k>, Q2>,
   {
-    let edge = Edge::end(bound.map(|q| QueryProbe::new(self.order.inner(), q)));
+    let edge = Edge::end(bound.map(|q| QueryProbe::<K, _, _>::new(self.order.inner(), q)));
     self
       .walk
       .seek_backward(edge.as_ref(), self.start.as_ref(), self.end.as_ref())
@@ -1164,13 +1143,8 @@ macro_rules! define_entries {
     {
       #[inline]
       fn clone(&self) -> Self {
-        *self
+        Self(self.0.clone())
       }
-    }
-
-    impl<K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool> Copy
-      for Iter<'_, K, V, C, T, ALL>
-    {
     }
 
     impl<'a, K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool>
@@ -1191,6 +1165,11 @@ macro_rules! define_entries {
       }
 
       /// Repositions the iterator at the first entry satisfying `bound` and returns it.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
       #[inline]
       pub fn seek_lower_bound(
         &mut self,
@@ -1204,6 +1183,11 @@ macro_rules! define_entries {
       }
 
       /// Repositions the iterator at the last entry satisfying `bound` and returns it.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
       #[inline]
       pub fn seek_upper_bound(
         &mut self,
@@ -1305,6 +1289,11 @@ macro_rules! define_entries {
       }
 
       /// Repositions the range iterator at the first in-range entry satisfying `bound`.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
       #[inline]
       pub fn seek_lower_bound(
         &mut self,
@@ -1318,6 +1307,11 @@ macro_rules! define_entries {
       }
 
       /// Repositions the range iterator at the last in-range entry satisfying `bound`.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
       #[inline]
       pub fn seek_upper_bound(
         &mut self,
@@ -1406,11 +1400,6 @@ macro_rules! define_entries {
       }
     }
 
-    impl<K: ?Sized, V: ?Sized, C, Q: Copy, T: crate::Trailer, const ALL: bool> Copy
-      for RangeBy<'_, K, V, C, Q, T, ALL>
-    {
-    }
-
     impl<'a, K: ?Sized, V: ?Sized, C, Q, T: crate::Trailer, const ALL: bool>
       RangeBy<'a, K, V, C, Q, T, ALL>
     {
@@ -1429,6 +1418,11 @@ macro_rules! define_entries {
       }
 
       /// Repositions the range iterator at the first in-range entry satisfying `bound`.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
       #[inline]
       pub fn seek_lower_bound(
         &mut self,
@@ -1443,6 +1437,11 @@ macro_rules! define_entries {
       }
 
       /// Repositions the range iterator at the last in-range entry satisfying `bound`.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
       #[inline]
       pub fn seek_upper_bound(
         &mut self,

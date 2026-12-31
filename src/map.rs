@@ -5,12 +5,13 @@
 use core::{fmt, marker::PhantomData};
 
 use keyway::{Comparator, Invalid, Out, Stored};
-use rarena_allocator::offset::{Allocator, Error as ArenaError, Freelist, Options};
+use rarena_allocator::offset::{Allocator, Error as ArenaError};
 
 use crate::{
   entries::{define_entries, CoreEntry, Snap},
   error::Error,
   list::{self, Existing, Key, List, Memory, Shared, Trailer},
+  options::Options,
   typed::{checked_write, map_put_bytes_error, map_put_value_error, Adapter, KeyOrder},
   views::{define_view, CoreView},
 };
@@ -78,20 +79,17 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
     V: Stored,
     C: KeyOrder<K>,
   {
-    // Guard against zero before reaching `rarena`, which panics on a zero-byte arena.
-    if capacity == 0 {
-      return Err(Error::ArenaTooSmall);
-    }
-    let arena = Options::new()
-      .with_capacity(capacity)
-      .with_maximum_alignment(128)
-      .with_freelist(Freelist::None)
-      .with_zeroed(false)
-      .alloc::<M::Arena>()
-      .map_err(|err| match err {
-        ArenaError::InsufficientSpace { .. } => Error::ArenaTooSmall,
-        other => Error::Arena(other),
-      })?;
+    Self::alloc_with_options(Options::new(capacity), comparator)
+  }
+
+  /// Allocates an arena according to `options` and initializes a map in it.
+  pub(crate) fn alloc_with_options(options: Options, comparator: C) -> Result<Self, Error>
+  where
+    K: Stored,
+    V: Stored,
+    C: KeyOrder<K>,
+  {
+    let arena = options.alloc_arena::<M::Arena>()?;
     Self::new_in(arena, comparator)
   }
 
@@ -129,6 +127,11 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
     now: Option<T::Now>,
   ) -> CoreView<'_, K, V, C, T, M, S, VERSIONS, ALL> {
     CoreView::new(&self.list, snapshot, now)
+  }
+
+  #[cfg(test)]
+  pub(crate) const fn arena(&self) -> &M::Arena {
+    self.list.arena()
   }
 
   #[cfg(test)]
@@ -570,6 +573,19 @@ macro_rules! define_unversioned_map {
         crate::map::RawMap::alloc_with(capacity, comparator).map(Self)
       }
 
+      #[inline]
+      pub(crate) fn alloc_with_options(
+        options: crate::options::Options,
+        comparator: C,
+      ) -> Result<Self, crate::error::Error>
+      where
+        K: keyway::Stored,
+        V: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        crate::map::RawMap::alloc_with_options(options, comparator).map(Self)
+      }
+
       /// Returns the most bytes a single entry with `key_len` and `value_len` bytes can require
       /// (271 bytes plus [`Trailer::SIZE`](crate::Trailer::SIZE), `key_len`, and `value_len`).
       #[inline]
@@ -863,6 +879,12 @@ macro_rules! define_unversioned_map {
           .0
           .remove_unversioned_with_trailer(key, trailer)
           .map(|opt| opt.map(Entry))
+      }
+
+      #[cfg(test)]
+      #[allow(dead_code)]
+      pub(crate) fn arena(&self) -> &<$mem as crate::list::Memory>::Arena {
+        self.0.arena()
       }
 
       #[cfg(test)]

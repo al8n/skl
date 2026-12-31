@@ -98,6 +98,19 @@ macro_rules! define_versioned_map {
         crate::map::RawMap::alloc_with(capacity, comparator).map(Self)
       }
 
+      #[inline]
+      pub(crate) fn alloc_with_options(
+        options: crate::options::Options,
+        comparator: C,
+      ) -> Result<Self, crate::error::Error>
+      where
+        K: keyway::Stored,
+        V: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        crate::map::RawMap::alloc_with_options(options, comparator).map(Self)
+      }
+
       /// Returns the most bytes a single entry with `key_len` and `value_len` bytes can require
       /// (279 bytes plus [`Trailer::SIZE`](crate::Trailer::SIZE), `key_len`, and `value_len`).
       #[inline]
@@ -217,6 +230,12 @@ macro_rules! define_versioned_map {
           .0
           .remove_versioned(version, key, trailer)
           .map(|opt| opt.map(Entry))
+      }
+
+      #[cfg(test)]
+      #[allow(dead_code)]
+      pub(crate) fn arena(&self) -> &<$mem as crate::list::Memory>::Arena {
+        self.0.arena()
       }
 
       #[cfg(test)]

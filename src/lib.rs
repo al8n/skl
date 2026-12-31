@@ -26,10 +26,13 @@ mod trailer;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use trailer::Expires;
 
+mod builder;
 mod entries;
 /// Error types for skip map operations.
 pub mod error;
 mod map;
+/// Configuration options for skip maps.
+pub mod options;
 mod typed;
 /// Versioned (MVCC) concurrent skip maps.
 pub mod versioned;
@@ -45,12 +48,14 @@ pub mod unsync {
   }
 }
 
+pub use builder::{Build, Builder};
 pub use error::Error;
 pub use keyway::{
   self, Ascend, Comparable, Comparator, Direction, Equivalent, Equivalentor, Invalid, Natural,
   Order, Out, Stored,
 };
 pub use map::{Entry, Iter, Range, RangeBy, SkipMap, View};
+pub use options::{Freelist, Options};
 pub use typed::{By, KeyOrder, With};
 
 #[inline]

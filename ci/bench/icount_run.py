@@ -435,6 +435,7 @@ def evaluate_results(
     max_ir_regression_pct: float,
     max_alloc_count_delta: int,
     enforce_gate: bool,
+    enforce_limits: bool = True,
     exact_ir: bool = False,
     label: str = "",
     arch: str = "",
@@ -477,7 +478,7 @@ def evaluate_results(
                     f"self alloc drift ({d_alloc_count:+d} allocs, "
                     f"{d_alloc_bytes:+d} B, {d_peak_bytes:+d} peak B)"
                 )
-        else:
+        elif enforce_limits:
             if exact_ir:
                 if ir_delta != 0:
                     reasons.append(f"Ir delta {ir_delta:+.3f} != 0")
@@ -508,6 +509,8 @@ def evaluate_results(
         if reasons:
             status = "FAIL" if enforce_gate else "WARN"
             failures.append(f"{case}: {'; '.join(reasons)}")
+        elif not self_mode and not enforce_limits:
+            status = "INFO"
         else:
             status = "PASS"
 
@@ -597,6 +600,12 @@ def render_markdown(doc: dict[str, Any]) -> str:
             f"- gate (`--self`): require exact `+0.000% Ir` and `0` alloc delta "
             f"(enforced=`{str(gate['enforce_gate']).lower()}`) -> **{eval_res['overall']}**"
         )
+    elif not gate.get("enforce_limits", True):
+        reason = meta.get("limits_skip_reason") or "regression limits skipped (informational only)"
+        lines.append(
+            f"- gate: {reason}; missing-row check enforced=`{str(gate['enforce_gate']).lower()}` "
+            f"-> **{eval_res['overall']}**"
+        )
     elif gate.get("exact_ir", False):
         lines.append(
             f"- gate: exact `Ir` equality, `dAllocs <= +{gate['max_alloc_count_delta']}` "
@@ -608,6 +617,8 @@ def render_markdown(doc: dict[str, Any]) -> str:
             f"`dAllocs <= +{gate['max_alloc_count_delta']}` "
             f"(enforced=`{str(gate['enforce_gate']).lower()}`) -> **{eval_res['overall']}**"
         )
+    if meta.get("harness_note"):
+        lines.append(f"- harness: {meta['harness_note']}")
     lines.append(
         f"- {eval_res['summary']['cases']} case(s); geometric mean `head Ir / base Ir`: "
         f"`{eval_res['summary']['geomean_ir_ratio']:.4f}`"
@@ -616,6 +627,11 @@ def render_markdown(doc: dict[str, Any]) -> str:
         lines.append(
             "- disappeared rows (present on base, missing on head): "
             + ", ".join(f"`{c}`" for c in meta["only_base"])
+        )
+    if meta.get("changed_harness_rows"):
+        lines.append(
+            "- rows changed in the harness (from then on they measure something else): "
+            + ", ".join(f"`{c}`" for c in meta["changed_harness_rows"])
         )
     release_doc = doc.get("release")
     if isinstance(release_doc, dict) and release_doc.get("status") == "skipped":
@@ -717,6 +733,17 @@ def render_markdown(doc: dict[str, Any]) -> str:
             "",
             f"### Last Release Comparison (`{rel_tag}` `{rel_rev}` vs head, limit `+{rel_limit:.2f}%`)",
             "",
+        ]
+        if release_doc.get("harness_note"):
+            lines.append(f"- harness: {release_doc['harness_note']}")
+        if release_doc.get("limits_skip_reason"):
+            lines.append(f"- release gate: {release_doc['limits_skip_reason']}")
+        if release_doc.get("changed_harness_rows"):
+            lines.append(
+                "- rows changed in the harness since release (from then on they measure something else): "
+                + ", ".join(f"`{c}`" for c in release_doc["changed_harness_rows"])
+            )
+        lines += [
             f"- {rel_eval['summary']['cases']} case(s); geometric mean `head Ir / release Ir`: "
             f"`{rel_eval['summary']['geomean_ir_ratio']:.4f}` -> **{rel_eval['overall']}**",
             "",
@@ -898,10 +925,10 @@ def detect_host_triple() -> str:
     raise AssertionError("unreachable")
 
 
-def find_icount_package(
+def find_icount_target_info(
     tree: str, wanted_pkg: str | None, *, allow_fail: bool = False
-) -> str | None:
-    """Return package name declaring bench target `icount` in `tree`, or None."""
+) -> tuple[str, str, str] | None:
+    """Return `(pkg_name, benches_dir_rel, icount_src_rel)` for bench target `icount`, or None."""
     manifest = os.path.join(tree, "Cargo.toml")
     if not os.path.isfile(manifest):
         return None
@@ -915,13 +942,310 @@ def find_icount_package(
             return None
         die(f"`cargo metadata` failed in `{tree}`: {proc.stderr.strip()}")
     meta = json.loads(proc.stdout)
+    tree_abs = os.path.abspath(tree)
     for pkg in meta.get("packages") or []:
         if wanted_pkg and pkg.get("name") != wanted_pkg:
             continue
         for target in pkg.get("targets") or []:
             if target.get("name") == "icount" and "bench" in (target.get("kind") or []):
-                return str(pkg["name"])
+                src_path = target.get("src_path") or os.path.join(tree_abs, "benches", "icount.rs")
+                icount_src_rel = os.path.relpath(os.path.abspath(src_path), tree_abs)
+                benches_dir_rel = os.path.dirname(icount_src_rel)
+                return str(pkg["name"]), benches_dir_rel, icount_src_rel
     return None
+
+
+def find_icount_package(
+    tree: str, wanted_pkg: str | None, *, allow_fail: bool = False
+) -> str | None:
+    """Return package name declaring bench target `icount` in `tree`, or None."""
+    info = find_icount_target_info(tree, wanted_pkg, allow_fail=allow_fail)
+    return info[0] if info is not None else None
+
+
+PRODUCTION_BASENAMES = frozenset(
+    {"Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain", "rust-toolchain.toml"}
+)
+
+
+def is_production_file(rel_path: str) -> bool:
+    """Return True if `rel_path` affects production library code, manifests, lockfile, or toolchain."""
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    basename = parts[-1]
+    if "src" in parts[:-1]:
+        return True
+    if basename in PRODUCTION_BASENAMES:
+        return True
+    if parts in ([".cargo", "config"], [".cargo", "config.toml"]):
+        return True
+    return False
+
+
+def list_changed_files(
+    repo_root: str, base_rev: str, head_rev: str, *, head_is_dirty: bool = False
+) -> list[str]:
+    """List repo-relative files differing between `base_rev` and `head_rev` (or dirty worktree)."""
+    changed: set[str] = set()
+    cmd = (
+        ["git", "-C", repo_root, "diff", "--name-only", base_rev]
+        if head_is_dirty
+        else ["git", "-C", repo_root, "diff", "--name-only", base_rev, head_rev]
+    )
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        die(f"`{' '.join(cmd)}` failed ({proc.returncode}): {proc.stderr.strip()}")
+    for raw in proc.stdout.splitlines():
+        path = raw.strip()
+        if path:
+            changed.add(path)
+    if head_is_dirty:
+        untracked = subprocess.run(
+            ["git", "-C", repo_root, "ls-files", "--others", "--exclude-standard"],
+            capture_output=True,
+            text=True,
+        )
+        if untracked.returncode == 0:
+            for raw in untracked.stdout.splitlines():
+                path = raw.strip()
+                if path:
+                    changed.add(path)
+    return sorted(changed)
+
+
+def changed_production_files(changed_files: list[str]) -> list[str]:
+    """Filter `changed_files` down to production library/manifest/lockfile/toolchain files."""
+    return [p for p in changed_files if is_production_file(p)]
+
+
+def read_dir_snapshot(root: str, rel_dir: str) -> dict[str, bytes]:
+    """Read all files under `root/rel_dir` into a deterministic `{rel_path: bytes}` map."""
+    base_dir = os.path.join(root, rel_dir)
+    if not os.path.isdir(base_dir):
+        return {}
+    snap: dict[str, bytes] = {}
+    for dirpath, dirnames, filenames in os.walk(base_dir):
+        dirnames.sort()
+        for fname in sorted(filenames):
+            full = os.path.join(dirpath, fname)
+            rel = os.path.relpath(full, base_dir).replace("\\", "/")
+            with open(full, "rb") as handle:
+                snap[rel] = handle.read()
+    return snap
+
+
+def harness_files_differ(
+    base_tree: str, base_benches_dir: str, head_tree: str, head_benches_dir: str
+) -> bool:
+    """Return True if the benchmark harness directory differs between `base_tree` and `head_tree`."""
+    if base_benches_dir.replace("\\", "/") != head_benches_dir.replace("\\", "/"):
+        return True
+    return read_dir_snapshot(base_tree, base_benches_dir) != read_dir_snapshot(
+        head_tree, head_benches_dir
+    )
+
+
+def overlay_harness_dir(
+    src_tree: str, src_benches_dir: str, dst_tree: str, dst_benches_dir: str
+) -> None:
+    """Overlay `src_tree/src_benches_dir` onto `dst_tree/dst_benches_dir`, keeping unrelated benches."""
+    src_dir = os.path.join(src_tree, src_benches_dir)
+    dst_dir = os.path.join(dst_tree, dst_benches_dir)
+    if not os.path.isdir(src_dir):
+        die(f"source harness directory does not exist: `{src_dir}`")
+    os.makedirs(dst_dir, exist_ok=True)
+    shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+
+
+def _strip_rust_line_comments(text: str) -> str:
+    """Strip `//` line comments outside double-quoted string literals."""
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        in_str = False
+        escaped = False
+        cut = len(line)
+        idx = 0
+        while idx < len(line):
+            ch = line[idx]
+            if escaped:
+                escaped = False
+                idx += 1
+                continue
+            if in_str:
+                if ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                idx += 1
+                continue
+            if ch == '"':
+                in_str = True
+                idx += 1
+                continue
+            if ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+                cut = idx
+                break
+            idx += 1
+        out_lines.append(line[:cut])
+    return "\n".join(out_lines)
+
+
+def _extract_balanced(text: str, open_idx: int, open_ch: str, close_ch: str) -> str:
+    """Return slice from `open_idx` through its matching `close_ch`."""
+    depth = 0
+    in_str = False
+    escaped = False
+    idx = open_idx
+    while idx < len(text):
+        ch = text[idx]
+        if escaped:
+            escaped = False
+            idx += 1
+            continue
+        if in_str:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            idx += 1
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return text[open_idx : idx + 1]
+        idx += 1
+    return text[open_idx:]
+
+
+def _norm_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _extract_rust_fns(clean_src: str) -> dict[str, str]:
+    """Extract `fn name(...) { ... }` bodies keyed by function name."""
+    fns: dict[str, str] = {}
+    for match in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b", clean_src):
+        name = match.group(1)
+        brace = clean_src.find("{", match.end())
+        semi = clean_src.find(";", match.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            continue
+        body = _extract_balanced(clean_src, brace, "{", "}")
+        fns[name] = _norm_ws(clean_src[match.start() : brace] + body)
+    return fns
+
+
+def _extract_case_entry(clean_src: str, case_name: str) -> str:
+    """Extract the `Case { ... }` or macro entry declaring `case_name` in `CASES`."""
+    needle = f'"{case_name}"'
+    pos = clean_src.find("const CASES")
+    search_start = pos if pos != -1 else 0
+    idx = clean_src.find(needle, search_start)
+    if idx == -1:
+        idx = clean_src.find(needle)
+    if idx == -1:
+        return ""
+    # Walk backwards to find enclosing `Case {` or `<macro>!(`
+    window_start = max(0, idx - 240)
+    prefix = clean_src[window_start:idx]
+    brace_pos = prefix.rfind("{")
+    paren_pos = prefix.rfind("(")
+    if brace_pos > paren_pos:
+        open_idx = window_start + brace_pos
+        return _norm_ws(_extract_balanced(clean_src, open_idx, "{", "}"))
+    if paren_pos != -1:
+        open_idx = window_start + paren_pos
+        return _norm_ws(_extract_balanced(clean_src, open_idx, "(", ")"))
+    return _norm_ws(clean_src[window_start : min(len(clean_src), idx + 240)])
+
+
+HARNESS_DISPATCH_FNS = frozenset(
+    {
+        "main",
+        "run_counted",
+        "check_cases",
+        "check_alloc_cases",
+        "emit_alloc_json",
+        "find_case",
+        "runner_for",
+        "usage",
+        "measure_alloc",
+        "black_box",
+    }
+)
+
+
+def _case_fingerprint(clean_src: str, fns: dict[str, str], case_name: str) -> str:
+    entry = _extract_case_entry(clean_src, case_name)
+    if not entry:
+        return ""
+    parts = [entry]
+    seen: set[str] = set()
+    frontier = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", entry))
+    for _depth in range(2):
+        next_frontier: set[str] = set()
+        for ident in sorted(frontier):
+            if ident in seen or ident in HARNESS_DISPATCH_FNS:
+                continue
+            seen.add(ident)
+            if ident in fns:
+                body = fns[ident]
+                parts.append(body)
+                next_frontier.update(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", body))
+        frontier = next_frontier
+    # Also include `CaseKind::<Variant>` dispatch arm if present.
+    for variant in sorted(set(re.findall(r"\bCaseKind::([A-Za-z_][A-Za-z0-9_]*)\b", entry))):
+        for arm in re.findall(
+            rf"CaseKind::{re.escape(variant)}\b[^,}}]*=>[^,}}]+", clean_src
+        ):
+            parts.append(_norm_ws(arm))
+            for ident in sorted(set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", arm))):
+                if ident in fns and ident not in seen and ident not in HARNESS_DISPATCH_FNS:
+                    seen.add(ident)
+                    parts.append(fns[ident])
+    return "\n".join(parts)
+
+
+def detect_changed_harness_rows(
+    base_src: str, head_src: str, common_cases: list[str]
+) -> list[str]:
+    """Return common rows whose harness definition or handler changed between base and head."""
+    clean_base = _strip_rust_line_comments(base_src)
+    clean_head = _strip_rust_line_comments(head_src)
+    if clean_base == clean_head:
+        return []
+    base_fns = _extract_rust_fns(clean_base)
+    head_fns = _extract_rust_fns(clean_head)
+    changed: list[str] = []
+    for case in common_cases:
+        fp_base = _case_fingerprint(clean_base, base_fns, case)
+        fp_head = _case_fingerprint(clean_head, head_fns, case)
+        if fp_base != fp_head:
+            changed.append(case)
+    return changed
+
+
+def build_optional_allocator(work_dir: str) -> str | None:
+    """Compile optional `icount_malloc.c` beside this script when present."""
+    source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icount_malloc.c")
+    if not os.path.isfile(source):
+        return None
+    built = os.path.join(work_dir, "icount_malloc.o")
+    if " " in built:
+        die(f"`{built}` goes into RUSTFLAGS and must not contain a space")
+    cmd = ["cc", "-O2", "-fPIC", "-fno-builtin", "-c", source, "-o", built]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        die(f"`{' '.join(cmd)}` failed ({proc.returncode}): {proc.stderr.strip()}")
+    return built
 
 
 def resolve_shared_lock(head_tree: str, base_tree: str, repo_root: str, host_triple: str) -> None:
@@ -962,7 +1286,9 @@ def build_icount_binary(
     host_triple: str,
     extra_rustflags: str,
     features_arg: str,
-) -> str:
+    *,
+    allow_fail: bool = False,
+) -> str | None:
     """Build bench target `icount` with single-CGU and target-scoped alignment flags."""
     cmd = [
         "cargo",
@@ -996,6 +1322,8 @@ def build_icount_binary(
 
     proc = subprocess.run(cmd, cwd=tree, env=env, stdout=subprocess.PIPE, text=True)
     if proc.returncode != 0:
+        if allow_fail:
+            return None
         die(f"build of `{side}` icount failed with exit code {proc.returncode}")
 
     exe = None
@@ -1018,6 +1346,8 @@ def build_icount_binary(
             exe = str(msg["executable"])
 
     if not exe or not os.path.isfile(exe):
+        if allow_fail:
+            return None
         die(f"failed to locate compiled `icount` executable for `{side}`")
     return exe
 
@@ -1084,19 +1414,25 @@ def probe_base_protocol(cmd_prefix: list[str]) -> str | None:
     return None
 
 
-def run_check_and_list(binary: str, side: str) -> list[str]:
+def run_check_and_list(binary: str, side: str, *, allow_fail: bool = False) -> list[str] | None:
     for check_args in (["--check"], ["--alloc", "--check"]):
         proc = subprocess.run([binary, *check_args], capture_output=True, text=True)
         if proc.returncode != 0:
+            if allow_fail:
+                return None
             die(
                 f"`{side}` `{' '.join(check_args)}` failed ({proc.returncode}): "
                 f"{(proc.stderr or proc.stdout).strip()}"
             )
     proc = subprocess.run([binary, "--list"], capture_output=True, text=True)
     if proc.returncode != 0:
+        if allow_fail:
+            return None
         die(f"`{side}` `--list` failed ({proc.returncode}): {proc.stderr.strip()}")
     rows = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if not rows:
+        if allow_fail:
+            return None
         die(f"`{side}` `--list` returned zero cases")
     return rows
 
@@ -1261,18 +1597,20 @@ def run_icount(args: argparse.Namespace) -> int:
             capture_output=True,
             text=True,
         )
-        if status_proc.returncode == 0 and not status_proc.stdout.strip():
+        head_is_dirty = not (status_proc.returncode == 0 and not status_proc.stdout.strip())
+        if not head_is_dirty:
             add_wt(head_tree, head_rev)
         else:
             head_tree = repo_root
 
-        head_pkg = find_icount_package(head_tree, args.package or None)
-        if not head_pkg:
+        head_info = find_icount_target_info(head_tree, args.package or None)
+        if not head_info:
             die(f"head tree `{head_tree}` does not declare bench target `icount`")
+        head_pkg, head_benches_dir, head_icount_src_rel = head_info
 
         add_wt(base_tree, base_rev)
-        base_pkg = find_icount_package(base_tree, args.package or None)
-        if not base_pkg:
+        base_info = find_icount_target_info(base_tree, args.package or None)
+        if not base_info:
             if args.overlay_head_icount or args.require_exact_ir:
                 die("base does not declare the icount benchmark")
             fallback_reason = (
@@ -1285,20 +1623,17 @@ def run_icount(args: argparse.Namespace) -> int:
             self_mode = True
             mode = "self-fallback"
             add_wt(base_tree, head_rev)
-            base_pkg = head_pkg
+            base_info = head_info
+        base_pkg, base_benches_dir, base_icount_src_rel = base_info
 
         host_triple = detect_host_triple()
         host_facts = collect_host_facts()
         resolve_shared_lock(head_tree, base_tree, repo_root, host_triple)
 
-        if args.overlay_head_icount:
-            if self_mode:
-                die("benchmark overlay requires distinct base and head revisions")
-            # Only the benchmark input changes; the base library remains untouched.
-            shutil.copyfile(
-                os.path.join(head_tree, "benches", "icount.rs"),
-                os.path.join(base_tree, "benches", "icount.rs"),
-            )
+        alloc_obj = build_optional_allocator(work_dir)
+        effective_rustflags = (
+            f"{args.rustflags} -C link-arg={alloc_obj}" if alloc_obj else args.rustflags
+        )
 
         base_built = build_icount_binary(
             "base",
@@ -1306,7 +1641,7 @@ def run_icount(args: argparse.Namespace) -> int:
             base_pkg,
             os.path.join(work_dir, "target-base"),
             host_triple,
-            args.rustflags,
+            effective_rustflags,
             args.cargo_features,
         )
         head_built = build_icount_binary(
@@ -1315,25 +1650,29 @@ def run_icount(args: argparse.Namespace) -> int:
             head_pkg,
             os.path.join(work_dir, "target-head"),
             host_triple,
-            args.rustflags,
+            effective_rustflags,
             args.cargo_features,
         )
+        assert base_built is not None and head_built is not None
         if os.path.samefile(base_built, head_built):
             die("base and head resolved to the exact same executable file")
 
         # Copy to equal-length paths so argv[0] and stack layout match identically.
-        bin_base_dir = os.path.join(work_dir, "bin-base")
-        bin_head_dir = os.path.join(work_dir, "bin-head")
-        os.makedirs(bin_base_dir, exist_ok=True)
-        os.makedirs(bin_head_dir, exist_ok=True)
-        base_bin = os.path.join(bin_base_dir, "icount")
-        head_bin = os.path.join(bin_head_dir, "icount")
-        shutil.copy2(base_built, base_bin)
-        shutil.copy2(head_built, head_bin)
+        def stage_bin(tag: str, built: str) -> str:
+            if len(tag) != 4:
+                die(f"internal error: bin tag `{tag}` must be 4 chars")
+            bdir = os.path.join(work_dir, f"bin-{tag}")
+            os.makedirs(bdir, exist_ok=True)
+            dst = os.path.join(bdir, "icount")
+            shutil.copy2(built, dst)
+            return dst
+
+        base_own_bin = stage_bin("base", base_built)
+        head_own_bin = stage_bin("head", head_built)
 
         if not self_mode:
             try:
-                incompat = probe_base_protocol([base_bin])
+                incompat = probe_base_protocol([base_own_bin])
             except IcountError as err:
                 die(str(err))
             if incompat is not None:
@@ -1350,6 +1689,7 @@ def run_icount(args: argparse.Namespace) -> int:
                 self_mode = True
                 mode = "self-fallback"
                 add_wt(base_tree, head_rev)
+                base_pkg, base_benches_dir, base_icount_src_rel = head_info
                 resolve_shared_lock(head_tree, base_tree, repo_root, host_triple)
                 base_built = build_icount_binary(
                     "base",
@@ -1357,19 +1697,169 @@ def run_icount(args: argparse.Namespace) -> int:
                     head_pkg,
                     os.path.join(work_dir, "target-base"),
                     host_triple,
-                    args.rustflags,
+                    effective_rustflags,
                     args.cargo_features,
                 )
+                assert base_built is not None
                 if os.path.samefile(base_built, head_built):
                     die("base and head resolved to the exact same executable file")
-                shutil.copy2(base_built, base_bin)
+                base_own_bin = stage_bin("base", base_built)
 
-        base_cases = run_check_and_list(base_bin, "base")
-        head_cases = run_check_and_list(head_bin, "head")
-        base_set = set(base_cases)
-        common, only_base, only_head = partition_cases(base_cases, head_cases)
-        if not common:
-            die(f"base and head share no common icount cases ({base_cases} vs {head_cases})")
+        # Own lists are ALWAYS checked before any harness overlay (Rule 3).
+        base_own_cases = run_check_and_list(base_own_bin, "base")
+        head_own_cases = run_check_and_list(head_own_bin, "head")
+        assert base_own_cases is not None and head_own_cases is not None
+        own_common, only_base, own_only_head = partition_cases(base_own_cases, head_own_cases)
+
+        changed_harness_rows: list[str] = []
+        harness_differs = False
+        if not self_mode:
+            harness_differs = harness_files_differ(
+                base_tree, base_benches_dir, head_tree, head_benches_dir
+            )
+            if harness_differs:
+                base_src_path = os.path.join(base_tree, base_icount_src_rel)
+                head_src_path = os.path.join(head_tree, head_icount_src_rel)
+                if os.path.isfile(base_src_path) and os.path.isfile(head_src_path):
+                    with open(base_src_path, encoding="utf-8") as fh:
+                        base_src_txt = fh.read()
+                    with open(head_src_path, encoding="utf-8") as fh:
+                        head_src_txt = fh.read()
+                    changed_harness_rows = detect_changed_harness_rows(
+                        base_src_txt, head_src_txt, own_common
+                    )
+
+        prod_changed: list[str] = []
+        if not self_mode:
+            changed_files = list_changed_files(
+                repo_root, base_rev, head_rev, head_is_dirty=head_is_dirty
+            )
+            prod_changed = changed_production_files(changed_files)
+
+        def make_head_overlay_tree(dst: str) -> None:
+            if not head_is_dirty:
+                add_wt(dst, head_rev)
+            else:
+                shutil.copytree(
+                    head_tree,
+                    dst,
+                    ignore=shutil.ignore_patterns(".git", "target"),
+                )
+
+        cmp_base_bin = base_own_bin
+        cmp_head_bin = head_own_bin
+        common = list(own_common)
+        only_head = list(own_only_head)
+        enforce_limits = True
+        limits_skip_reason = ""
+        harness_note = ""
+
+        if not self_mode:
+            if not prod_changed and not args.overlay_head_icount and not args.require_exact_ir:
+                enforce_limits = False
+                limits_skip_reason = (
+                    "no production files differ (src/, Cargo.toml, Cargo.lock, build.rs, toolchain); "
+                    "regression limits do not apply (informational only)"
+                )
+                print(f"::notice::icount_run: {limits_skip_reason}", file=sys.stderr)
+                harness_note = (
+                    "no production files differ; each revision ran its own harness (informational)"
+                )
+            elif harness_differs or args.overlay_head_icount:
+                # Rule 2: try head's harness over base first.
+                base_ov_tree = os.path.join(work_dir, "base-ov")
+                add_wt(base_ov_tree, base_rev)
+                shutil.copy2(
+                    os.path.join(head_tree, "Cargo.lock"),
+                    os.path.join(base_ov_tree, "Cargo.lock"),
+                )
+                overlay_harness_dir(head_tree, head_benches_dir, base_ov_tree, base_benches_dir)
+                base_ov_built = build_icount_binary(
+                    "base-overlay",
+                    base_ov_tree,
+                    base_pkg,
+                    os.path.join(work_dir, "target-bovl"),
+                    host_triple,
+                    effective_rustflags,
+                    args.cargo_features,
+                    allow_fail=not args.overlay_head_icount,
+                )
+                base_ov_cases: list[str] | None = None
+                base_ov_bin = ""
+                if base_ov_built is not None:
+                    base_ov_bin = stage_bin("bovl", base_ov_built)
+                    base_ov_cases = run_check_and_list(
+                        base_ov_bin, "base-overlay", allow_fail=not args.overlay_head_icount
+                    )
+
+                if base_ov_cases is not None:
+                    harness_note = "same harness on both sides: head harness laid over base"
+                    print(f"::notice::icount_run: {harness_note}", file=sys.stderr)
+                    cmp_base_bin = base_ov_bin
+                    cmp_head_bin = head_own_bin
+                    ov_common, _, ov_only_head = partition_cases(base_ov_cases, head_own_cases)
+                    common = ov_common
+                    only_head = ov_only_head
+                else:
+                    # Fallback: try base's harness over head.
+                    head_ov_tree = os.path.join(work_dir, "head-ov")
+                    make_head_overlay_tree(head_ov_tree)
+                    shutil.copy2(
+                        os.path.join(head_tree, "Cargo.lock"),
+                        os.path.join(head_ov_tree, "Cargo.lock"),
+                    )
+                    overlay_harness_dir(
+                        base_tree, base_benches_dir, head_ov_tree, head_benches_dir
+                    )
+                    head_ov_built = build_icount_binary(
+                        "head-overlay",
+                        head_ov_tree,
+                        head_pkg,
+                        os.path.join(work_dir, "target-hovl"),
+                        host_triple,
+                        effective_rustflags,
+                        args.cargo_features,
+                        allow_fail=True,
+                    )
+                    head_ov_cases: list[str] | None = None
+                    head_ov_bin = ""
+                    if head_ov_built is not None:
+                        head_ov_bin = stage_bin("hovl", head_ov_built)
+                        head_ov_cases = run_check_and_list(
+                            head_ov_bin, "head-overlay", allow_fail=True
+                        )
+
+                    if head_ov_cases is not None:
+                        harness_note = (
+                            "head harness does not build on base; base harness laid over head "
+                            "for common rows (head-only rows measured without a limit)"
+                        )
+                        print(f"::notice::icount_run: {harness_note}", file=sys.stderr)
+                        cmp_base_bin = base_own_bin
+                        cmp_head_bin = head_ov_bin
+                        ov_set = set(head_ov_cases)
+                        common = [c for c in own_common if c in ov_set]
+                        only_head = list(own_only_head)
+                    else:
+                        harness_note = (
+                            "neither harness builds on the other revision (public interface "
+                            "changed); comparing each with its own harness"
+                        )
+                        limits_skip_reason = (
+                            "public interface changed (neither harness builds on the other "
+                            "revision); regression limits do not apply"
+                        )
+                        print(f"::notice::icount_run: {limits_skip_reason}", file=sys.stderr)
+                        cmp_base_bin = base_own_bin
+                        cmp_head_bin = head_own_bin
+                        common = list(own_common)
+                        only_head = list(own_only_head)
+                        enforce_limits = False
+            else:
+                harness_note = "same harness on both sides (harness unchanged)"
+
+        if not common and not only_base:
+            die(f"base and head share no common icount cases ({base_own_cases} vs {head_own_cases})")
 
         missing_base = list(only_base)
         if args.filter:
@@ -1383,11 +1873,21 @@ def run_icount(args: argparse.Namespace) -> int:
             if not common and not only_head and not missing_base:
                 die(f"`--filter {args.filter}` matched zero icount cases")
 
-        alloc_base = run_alloc_deterministic(base_bin, "base")
-        alloc_head = run_alloc_deterministic(head_bin, "head")
-        for case in common + only_head:
-            if case not in alloc_head or (case in base_set and case not in alloc_base):
+        alloc_base = run_alloc_deterministic(cmp_base_bin, "base")
+        alloc_head_cmp = (
+            run_alloc_deterministic(cmp_head_bin, "head")
+            if cmp_head_bin != head_own_bin
+            else None
+        )
+        alloc_head_own = run_alloc_deterministic(head_own_bin, "head")
+        if alloc_head_cmp is None:
+            alloc_head_cmp = alloc_head_own
+        for case in common:
+            if case not in alloc_head_cmp or case not in alloc_base:
                 die(f"case `{case}` missing from `--alloc` output")
+        for case in only_head:
+            if case not in alloc_head_own:
+                die(f"head-only case `{case}` missing from `--alloc` output")
 
         allowed_entries: list[dict[str, Any]] = []
         allowed_path = ""
@@ -1410,37 +1910,40 @@ def run_icount(args: argparse.Namespace) -> int:
 
         cg_base: dict[str, dict[str, float]] = {}
         cg_head: dict[str, dict[str, float]] = {}
+        cg_head_own: dict[str, dict[str, float]] = {}
         for idx, case in enumerate(common):
             cg_base[case] = run_callgrind_case(
-                "base", base_bin, case, idx, args.k1, args.k2, cg_dir, args.timeout
+                "base", cmp_base_bin, case, idx, args.k1, args.k2, cg_dir, args.timeout
             )
             cg_head[case] = run_callgrind_case(
-                "head", head_bin, case, idx, args.k1, args.k2, cg_dir, args.timeout
+                "head", cmp_head_bin, case, idx, args.k1, args.k2, cg_dir, args.timeout
             )
+            if cmp_head_bin == head_own_bin:
+                cg_head_own[case] = cg_head[case]
         head_only = [
             {
                 "case": case,
                 "callgrind": run_callgrind_case(
-                    "head", head_bin, case, idx, args.k1, args.k2, cg_dir, args.timeout
+                    "head", head_own_bin, case, idx, args.k1, args.k2, cg_dir, args.timeout
                 ),
-                "alloc": alloc_head[case],
+                "alloc": alloc_head_own[case],
             }
             for idx, case in enumerate(only_head, start=len(common))
         ]
-        cg_head_all: dict[str, dict[str, float]] = dict(cg_head)
         for item in head_only:
-            cg_head_all[item["case"]] = item["callgrind"]
+            cg_head_own[item["case"]] = item["callgrind"]
 
         evaluation = evaluate_results(
             common,
             cg_base,
             cg_head,
             alloc_base,
-            alloc_head,
+            alloc_head_cmp,
             self_mode=self_mode,
             max_ir_regression_pct=args.max_ir_regression_pct,
             max_alloc_count_delta=args.max_alloc_count_delta,
             enforce_gate=args.enforce_gate,
+            enforce_limits=enforce_limits,
             exact_ir=args.require_exact_ir,
             label=args.label,
             arch=host_facts["arch"],
@@ -1475,11 +1978,12 @@ def run_icount(args: argparse.Namespace) -> int:
                         cg_base,
                         cg_head,
                         alloc_base,
-                        alloc_head,
+                        alloc_head_cmp,
                         self_mode=False,
                         max_ir_regression_pct=args.release_max_ir_regression_pct,
                         max_alloc_count_delta=args.max_alloc_count_delta,
                         enforce_gate=args.enforce_gate,
+                        enforce_limits=enforce_limits,
                         exact_ir=False,
                         label=args.label,
                         arch=host_facts["arch"],
@@ -1493,15 +1997,18 @@ def run_icount(args: argparse.Namespace) -> int:
                         "reused_base": True,
                         "max_ir_regression_pct": args.release_max_ir_regression_pct,
                         "only_release": only_base,
+                        "harness_note": harness_note,
+                        "limits_skip_reason": limits_skip_reason,
+                        "changed_harness_rows": changed_harness_rows,
                         "evaluation": rel_eval,
                     }
                 else:
                     rel_tree = os.path.join(work_dir, "rtag")
                     add_wt(rel_tree, rel_rev)
-                    rel_pkg = find_icount_package(
+                    rel_info = find_icount_target_info(
                         rel_tree, args.package or None, allow_fail=True
                     )
-                    if not rel_pkg:
+                    if not rel_info:
                         reason = (
                             f"last release `{release_tag}` ({rel_rev[:12]}) has none of the "
                             "current icount rows (no `icount` bench target); continuing"
@@ -1514,6 +2021,7 @@ def run_icount(args: argparse.Namespace) -> int:
                             "reason": reason,
                         }
                     else:
+                        rel_pkg, rel_benches_dir, rel_icount_src_rel = rel_info
                         resolve_shared_lock(head_tree, rel_tree, repo_root, host_triple)
                         rel_built = build_icount_binary(
                             "release",
@@ -1521,15 +2029,13 @@ def run_icount(args: argparse.Namespace) -> int:
                             rel_pkg,
                             os.path.join(work_dir, "target-rtag"),
                             host_triple,
-                            args.rustflags,
+                            effective_rustflags,
                             args.cargo_features,
                         )
-                        bin_rel_dir = os.path.join(work_dir, "bin-rtag")
-                        os.makedirs(bin_rel_dir, exist_ok=True)
-                        rel_bin = os.path.join(bin_rel_dir, "icount")
-                        shutil.copy2(rel_built, rel_bin)
+                        assert rel_built is not None
+                        rel_own_bin = stage_bin("rtag", rel_built)
                         try:
-                            rel_incompat = probe_base_protocol([rel_bin])
+                            rel_incompat = probe_base_protocol([rel_own_bin])
                         except IcountError as err:
                             die(str(err))
                         if rel_incompat is not None:
@@ -1545,8 +2051,144 @@ def run_icount(args: argparse.Namespace) -> int:
                                 "reason": reason,
                             }
                         else:
-                            rel_cases = run_check_and_list(rel_bin, "release")
-                            rel_common, rel_only_base, _ = partition_cases(rel_cases, head_cases)
+                            rel_own_cases = run_check_and_list(rel_own_bin, "release")
+                            assert rel_own_cases is not None
+                            rel_own_common, rel_only_base, _ = partition_cases(
+                                rel_own_cases, head_own_cases
+                            )
+                            rel_harness_differs = harness_files_differ(
+                                rel_tree, rel_benches_dir, head_tree, head_benches_dir
+                            )
+                            rel_changed_rows: list[str] = []
+                            if rel_harness_differs:
+                                rel_src_path = os.path.join(rel_tree, rel_icount_src_rel)
+                                head_src_path = os.path.join(head_tree, head_icount_src_rel)
+                                if os.path.isfile(rel_src_path) and os.path.isfile(head_src_path):
+                                    with open(rel_src_path, encoding="utf-8") as fh:
+                                        rel_src_txt = fh.read()
+                                    with open(head_src_path, encoding="utf-8") as fh:
+                                        head_src_txt = fh.read()
+                                    rel_changed_rows = detect_changed_harness_rows(
+                                        rel_src_txt, head_src_txt, rel_own_common
+                                    )
+
+                            rel_prod_changed = changed_production_files(
+                                list_changed_files(
+                                    repo_root, rel_rev, head_rev, head_is_dirty=head_is_dirty
+                                )
+                            )
+                            rel_cmp_bin = rel_own_bin
+                            rel_head_cmp_bin = head_own_bin
+                            rel_common = list(rel_own_common)
+                            rel_enforce_limits = True
+                            rel_limits_skip_reason = ""
+                            rel_harness_note = ""
+
+                            if not rel_prod_changed:
+                                rel_enforce_limits = False
+                                rel_limits_skip_reason = (
+                                    "no production files differ since last release; "
+                                    "release regression limits do not apply (informational only)"
+                                )
+                                print(f"::notice::icount_run: {rel_limits_skip_reason}", file=sys.stderr)
+                                rel_harness_note = (
+                                    "no production files differ since last release; "
+                                    "each revision ran its own harness"
+                                )
+                            elif rel_harness_differs:
+                                rel_ov_tree = os.path.join(work_dir, "rtag-ov")
+                                add_wt(rel_ov_tree, rel_rev)
+                                shutil.copy2(
+                                    os.path.join(head_tree, "Cargo.lock"),
+                                    os.path.join(rel_ov_tree, "Cargo.lock"),
+                                )
+                                overlay_harness_dir(
+                                    head_tree, head_benches_dir, rel_ov_tree, rel_benches_dir
+                                )
+                                rel_ov_built = build_icount_binary(
+                                    "release-overlay",
+                                    rel_ov_tree,
+                                    rel_pkg,
+                                    os.path.join(work_dir, "target-rovl"),
+                                    host_triple,
+                                    effective_rustflags,
+                                    args.cargo_features,
+                                    allow_fail=True,
+                                )
+                                rel_ov_cases: list[str] | None = None
+                                rel_ov_bin = ""
+                                if rel_ov_built is not None:
+                                    rel_ov_bin = stage_bin("rovl", rel_ov_built)
+                                    rel_ov_cases = run_check_and_list(
+                                        rel_ov_bin, "release-overlay", allow_fail=True
+                                    )
+                                if rel_ov_cases is not None:
+                                    rel_harness_note = (
+                                        "same harness on both sides: head harness laid over release"
+                                    )
+                                    rel_cmp_bin = rel_ov_bin
+                                    rel_head_cmp_bin = head_own_bin
+                                    rel_common, _, _ = partition_cases(
+                                        rel_ov_cases, head_own_cases
+                                    )
+                                else:
+                                    hrel_ov_tree = os.path.join(work_dir, "hrel-ov")
+                                    make_head_overlay_tree(hrel_ov_tree)
+                                    shutil.copy2(
+                                        os.path.join(head_tree, "Cargo.lock"),
+                                        os.path.join(hrel_ov_tree, "Cargo.lock"),
+                                    )
+                                    overlay_harness_dir(
+                                        rel_tree, rel_benches_dir, hrel_ov_tree, head_benches_dir
+                                    )
+                                    hrel_ov_built = build_icount_binary(
+                                        "head-release-overlay",
+                                        hrel_ov_tree,
+                                        head_pkg,
+                                        os.path.join(work_dir, "target-hrov"),
+                                        host_triple,
+                                        effective_rustflags,
+                                        args.cargo_features,
+                                        allow_fail=True,
+                                    )
+                                    hrel_ov_cases: list[str] | None = None
+                                    hrel_ov_bin = ""
+                                    if hrel_ov_built is not None:
+                                        hrel_ov_bin = stage_bin("hrov", hrel_ov_built)
+                                        hrel_ov_cases = run_check_and_list(
+                                            hrel_ov_bin, "head-release-overlay", allow_fail=True
+                                        )
+                                    if hrel_ov_cases is not None:
+                                        rel_harness_note = (
+                                            "head harness does not build on release; release "
+                                            "harness laid over head for common rows"
+                                        )
+                                        rel_cmp_bin = rel_own_bin
+                                        rel_head_cmp_bin = hrel_ov_bin
+                                        hrov_set = set(hrel_ov_cases)
+                                        rel_common = [c for c in rel_own_common if c in hrov_set]
+                                    else:
+                                        rel_harness_note = (
+                                            "neither harness builds on the other revision "
+                                            "(public interface changed since release); comparing "
+                                            "each with its own harness"
+                                        )
+                                        rel_limits_skip_reason = (
+                                            "public interface changed since release (neither "
+                                            "harness builds on the other); release regression "
+                                            "limits do not apply"
+                                        )
+                                        print(
+                                            f"::notice::icount_run: {rel_limits_skip_reason}",
+                                            file=sys.stderr,
+                                        )
+                                        rel_cmp_bin = rel_own_bin
+                                        rel_head_cmp_bin = head_own_bin
+                                        rel_common = list(rel_own_common)
+                                        rel_enforce_limits = False
+                            else:
+                                rel_harness_note = "same harness on both sides (harness unchanged)"
+
                             rel_missing = list(rel_only_base)
                             if args.filter:
                                 rx_rel = re.compile(args.filter)
@@ -1565,17 +2207,23 @@ def run_icount(args: argparse.Namespace) -> int:
                                     "reason": reason,
                                 }
                             else:
-                                alloc_rel = run_alloc_deterministic(rel_bin, "release")
+                                alloc_rel = run_alloc_deterministic(rel_cmp_bin, "release")
+                                alloc_rel_head = (
+                                    alloc_head_own
+                                    if rel_head_cmp_bin == head_own_bin
+                                    else run_alloc_deterministic(rel_head_cmp_bin, "head-release")
+                                )
                                 for case in rel_common:
-                                    if case not in alloc_rel or case not in alloc_head:
+                                    if case not in alloc_rel or case not in alloc_rel_head:
                                         die(
                                             f"case `{case}` missing from release/head `--alloc` output"
                                         )
                                 cg_rel: dict[str, dict[str, float]] = {}
+                                cg_rel_head: dict[str, dict[str, float]] = {}
                                 for idx, case in enumerate(rel_common):
                                     cg_rel[case] = run_callgrind_case(
                                         "rtag",
-                                        rel_bin,
+                                        rel_cmp_bin,
                                         case,
                                         idx,
                                         args.k1,
@@ -1583,12 +2231,14 @@ def run_icount(args: argparse.Namespace) -> int:
                                         cg_dir,
                                         args.timeout,
                                     )
-                                    if case not in cg_head_all:
-                                        cg_head_all[case] = run_callgrind_case(
-                                            "head",
-                                            head_bin,
+                                    if rel_head_cmp_bin == head_own_bin and case in cg_head_own:
+                                        cg_rel_head[case] = cg_head_own[case]
+                                    else:
+                                        cg_rel_head[case] = run_callgrind_case(
+                                            "hrel",
+                                            rel_head_cmp_bin,
                                             case,
-                                            idx + len(common) + len(only_head),
+                                            idx,
                                             args.k1,
                                             args.k2,
                                             cg_dir,
@@ -1597,13 +2247,14 @@ def run_icount(args: argparse.Namespace) -> int:
                                 rel_eval = evaluate_results(
                                     rel_common,
                                     cg_rel,
-                                    cg_head_all,
+                                    cg_rel_head,
                                     alloc_rel,
-                                    alloc_head,
+                                    alloc_rel_head,
                                     self_mode=False,
                                     max_ir_regression_pct=args.release_max_ir_regression_pct,
                                     max_alloc_count_delta=args.max_alloc_count_delta,
                                     enforce_gate=args.enforce_gate,
+                                    enforce_limits=rel_enforce_limits,
                                     exact_ir=False,
                                     label=args.label,
                                     arch=host_facts["arch"],
@@ -1617,6 +2268,9 @@ def run_icount(args: argparse.Namespace) -> int:
                                     "reused_base": False,
                                     "max_ir_regression_pct": args.release_max_ir_regression_pct,
                                     "only_release": rel_only_base,
+                                    "harness_note": rel_harness_note,
+                                    "limits_skip_reason": rel_limits_skip_reason,
+                                    "changed_harness_rows": rel_changed_rows,
                                     "evaluation": rel_eval,
                                 }
 
@@ -1625,6 +2279,10 @@ def run_icount(args: argparse.Namespace) -> int:
                 "mode": mode,
                 "self_mode": self_mode,
                 "fallback_reason": fallback_reason,
+                "harness_note": harness_note,
+                "limits_skip_reason": limits_skip_reason,
+                "changed_harness_rows": changed_harness_rows,
+                "production_files_changed": prod_changed,
                 "label": args.label,
                 "base_rev": base_rev,
                 "head_rev": head_rev,
@@ -1639,6 +2297,7 @@ def run_icount(args: argparse.Namespace) -> int:
                     "release_max_ir_regression_pct": args.release_max_ir_regression_pct,
                     "max_alloc_count_delta": args.max_alloc_count_delta,
                     "enforce_gate": args.enforce_gate,
+                    "enforce_limits": enforce_limits,
                     "exact_ir": args.require_exact_ir,
                 },
             },
@@ -2263,6 +2922,120 @@ def selftest() -> int:
         )
         expect("Markdown renders a case that only head has", "| `new\\|case` | 1,234.5 |" in md, md)
         expect("CSV and JSON files written", os.path.isfile(csv_p) and os.path.isfile(json_p))
+
+        # Production-file detection tests.
+        expect(
+            "is_production_file classifies src, manifests, lock, build.rs, and toolchain",
+            is_production_file("src/lib.rs")
+            and is_production_file("radex/src/iter.rs")
+            and is_production_file("Cargo.toml")
+            and is_production_file("bench/Cargo.toml")
+            and is_production_file("Cargo.lock")
+            and is_production_file("build.rs")
+            and is_production_file("rust-toolchain.toml")
+            and is_production_file(".cargo/config.toml")
+            and not is_production_file("benches/icount.rs")
+            and not is_production_file("ci/bench/icount_run.py")
+            and not is_production_file(".github/workflows/benchmark.yml")
+            and not is_production_file("README.md")
+            and not is_production_file("tests/integration.rs"),
+        )
+
+        # Informational mode (enforce_limits=False): Ir/alloc deltas do not fail, missing row still fails.
+        res_info_ok = evaluate_results(
+            ["version_scan", "name_alloc"],
+            cg_a,
+            {"version_scan": dict(diff, Ir=1100.0), "name_alloc": dict(diff, Ir=2000.0)},
+            al_a,
+            {
+                "version_scan": {"alloc_count": 2, "alloc_bytes": 16, "peak_bytes": 16},
+                "name_alloc": al_a["name_alloc"],
+            },
+            self_mode=False,
+            max_ir_regression_pct=1.0,
+            max_alloc_count_delta=0,
+            enforce_gate=True,
+            enforce_limits=False,
+        )
+        expect(
+            "enforce_limits=False passes despite +10% Ir and +2 allocs (INFO rows)",
+            res_info_ok["passed"]
+            and res_info_ok["overall"] == "PASS"
+            and all(r["status"] == "INFO" for r in res_info_ok["rows"]),
+            str(res_info_ok),
+        )
+        res_info_missing = evaluate_results(
+            ["version_scan"],
+            cg_a,
+            cg_a,
+            al_a,
+            al_a,
+            self_mode=False,
+            max_ir_regression_pct=1.0,
+            max_alloc_count_delta=0,
+            enforce_gate=True,
+            enforce_limits=False,
+            missing_cases=["name_alloc"],
+        )
+        expect(
+            "enforce_limits=False still fails RED on disappeared row",
+            not res_info_missing["passed"]
+            and res_info_missing["overall"] == "FAIL"
+            and any("disappeared" in f for f in res_info_missing["failures"]),
+            str(res_info_missing),
+        )
+
+        # Changed harness row detection.
+        src_base = """
+        fn row_a() -> u64 { 1 }
+        fn row_b() -> u64 { helper_b() }
+        fn helper_b() -> u64 { 2 }
+        const CASES: &[Case] = &[
+            Case { name: "a", func: row_a },
+            Case { name: "b", func: row_b },
+        ];
+        """
+        src_head = """
+        fn row_a() -> u64 { 1 } // comment only
+        fn row_b() -> u64 { helper_b() }
+        fn helper_b() -> u64 { 42 }
+        fn row_c() -> u64 { 3 }
+        const CASES: &[Case] = &[
+            Case { name: "a", func: row_a },
+            Case { name: "b", func: row_b },
+            Case { name: "c", func: row_c },
+        ];
+        """
+        changed_rows = detect_changed_harness_rows(src_base, src_head, ["a", "b"])
+        expect(
+            "detect_changed_harness_rows flags modified row_b and ignores comment-only row_a",
+            changed_rows == ["b"],
+            str(changed_rows),
+        )
+
+        # Markdown renders harness note, limits-skip reason, and changed harness rows.
+        doc_info = {
+            "meta": {
+                **doc["meta"],
+                "mode": "ab",
+                "self_mode": False,
+                "harness_note": "no production files differ; each revision ran its own harness",
+                "limits_skip_reason": "no production files differ; regression limits do not apply",
+                "changed_harness_rows": ["version_scan"],
+                "gate": {**doc["meta"]["gate"], "enforce_limits": False},
+            },
+            "evaluation": res_info_ok,
+            "head_only": [],
+            "release": None,
+        }
+        md_info = render_markdown(doc_info)
+        expect(
+            "Markdown renders limits-skip reason, harness note, and changed harness rows",
+            "no production files differ" in md_info
+            and "rows changed in the harness" in md_info
+            and "`version_scan`" in md_info,
+            md_info,
+        )
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

@@ -290,7 +290,7 @@ impl Options {
   }
 
   /// Validates these options and builds the corresponding [`ArenaOptions`].
-  pub(crate) fn to_arena_options(&self) -> Result<ArenaOptions, Error> {
+  pub(crate) fn to_arena_options(self) -> Result<ArenaOptions, Error> {
     // Guard against zero or exhausted capacity before reaching `rarena`, which panics on a
     // zero-byte arena.
     if self.capacity == 0 || self.reserved >= self.capacity {
@@ -321,7 +321,7 @@ impl Options {
   }
 
   /// Allocates a heap arena matching these options.
-  pub(crate) fn alloc_arena<A: Allocator>(&self) -> Result<A, Error> {
+  pub(crate) fn alloc_arena<A: Allocator>(self) -> Result<A, Error> {
     let opts = self.to_arena_options()?;
     opts.alloc::<A>().map_err(|err| match err {
       ArenaError::InsufficientSpace { .. } => Error::ArenaTooSmall,

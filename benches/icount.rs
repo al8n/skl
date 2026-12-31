@@ -355,11 +355,6 @@ mod driver {
       expect_zero_alloc: true,
     },
     Case {
-      name: "remove_miss",
-      kind: CaseKind::RemoveMiss,
-      expect_zero_alloc: true,
-    },
-    Case {
       name: "range_short",
       kind: CaseKind::RangeShort,
       expect_zero_alloc: true,

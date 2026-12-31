@@ -698,6 +698,11 @@ macro_rules! define_unversioned_map {
       }
 
       /// Returns the first visible entry satisfying `bound`.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike [`get`](Self::get),
+      /// which returns `None`).
       #[inline]
       #[must_use]
       pub fn lower_bound(
@@ -712,6 +717,11 @@ macro_rules! define_unversioned_map {
       }
 
       /// Returns the last visible entry satisfying `bound`.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike [`get`](Self::get),
+      /// which returns `None`).
       #[inline]
       #[must_use]
       pub fn upper_bound(
@@ -769,6 +779,14 @@ macro_rules! define_unversioned_map {
       }
 
       /// Returns a double-ended iterator over visible entries within `range`.
+      ///
+      /// A bound longer than 64 bytes is copied to the heap, once for each end, when the range is
+      /// created; nothing else in the maps allocates from the global allocator.
+      ///
+      /// # Panics
+      ///
+      /// Panics if either bound of `range` holds a key that fails to encode as `K` (unlike
+      /// [`get`](Self::get), which returns `None`).
       #[inline]
       #[must_use]
       pub fn range<'q, R>(&self, range: R) -> Range<'_, K, V, C, T, false>

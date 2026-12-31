@@ -772,7 +772,7 @@ mod driver {
     }
   }
 
-  #[inline(always)]
+  #[inline(never)]
   fn run_insert_into(map: &SkipMap, keys: &[[u8; KEY_LEN]], values: &[[u8; VAL_LEN]]) -> u64 {
     for (k, v) in keys.iter().zip(values.iter()) {
       map
@@ -787,6 +787,16 @@ mod driver {
       ^ fold_bytes(first.value()).rotate_left(11)
       ^ fold_bytes(last.value()).rotate_left(23);
     black_box(checksum)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn populate_skl(map: &SkipMap, entries: impl Iterator<Item = ([u8; KEY_LEN], [u8; VAL_LEN])>) {
+    for (k, v) in entries {
+      map
+        .insert(k.as_slice(), v.as_slice())
+        .expect("populate SkipMap fixture");
+    }
   }
 
   #[inline(always)]
@@ -985,11 +995,14 @@ mod driver {
             .with_seed(SEED_DEFAULT)
             .alloc()
             .expect("allocate overwrite SkipMap");
-          for (k, v) in data.rand_keys.iter().zip(data.values.iter()) {
-            map
-              .insert(k.as_slice(), v.as_slice())
-              .expect("populate overwrite SkipMap");
-          }
+          populate_skl(
+            &map,
+            data
+              .rand_keys
+              .iter()
+              .copied()
+              .zip(data.values.iter().copied()),
+          );
           Self::Read { data, map }
         }
         CaseKind::RemoveHit => {
@@ -999,13 +1012,15 @@ mod driver {
             .alloc()
             .expect("allocate remove_hit SkipMap");
           for idx in 0..REMOVE_MAP_N {
-            let k = rand_key(idx as u64);
-            let v = value_for((idx % REMOVE_BATCH) as u64, 1);
-            map
-              .insert(k.as_slice(), v.as_slice())
-              .expect("populate remove_hit SkipMap");
-            keys.push(k);
+            keys.push(rand_key(idx as u64));
           }
+          populate_skl(
+            &map,
+            keys
+              .iter()
+              .enumerate()
+              .map(|(idx, &k)| (k, value_for((idx % REMOVE_BATCH) as u64, 1))),
+          );
           Self::RemoveHit {
             keys,
             map,
@@ -1521,102 +1536,6 @@ mod driver {
     found
   }
 
-  #[inline(never)]
-  fn run_list_scan_back_plain(fixture: &Fixture) -> u64 {
-    let Fixture::ListRead {
-      data,
-      map,
-      expected,
-      ..
-    } = fixture
-    else {
-      unreachable!();
-    };
-    let map = black_box(map);
-    let data = black_box(data);
-    let found = data.starts.iter().fold(0u64, |sum, &first| {
-      let start = Bound::Included(data.sorted[first].as_slice());
-      let end = Bound::Excluded(data.sorted[first + RANGE_WIDTH].as_slice());
-      let entries = map.range(2, start, end);
-      let part = entries.rev().fold(0u64, |acc, (key, value)| {
-        acc.rotate_left(1).wrapping_add(list_digest(key, value))
-      });
-      sum.wrapping_add(part)
-    });
-    assert_eq!(found, *expected);
-    found
-  }
-
-  #[inline(never)]
-  fn run_list_scan_back_mvcc(fixture: &Fixture) -> u64 {
-    let Fixture::ListReadVersions {
-      data,
-      map,
-      expected,
-      ..
-    } = fixture
-    else {
-      unreachable!();
-    };
-    let map = black_box(map);
-    let data = black_box(data);
-    let found = data.starts.iter().fold(0u64, |sum, &first| {
-      let start = Bound::Included(data.sorted[first].as_slice());
-      let end = Bound::Excluded(data.sorted[first + RANGE_WIDTH].as_slice());
-      let entries = map.range(2, start, end);
-      let part = entries.rev().fold(0u64, |acc, (key, value)| {
-        acc.rotate_left(1).wrapping_add(list_digest(key, value))
-      });
-      sum.wrapping_add(part)
-    });
-    assert_eq!(found, *expected);
-    found
-  }
-
-  #[inline(never)]
-  fn run_list_read_short_plain(fixture: &Fixture) -> u64 {
-    let Fixture::ListRead {
-      data,
-      map,
-      expected,
-      ..
-    } = fixture
-    else {
-      unreachable!();
-    };
-    let map = black_box(map);
-    let data = black_box(data);
-    let found = list_sum(map.range(
-      2,
-      Bound::Included(data.sorted[5].as_slice()),
-      Bound::Excluded(data.sorted[15].as_slice()),
-    ));
-    assert_eq!(found, *expected);
-    found
-  }
-
-  #[inline(never)]
-  fn run_list_read_short_mvcc(fixture: &Fixture) -> u64 {
-    let Fixture::ListReadVersions {
-      data,
-      map,
-      expected,
-      ..
-    } = fixture
-    else {
-      unreachable!();
-    };
-    let map = black_box(map);
-    let data = black_box(data);
-    let found = list_sum(map.range(
-      2,
-      Bound::Included(data.sorted[5].as_slice()),
-      Bound::Excluded(data.sorted[15].as_slice()),
-    ));
-    assert_eq!(found, *expected);
-    found
-  }
-
   fn runner_for(kind: CaseKind) -> fn(&Fixture) -> u64 {
     match kind {
       CaseKind::SeqInsert => run_seq_insert,
@@ -1651,26 +1570,6 @@ mod driver {
         work,
         ..
       } if work.is_insert() => run_list_insert_mvcc,
-      CaseKind::List {
-        versions: false,
-        work: ListWork::ScanBack,
-        ..
-      } => run_list_scan_back_plain,
-      CaseKind::List {
-        versions: true,
-        work: ListWork::ScanBack,
-        ..
-      } => run_list_scan_back_mvcc,
-      CaseKind::List {
-        versions: false,
-        work: ListWork::RangeShort,
-        ..
-      } => run_list_read_short_plain,
-      CaseKind::List {
-        versions: true,
-        work: ListWork::RangeShort,
-        ..
-      } => run_list_read_short_mvcc,
       CaseKind::List {
         versions: false, ..
       } => run_list_read_plain,

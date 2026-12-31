@@ -449,6 +449,11 @@ macro_rules! define_view {
       }
 
       /// Returns the first entry satisfying `bound`.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike [`get`](Self::get),
+      /// which returns `None`).
       #[inline]
       #[must_use]
       pub fn lower_bound(
@@ -463,6 +468,11 @@ macro_rules! define_view {
       }
 
       /// Returns the last entry satisfying `bound`.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike [`get`](Self::get),
+      /// which returns `None`).
       #[inline]
       #[must_use]
       pub fn upper_bound(
@@ -518,6 +528,14 @@ macro_rules! define_view {
       }
 
       /// Returns a double-ended iterator over entries within `range`.
+      ///
+      /// A bound longer than 64 bytes is copied to the heap, once for each end, when the range is
+      /// created; nothing else in the maps allocates from the global allocator.
+      ///
+      /// # Panics
+      ///
+      /// Panics if either bound of `range` holds a key that fails to encode as `K` (unlike
+      /// [`get`](Self::get), which returns `None`).
       #[inline]
       #[must_use]
       pub fn range<'q, R>(&self, range: R) -> Range<'a, K, V, C, T, ALL>

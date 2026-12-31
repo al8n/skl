@@ -1029,7 +1029,7 @@ macro_rules! unversioned_suite {
           Person { id: 2, name: "b" }..=Person { id: 5, name: "e" },
         );
         assert_eq!(r.next().unwrap().value(), 20);
-        let mut r_clone = r.clone();
+        let r_clone = r.clone();
         assert_eq!(r.next().unwrap().value(), 30);
         assert_eq!(r.next_back().unwrap().value(), 50);
         assert_eq!(r.next().unwrap().value(), 40);
@@ -1043,7 +1043,7 @@ macro_rules! unversioned_suite {
         let mut rb = map.range_by(2u64..=5u64);
         assert_eq!(rb.next().unwrap().value(), 20);
         assert_eq!(rb.next_back().unwrap().value(), 50);
-        let mut rb_clone = rb.clone();
+        let rb_clone = rb.clone();
         let rb_rest: Vec<u64> = rb.map(|e| e.value()).collect();
         assert_eq!(rb_rest, [30, 40]);
         assert_eq!(rb_clone.front().unwrap().value(), 20);

@@ -552,7 +552,7 @@ macro_rules! versioned_suite {
         let mut rb = v2.range_by(2u64..=5u64);
         assert_eq!(rb.next().unwrap().value(), 200);
         assert_eq!(rb.next_back().unwrap().value(), 50);
-        let mut rb_clone = rb.clone();
+        let rb_clone = rb.clone();
         assert_eq!(
           rb.seek_lower_bound_by(Bound::Included(3u64))
             .unwrap()

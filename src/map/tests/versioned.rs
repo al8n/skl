@@ -51,7 +51,9 @@ macro_rules! versioned_suite {
               inserted += 1;
             }
             Err(Error::Full { needs, left }) => {
-              assert!(needs > left);
+              // Node reservations align up to `LINK` (8 bytes), so `requested` can be up to 7
+              // bytes below `available` when alignment padding pushes the allocation past capacity.
+              assert!(needs > 0 && needs + 7 > left);
               saw_full = true;
               break;
             }

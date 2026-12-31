@@ -17,6 +17,7 @@ impl<const VERSIONS: bool> Bytes<VERSIONS> {
 
   /// Makes an empty list with an arena of its own and an explicit height seed.
   pub fn with_seed(capacity: u32, seed: u64) -> Self {
+    let _ = core::hint::black_box(std::boxed::Box::new(0u64));
     let arena = Options::new()
       .with_capacity(capacity)
       .with_maximum_alignment(128)

@@ -4,13 +4,12 @@
 
 use core::{cmp, convert::Infallible, marker::PhantomData};
 
-use among::Among;
 use keyway::{Comparator, Direction, Equivalentor, Invalid, Out, Stored};
 use rarena_allocator::offset::Error as ArenaError;
 
 use crate::{
   error::Error,
-  list::{self, Code, Key, Policy, Probe},
+  list::{self, Code, Key, Policy, Probe, PutError},
 };
 
 /// Decodes bytes that were validated when they entered the map.
@@ -376,19 +375,19 @@ pub(crate) fn map_error(err: Error) -> Error {
 
 /// Converts a `List::put` error with infallible key source and a fallible value source.
 #[inline]
-pub(crate) fn map_put_value_error<VE: Into<Error>>(err: Among<Infallible, VE, Error>) -> Error {
+pub(crate) fn map_put_value_error<VE: Into<Error>>(err: PutError<Infallible, VE, Error>) -> Error {
   match err {
-    Among::Left(never) => match never {},
-    Among::Middle(e) => e.into(),
-    Among::Right(e) => map_error(e),
+    PutError::Key(never) => match never {},
+    PutError::Value(e) => e.into(),
+    PutError::List(e) => map_error(e),
   }
 }
 
 /// Converts a `List::put` error whose key and value sources are both infallible.
 #[inline]
-pub(crate) fn map_put_bytes_error(err: Among<Infallible, Infallible, Error>) -> Error {
+pub(crate) fn map_put_bytes_error(err: PutError<Infallible, Infallible, Error>) -> Error {
   match err {
-    Among::Left(never) | Among::Middle(never) => match never {},
-    Among::Right(e) => map_error(e),
+    PutError::Key(never) | PutError::Value(never) => match never {},
+    PutError::List(e) => map_error(e),
   }
 }

@@ -7,7 +7,6 @@ use core::{
   sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
-use among::Among;
 use keyway::{fill, Invalid, Out};
 use rarena_allocator::offset::{Allocator, VacantBuffer};
 
@@ -120,6 +119,14 @@ pub(crate) enum Existing {
   Replace,
 }
 
+/// Why an insert failed: the key source, the value source, or the list itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutError<K, V, L> {
+  Key(K),
+  Value(V),
+  List(L),
+}
+
 /// What an insert did.
 pub(crate) enum Put<'a, O, M: Memory, const VERSIONS: bool, T: Trailer = ()> {
   /// There was no such entry. This is the new one.
@@ -177,7 +184,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool> List<O, M, VERSIONS> {
     key: K,
     value: Option<V>,
     existing: Existing,
-  ) -> Result<Put<'_, O, M, VERSIONS>, Among<K::Error, V::Error, Error>> {
+  ) -> Result<Put<'_, O, M, VERSIONS>, PutError<K::Error, V::Error, Error>> {
     self.insert_with_trailer(space, height, version, key, ((), value), existing)
   }
 }
@@ -196,7 +203,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     key: K,
     (trailer, value): (T, Option<V>),
     existing: Existing,
-  ) -> Result<Put<'_, O, M, VERSIONS, T>, Among<K::Error, V::Error, Error>> {
+  ) -> Result<Put<'_, O, M, VERSIONS, T>, PutError<K::Error, V::Error, Error>> {
     // SAFETY: This is the arena of the list.
     unsafe {
       self.insert_with_trailer(
@@ -230,7 +237,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     key: K,
     (trailer, value): (T, Option<V>),
     existing: Existing,
-  ) -> Result<Put<'_, O, M, VERSIONS, T>, Among<K::Error, V::Error, Error>> {
+  ) -> Result<Put<'_, O, M, VERSIONS, T>, PutError<K::Error, V::Error, Error>> {
     let payload = Payload { trailer, value };
     assert!((1..=MAX_HEIGHT).contains(&height), "no such height");
     let stand = Stand::At(version);
@@ -247,16 +254,16 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     // The memory of the entry. Until a link leads there, dropping it gives it back.
     let links = LINK * (height - 1);
     let size =
-      node_size(links + key_at(VERSIONS), key.size(), payload.size()).map_err(Among::Right)?;
+      node_size(links + key_at(VERSIONS), key.size(), payload.size()).map_err(PutError::List)?;
     let mut memory = space
       .reserve(size, LINK as u32)
-      .map_err(|error| Among::Right(error.into()))?;
+      .map_err(|error| PutError::List(error.into()))?;
     let start = memory.offset() as usize;
     let node = Node((start + links) as u32);
     let base = self.base.as_ptr();
 
     let key_start = start + links + key_at(VERSIONS);
-    let key_len = key.write(base.add(key_start)).map_err(Among::Left)?;
+    let key_len = key.write(base.add(key_start)).map_err(PutError::Key)?;
     let probe = Key::new(self.bytes(key_start, key_len), &self.order);
     if !placed {
       if let Err(node) = self.places(&probe, stand, height, &mut places) {
@@ -266,7 +273,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     }
 
     let value_start = key_start + key_len;
-    let word = payload.write(base, value_start).map_err(Among::Middle)?;
+    let word = payload.write(base, value_start).map_err(PutError::Value)?;
     let used = value_start - start + word.span(T::SIZE);
 
     let at = base.add(node.0 as usize);
@@ -442,7 +449,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     node: Node,
     payload: Payload<T, V>,
     existing: Existing,
-  ) -> Result<Put<'_, O, M, VERSIONS, T>, Among<E, V::Error, Error>> {
+  ) -> Result<Put<'_, O, M, VERSIONS, T>, PutError<E, V::Error, Error>> {
     let entry = self.entry(node);
     let now = (existing == Existing::Keep).then(T::now);
     let removing = payload.value.is_none();
@@ -452,13 +459,13 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     if removing && T::SIZE == 0 {
       return Ok(self.remove(entry, None));
     }
-    let size = node_size(0, 0, payload.size()).map_err(Among::Right)?;
+    let size = node_size(0, 0, payload.size()).map_err(PutError::List)?;
     let mut bytes = space
       .reserve(size, 1)
-      .map_err(|error| Among::Right(error.into()))?;
+      .map_err(|error| PutError::List(error.into()))?;
     let word = payload
       .write(self.base.as_ptr(), bytes.offset() as usize)
-      .map_err(Among::Middle)?;
+      .map_err(PutError::Value)?;
     bytes.advance_init(word.span(T::SIZE));
     Ok(self.replace(entry, bytes, removing, now))
   }

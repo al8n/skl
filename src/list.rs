@@ -37,7 +37,7 @@ pub(crate) use order::{Key, Policy, Probe};
 pub(crate) use search::Stand;
 pub use trailer::Trailer;
 pub(crate) use walk::{Edge, Walk};
-pub(crate) use write::{random_height, Existing, Fill, Put, Source, Write};
+pub(crate) use write::{random_height, Existing, Fill, Put, PutError, Source, Write};
 
 use memory::{Header, Word, BLOCK, BLOCK_ALIGN, HEAD, TAIL};
 use node::{key_at, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION};

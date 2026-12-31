@@ -7,7 +7,6 @@ use std::{
   vec::Vec,
 };
 
-use among::Among;
 use keyway::{Equivalentor, Order};
 use rarena_allocator::offset::Allocator;
 
@@ -17,8 +16,8 @@ use crate::{
     memory::Word,
     node::Value,
     order::{Grouped, Policy},
-    Ascend, Damage, Descend, Edge, Entry, Existing, Fill, Key, List, Local, Memory, Put, Shared,
-    Trailer, Walk,
+    Ascend, Damage, Descend, Edge, Entry, Existing, Fill, Key, List, Local, Memory, Put, PutError,
+    Shared, Trailer, Walk,
   },
 };
 
@@ -422,7 +421,7 @@ fn a_bad_size_or_encoder_cannot_publish() {
       };
       assert!(matches!(
         result,
-        Err(Among::Right(Error::ValueTooLarge { .. }))
+        Err(PutError::List(Error::ValueTooLarge { .. }))
       ));
       assert_eq!(list.arena().remaining(), before);
       list.check().unwrap();
@@ -461,7 +460,7 @@ fn a_removal_needs_only_its_trailer() {
       Existing::Replace,
     )
   };
-  assert!(matches!(result, Err(Among::Right(Error::Arena(_)))));
+  assert!(matches!(result, Err(PutError::List(Error::Arena(_)))));
   let kept = list.get_visible(&Key::new(b"k", list.order()), 0).unwrap();
   assert_eq!(
     (kept.trailer(), kept.value()),

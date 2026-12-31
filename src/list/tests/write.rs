@@ -8,14 +8,13 @@ use std::{
   vec::Vec,
 };
 
-use among::Among;
 use rarena_allocator::offset::{Allocator, SubBump};
 
 use crate::{
   error::Error,
   list::{
     node::key_at, random_height, Ascend, Descend, Entry, Existing, Fill, Key, List, Local, Memory,
-    Order, Put, Shared, Space, MAX_HEIGHT, MAX_KEY,
+    Order, Put, PutError, Shared, Space, MAX_HEIGHT, MAX_KEY,
   },
 };
 
@@ -330,10 +329,10 @@ fn gives_back<M: Memory + 'static>() {
       fill: |_: &mut [u8]| Err::<usize, _>("no bytes"),
     };
     let failed = list.insert(arena, 2, 0, fails(9), NOTHING, Existing::Replace);
-    assert!(matches!(failed, Err(Among::Left("no bytes"))));
+    assert!(matches!(failed, Err(PutError::Key("no bytes"))));
     for key in [&b"new"[..], b"there"] {
       let failed = list.insert(&mut chunk, 2, 0, key, Some(fails(9)), Existing::Replace);
-      assert!(matches!(failed, Err(Among::Middle("no bytes"))));
+      assert!(matches!(failed, Err(PutError::Value("no bytes"))));
       let panics = Fill {
         size: 9,
         fill: |_: &mut [u8]| -> Result<usize, ()> { panic!("on purpose") },
@@ -360,7 +359,7 @@ fn gives_back<M: Memory + 'static>() {
     let failed = list.insert(arena, 2, 0, fails(MAX_KEY + 1), NOTHING, Existing::Replace);
     assert!(matches!(
       failed,
-      Err(Among::Right(Error::KeyTooLarge { .. }))
+      Err(PutError::List(Error::KeyTooLarge { .. }))
     ));
     if usize::BITS > 32 {
       let failed = list.insert(
@@ -373,17 +372,17 @@ fn gives_back<M: Memory + 'static>() {
       );
       assert!(matches!(
         failed,
-        Err(Among::Right(Error::ValueTooLarge { .. }))
+        Err(PutError::List(Error::ValueTooLarge { .. }))
       ));
       let most = u32::MAX as usize - 1;
       let failed = list.insert(arena, 2, 0, &b"k"[..], Some(fails(most)), Existing::Keep);
       assert!(matches!(
         failed,
-        Err(Among::Right(Error::EntryTooLarge { .. }))
+        Err(PutError::List(Error::EntryTooLarge { .. }))
       ));
     }
     let failed = list.insert(arena, 2, 0, &b"k"[..], Some(fails(1 << 20)), Existing::Keep);
-    assert!(matches!(failed, Err(Among::Right(Error::Arena(_)))));
+    assert!(matches!(failed, Err(PutError::List(Error::Arena(_)))));
     let failed = list.insert(
       arena,
       2,
@@ -392,7 +391,7 @@ fn gives_back<M: Memory + 'static>() {
       Some(fails(1 << 20)),
       Existing::Replace,
     );
-    assert!(matches!(failed, Err(Among::Right(Error::Arena(_)))));
+    assert!(matches!(failed, Err(PutError::List(Error::Arena(_)))));
   }
   assert_eq!((left(&list), chunk.remaining()), free);
   assert_eq!(list.len(), 2);
@@ -470,7 +469,7 @@ fn a_full_arena_keeps_what_it_has() {
       Ok(_) => {
         model.run(&operation);
       }
-      Err(Among::Right(Error::Arena(_))) => full += 1,
+      Err(PutError::List(Error::Arena(_))) => full += 1,
       Err(error) => panic!("{error:?}"),
     }
     model.check(&list);

@@ -11,6 +11,7 @@
 mod common;
 
 use std::{
+  collections::BTreeMap,
   hint::black_box,
   ops::{Bound, Range},
   sync::Barrier,
@@ -21,6 +22,7 @@ use std::{
 use common::{splitmix64, SplitMix64};
 use criterion::{measurement::WallTime, BenchmarkGroup, Criterion, Throughput};
 use crossbeam_skiplist::SkipMap as CrossbeamMap;
+use parking_lot::RwLock;
 use skl::{versioned::SkipMap as VersionedMap, SkipMap};
 
 const VALUE_LEN: usize = 16;
@@ -166,10 +168,13 @@ impl Data {
   }
 }
 
-trait Table: Sized + Sync {
+/// An ordered map. The rows with threads ask that it is `Sync` as well.
+trait Table: Sized {
   const NAME: &'static str;
   /// Another table is the same map and has the rows that only read.
   const ONLY_WRITES: bool = false;
+  /// The map takes one writer at a time, through `&mut`, and has no row with threads that write.
+  const ONE_WRITER: bool = false;
 
   fn holds(_key_len: usize) -> bool {
     true
@@ -186,7 +191,17 @@ trait Table: Sized + Sync {
     }
   }
 
+  /// Fills a map that no other thread has yet.
+  fn load(&mut self, keys: &Keys, part: Range<usize>) {
+    self.insert_all(keys, part);
+  }
+
   fn get(&self, key: &[u8]) -> Option<u64>;
+
+  /// The lookups of one thread. A map that a thread needs a handle of its own for makes it here.
+  fn reader(&self) -> impl Fn(&[u8]) -> Option<u64> + '_ {
+    move |key: &[u8]| self.get(key)
+  }
 
   /// The digest of all entries.
   fn scan(&self) -> u64;
@@ -416,10 +431,107 @@ impl Table for ArenaSkiplist {
   }
 }
 
+/// The same list. A thread inserts through an inserter of its own, which remembers where the last
+/// entry went.
+struct ArenaSkiplistInserter(ArenaSkiplist);
+
+impl Table for ArenaSkiplistInserter {
+  const NAME: &'static str = "arenaskiplist_inserter";
+  const ONLY_WRITES: bool = true;
+
+  fn new(entries: usize) -> Self {
+    Self(ArenaSkiplist::new(entries))
+  }
+
+  fn insert(&self, key: &[u8], value: &[u8]) {
+    self.0.insert(key, value);
+  }
+
+  fn insert_all(&self, keys: &Keys, part: Range<usize>) {
+    let list = &self.0 .0;
+    let mut inserter = arenaskiplist::Inserter::new();
+    for key in keys.part(part) {
+      list
+        .insert_with_inserter(key, &value_of(key), &mut inserter)
+        .unwrap();
+    }
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64> {
+    self.0.get(key)
+  }
+
+  fn scan(&self) -> u64 {
+    self.0.scan()
+  }
+
+  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
+    self.0.range(from, to)
+  }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    self.0.range_back(from, to)
+  }
+}
+
+/// The standard library map behind a read-write lock.
+struct Locked(RwLock<BTreeMap<Box<[u8]>, Box<[u8]>>>);
+
+impl Table for Locked {
+  const NAME: &'static str = "btreemap_rwlock";
+
+  fn new(_entries: usize) -> Self {
+    Self(RwLock::new(BTreeMap::new()))
+  }
+
+  fn insert(&self, key: &[u8], value: &[u8]) {
+    self.0.write().insert(key.into(), value.into());
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64> {
+    let map = self.0.read();
+    let value = map.get(key)?;
+    Some(digest(key, value))
+  }
+
+  fn scan(&self) -> u64 {
+    let map = self.0.read();
+    let sum = map.iter().fold(0, |sum: u64, (key, value)| {
+      sum.wrapping_add(digest(key, value))
+    });
+    sum
+  }
+
+  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
+    let map = self.0.read();
+    let range = (Bound::Included(from), Bound::Excluded(to));
+    let sum = map
+      .range::<[u8], _>(range)
+      .fold(0, |sum: u64, (key, value)| {
+        sum.wrapping_add(digest(key, value))
+      });
+    sum
+  }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    let map = self.0.read();
+    let range = (Bound::Included(from), Bound::Excluded(to));
+    let entries = map.range::<[u8], _>(range).rev();
+    let sum = entries.fold(0, |sum, (key, value)| add_back(sum, digest(key, value)));
+    sum
+  }
+}
+
 #[path = "memtable/list.rs"]
 mod list;
 #[path = "memtable/options.rs"]
 mod options;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[path = "memtable/others.rs"]
+mod others;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[path = "memtable/surreal.rs"]
+mod surreal;
 
 struct Bench<'c> {
   criterion: &'c mut Criterion,
@@ -455,9 +567,9 @@ impl Bench<'_> {
           b.iter_custom(|iters| {
             let mut took = Duration::ZERO;
             for _ in 0..iters {
-              let map = T::new(entries);
+              let mut map = T::new(entries);
               let start = Instant::now();
-              map.insert_all(black_box(keys), 0..entries);
+              map.load(black_box(keys), 0..entries);
               took += start.elapsed();
               assert_eq!(map.scan(), wanted);
             }
@@ -474,16 +586,17 @@ impl Bench<'_> {
     }
     let data = self.data;
     let entries = data.entries();
-    let map = T::new(entries);
-    map.insert_all(&data.keys, 0..entries);
+    let mut map = T::new(entries);
+    map.load(&data.keys, 0..entries);
 
     let wanted = data.keys.digest(0..entries);
+    let get = map.reader();
     self.row("get_hit", entries, |group| {
       group.bench_function(T::NAME, |b| {
         b.iter(|| {
           let found = black_box(&data.hits)
             .iter()
-            .map(|key| map.get(key).unwrap())
+            .map(|key| get(key).unwrap())
             .fold(0, u64::wrapping_add);
           assert_eq!(found, wanted);
         })
@@ -493,7 +606,7 @@ impl Bench<'_> {
       group.bench_function(T::NAME, |b| {
         b.iter(|| {
           let mut keys = black_box(&data.misses).iter();
-          assert!(keys.all(|key| map.get(key).is_none()));
+          assert!(keys.all(|key| get(key).is_none()));
         })
       });
     });
@@ -557,7 +670,10 @@ impl Bench<'_> {
   }
 
   /// Four threads go on filling the map.
-  fn write_together<T: Table>(&mut self) {
+  fn write_together<T: Table + Sync>(&mut self) {
+    if T::ONE_WRITER {
+      return;
+    }
     let data = self.data;
     let entries = data.entries();
     let inserts = WRITERS * THREAD_INSERTS;
@@ -570,8 +686,8 @@ impl Bench<'_> {
         b.iter_custom(|iters| {
           let mut took = Duration::ZERO;
           for _ in 0..iters {
-            let map = T::new(entries + inserts);
-            map.insert_all(&data.keys, 0..entries);
+            let mut map = T::new(entries + inserts);
+            map.load(&data.keys, 0..entries);
             took += time_threads(WRITERS, |t| {
               map.insert_all(
                 black_box(&data.more),
@@ -587,7 +703,10 @@ impl Bench<'_> {
   }
 
   /// One thread goes on filling the map, and three look up what was there before.
-  fn write_and_read<T: Table>(&mut self) {
+  fn write_and_read<T: Table + Sync>(&mut self) {
+    if T::ONE_WRITER {
+      return;
+    }
     let data = self.data;
     let entries = data.entries();
     let work = THREAD_INSERTS + READERS * THREAD_LOOKUPS;
@@ -596,15 +715,16 @@ impl Bench<'_> {
         b.iter_custom(|iters| {
           let mut took = Duration::ZERO;
           for _ in 0..iters {
-            let map = T::new(entries + THREAD_INSERTS);
-            map.insert_all(&data.keys, 0..entries);
+            let mut map = T::new(entries + THREAD_INSERTS);
+            map.load(&data.keys, 0..entries);
             took += time_threads(1 + READERS, |t| {
               if t == READERS {
                 return map.insert_all(black_box(&data.more), 0..THREAD_INSERTS);
               }
               let keys = black_box(&data.hits).iter().cycle();
               let keys = keys.skip(t * entries / READERS).take(THREAD_LOOKUPS);
-              black_box(keys.fold(0, |sum: u64, key| sum.wrapping_add(map.get(key).unwrap())));
+              let get = map.reader();
+              black_box(keys.fold(0, |sum: u64, key| sum.wrapping_add(get(key).unwrap())));
             });
           }
           took
@@ -614,7 +734,7 @@ impl Bench<'_> {
   }
   /// Runs the targeted rows for `skl_with`, `skl_by`, and `skl_ttl`.
   fn option_rows<T: Table>(&mut self, insert_random: bool, get_miss: Option<&Keys>) {
-    if !T::holds(self.data.keys.key_len) {
+    if !T::holds(self.data.keys.key_len) || !chosen(T::NAME) {
       return;
     }
     let data = self.data;
@@ -627,9 +747,9 @@ impl Bench<'_> {
           b.iter_custom(|iters| {
             let mut took = Duration::ZERO;
             for _ in 0..iters {
-              let map = T::new(entries);
+              let mut map = T::new(entries);
               let start = Instant::now();
-              map.insert_all(black_box(&data.keys), 0..entries);
+              map.load(black_box(&data.keys), 0..entries);
               took += start.elapsed();
               assert_eq!(map.scan(), wanted);
             }
@@ -639,15 +759,16 @@ impl Bench<'_> {
       });
     }
 
-    let map = T::new(entries);
-    map.insert_all(&data.keys, 0..entries);
+    let mut map = T::new(entries);
+    map.load(&data.keys, 0..entries);
+    let get = map.reader();
 
     self.row("get_hit", entries, |group| {
       group.bench_function(T::NAME, |b| {
         b.iter(|| {
           let found = black_box(&data.hits)
             .iter()
-            .map(|key| map.get(key).unwrap())
+            .map(|key| get(key).unwrap())
             .fold(0, u64::wrapping_add);
           assert_eq!(found, wanted);
         })
@@ -659,7 +780,7 @@ impl Bench<'_> {
         group.bench_function(T::NAME, |b| {
           b.iter(|| {
             let mut keys = black_box(misses).iter();
-            assert!(keys.all(|key| map.get(key).is_none()));
+            assert!(keys.all(|key| get(key).is_none()));
           })
         });
       });
@@ -736,15 +857,36 @@ use options::{SklBy, SklTtl, SklWith};
 type SklList = list::SklList<false>;
 type SklListVersions = list::SklList<true>;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use others::{ConcurrentMapTable, IradixUnsync, Masstree, Scc};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use surreal::{Artmap, ArtmapInserter, ArtmapVersions, Ferntree, Vart};
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+type IradixSync = others::IradixSync<1>;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+type IradixSync64 = others::IradixSync<64>;
+
+/// Whether `SKL_BENCH_MAPS`, a list of names, has this name. If it has none, it has every map.
+fn chosen(name: &str) -> bool {
+  let names = std::env::var("SKL_BENCH_MAPS").unwrap_or_default();
+  names.trim().is_empty() || names.split_whitespace().any(|chosen| chosen == name)
+}
+
 /// Calls a method of `Bench` for every map that can hold the keys.
 macro_rules! every_table {
   ($bench:ident.$method:ident) => {
     every_table!($bench.$method: Skl, SklVersions);
     every_table!($bench.$method: SklList, SklListWriter, SklListVersions);
-    every_table!($bench.$method: CrossbeamArray, CrossbeamBoxed, ArenaSkiplist);
+    every_table!($bench.$method: CrossbeamArray, CrossbeamBoxed);
+    every_table!($bench.$method: ArenaSkiplist, ArenaSkiplistInserter, Locked);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    every_table!($bench.$method: Ferntree, Artmap, ArtmapVersions, ArtmapInserter, Vart);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    every_table!($bench.$method: Scc, Masstree, ConcurrentMapTable);
   };
   ($bench:ident.$method:ident: $($table:ident),+) => {$(
-    if $table::holds($bench.data.keys.key_len) {
+    if $table::holds($bench.data.keys.key_len) && chosen($table::NAME) {
       $bench.$method::<$table>();
     }
   )+};
@@ -766,6 +908,14 @@ fn main() {
       every_table!(bench.read);
       every_table!(bench.write_together);
       every_table!(bench.write_and_read);
+      #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+      {
+        // It is not `Sync`, and has only the rows with one thread.
+        every_table!(bench.insert: IradixUnsync);
+        every_table!(bench.read: IradixUnsync);
+        // These publish for readers, and have only the row with readers beside the writer.
+        every_table!(bench.write_and_read: IradixSync, IradixSync64);
+      }
       // `skl_with` equates keys by their first 8 bytes, so its miss keys flip byte 7.
       let misses_first8 = Keys::new(data.hits.iter().map(|key| {
         let mut miss = key.to_vec();

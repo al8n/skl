@@ -31,6 +31,9 @@ pipeline for Rust repositories.
 - `ci/bench/icount_run.py`: orchestrates dual-build Valgrind Callgrind (`k1`/`k2` differencing)
   and zero-noise allocation counting (`--alloc`, run twice to prove determinism), enforces
   regression thresholds or exact `--self` zero-drift, and writes Markdown, CSV, and JSON.
+- `ci/bench/memtable_table.py`: compares every `benches/memtable.rs` `skl*` row against the
+  fastest non-`skl` map in that row (`skl / best_other`), printing Markdown and writing CSV and
+  JSON for single-runner (`ab`) and multi-platform (`matrix-summary`) runs.
 - `ci/bench/summarize_matrix.py`: aggregates all platform artifacts from `matrix-dispatch` into a
   single cross-platform Markdown overview, per-platform tables, CSV, and JSON.
 
@@ -44,6 +47,7 @@ pipeline for Rust repositories.
 - `AB_BENCHES` / `AB_EXCLUDE_BENCHES`: override auto-discovered Criterion bench targets (`skl_bench`
   and `memtable`)
 - `SKL_BENCH_ENTRIES`: the map sizes that `benches/memtable.rs` measures (default: `2048 65536`)
+- `SKL_BENCH_MAPS`: optional space-separated list of map names for `benches/memtable.rs` (default: all)
 - `AB_CRITERION_ARGS`: override Criterion flags (default: `--quick --noplot`)
 
 `benches/icount.rs` implements the unified CLI contract (`--list`, `--check`, `--alloc --check`,
@@ -70,8 +74,9 @@ gh workflow run benchmark.yml --ref <branch> -f base=main -f filter='skl' -f mat
 ```sh
 bash -n ci/bench/resolve_base_rev.sh ci/bench/cargo_artifacts.sh ci/bench/ab_bench.sh
 bash ci/bench/cargo_artifacts.sh --selftest
-PYTHONPYCACHEPREFIX=/tmp/pycache PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile ci/bench/ab_compare.py ci/bench/icount_run.py ci/bench/summarize_matrix.py
+PYTHONPYCACHEPREFIX=/tmp/pycache PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile ci/bench/ab_compare.py ci/bench/icount_run.py ci/bench/memtable_table.py ci/bench/summarize_matrix.py
 PYTHONDONTWRITEBYTECODE=1 python3 -B ci/bench/ab_compare.py --selftest
 PYTHONDONTWRITEBYTECODE=1 python3 -B ci/bench/icount_run.py --selftest
+PYTHONDONTWRITEBYTECODE=1 python3 -B ci/bench/memtable_table.py --selftest
 PYTHONDONTWRITEBYTECODE=1 python3 -B ci/bench/summarize_matrix.py --selftest
 ```

@@ -378,7 +378,7 @@ fn an_iterator_that_has_ended_stays_so() {
         }
 
         let mut it = $it;
-        for i in 0..$len {
+        for i in 0usize..$len {
           assert!(if i.is_multiple_of(2) {
             it.next()
           } else {

@@ -20,7 +20,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn empty() {
-        let l = Map::new(ARENA_SIZE).unwrap();
+        let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
         let mut it = l.iter();
 
         assert!(it.seek_lower_bound(Bound::Unbounded).is_none());
@@ -41,14 +41,14 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn too_small_capacity() {
-        assert!(matches!(Map::new(0), Err(Error::ArenaTooSmall)));
-        assert!(matches!(Map::new(100), Err(Error::ArenaTooSmall)));
-        assert!(matches!(Map::new(600), Err(Error::ArenaTooSmall)));
+        assert!(matches!(Map::<[u8], [u8]>::new(0), Err(Error::ArenaTooSmall)));
+        assert!(matches!(Map::<[u8], [u8]>::new(100), Err(Error::ArenaTooSmall)));
+        assert!(matches!(Map::<[u8], [u8]>::new(600), Err(Error::ArenaTooSmall)));
       }
 
       #[test]
       fn full_preserves_map() {
-        let l = Map::new(1024).unwrap();
+        let l = Map::<[u8], [u8]>::new(1024).unwrap();
         let mut inserted = 0usize;
         let mut saw_full = false;
 
@@ -80,15 +80,15 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn most_bounds_allocation() {
-        assert_eq!(Map::most(10, 20), 271 + 10 + 20);
+        assert_eq!(Map::<[u8], [u8]>::most(10, 20), 271 + 10 + 20);
         assert_eq!(
           Map::<[u8], [u8], keyway::Ascend, Ttl>::most(10, 20),
           271 + 8 + 10 + 20
         );
 
-        let l = Map::new(4096).unwrap();
+        let l = Map::<[u8], [u8]>::new(4096).unwrap();
         let mut i = 0usize;
-        while l.remaining() >= Map::most(5, 6) {
+        while l.remaining() >= Map::<[u8], [u8]>::most(5, 6) {
           l.insert(&key(i), &make_value(i)).unwrap();
           i += 1;
         }
@@ -99,7 +99,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn basic() {
-        let l = Map::new(ARENA_SIZE).unwrap();
+        let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
         l.get_or_insert(b"key1", &make_value(1)).unwrap();
         l.get_or_insert(b"key3", &make_value(3)).unwrap();
         l.get_or_insert(b"key2", &make_value(2)).unwrap();
@@ -133,7 +133,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn get_and_bounds() {
-        let l = Map::new(ARENA_SIZE).unwrap();
+        let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
         l.get_or_insert(b"key1", &make_value(1)).unwrap();
         l.get_or_insert(b"key3", &make_value(3)).unwrap();
         l.get_or_insert(b"key2", &make_value(2)).unwrap();
@@ -177,7 +177,7 @@ macro_rules! unversioned_suite {
       #[cfg(not(miri))]
       fn basic_large() {
         const N: usize = 1000;
-        let l = Map::new(ARENA_SIZE).unwrap();
+        let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
         for i in 0..N {
           l.get_or_insert(&key(i), &new_value(i)).unwrap();
         }
@@ -191,7 +191,7 @@ macro_rules! unversioned_suite {
       #[test]
       fn iter_and_range_next_prev() {
         const N: usize = if cfg!(miri) { 30 } else { 100 };
-        let l = Map::new(ARENA_SIZE).unwrap();
+        let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
         for i in (0..N).rev() {
           l.get_or_insert(&key(i), &make_value(i)).unwrap();
         }
@@ -242,7 +242,7 @@ macro_rules! unversioned_suite {
       #[test]
       fn iter_seek_ge_and_lt() {
         const N: usize = if cfg!(miri) { 25 } else { 100 };
-        let l = Map::new(ARENA_SIZE).unwrap();
+        let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
         for i in (0..N).rev() {
           let v = i * 10 + 1000;
           l.get_or_insert(&key(v), &make_value(v)).unwrap();
@@ -270,7 +270,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn range_seeks() {
-        let l = Map::new(ARENA_SIZE).unwrap();
+        let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
         for i in 1..10 {
           l.get_or_insert(&key(i), &make_value(i)).unwrap();
         }
@@ -313,7 +313,7 @@ macro_rules! unversioned_suite {
       #[test]
       fn iter_and_range_latest() {
         const N: usize = if cfg!(miri) { 20 } else { 100 };
-        let l = Map::new(ARENA_SIZE).unwrap();
+        let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
         for i in 0..N {
           l.get_or_insert(&key(i), &make_value(i)).unwrap();
         }
@@ -340,7 +340,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn insert_replaces_and_returns_old() {
-        let l = Map::new(ARENA_SIZE).unwrap();
+        let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
         let k = 0u64.to_le_bytes();
         for i in 0..50 {
           let v = new_value(i);
@@ -423,7 +423,7 @@ macro_rules! unversioned_suite {
 
       #[test]
       fn remove_semantics() {
-        let l = Map::new(ARENA_SIZE).unwrap();
+        let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
 
         // Removing an absent key writes nothing and returns `None`.
         let rem_before = l.remaining();
@@ -611,7 +611,7 @@ mod concurrent {
     const PER_THREAD: usize = if cfg!(miri) { 10 } else { 64 };
     const N: usize = THREADS * PER_THREAD;
 
-    let map = SkipMap::new(ARENA_SIZE).unwrap();
+    let map = SkipMap::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
     thread::scope(|s| {
       for t in 0..THREADS {
         let map = map.clone();
@@ -642,7 +642,7 @@ mod concurrent {
     const PER_THREAD: usize = if cfg!(miri) { 8 } else { 64 };
     const N: usize = THREADS * PER_THREAD;
 
-    let map = SkipMap::new(ARENA_SIZE).unwrap();
+    let map = SkipMap::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
     thread::scope(|s| {
       for t in 0..THREADS {
         for _ in 0..2 {
@@ -688,7 +688,7 @@ mod concurrent {
       v
     }
 
-    let map = SkipMap::new(80 << 20).unwrap();
+    let map = SkipMap::<[u8], [u8]>::new(80 << 20).unwrap();
     thread::scope(|s| {
       for t in 0..THREADS {
         let map = map.clone();
@@ -719,7 +719,7 @@ mod concurrent {
     const PER_THREAD: usize = if cfg!(miri) { 5 } else { 32 };
     const N: usize = THREADS * PER_THREAD;
 
-    let map = SkipMap::new(ARENA_SIZE).unwrap();
+    let map = SkipMap::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
     thread::scope(|s| {
       for t in 0..THREADS {
         let map = map.clone();
@@ -764,7 +764,7 @@ mod concurrent {
     const PER_THREAD: usize = if cfg!(miri) { 5 } else { 16 };
     const N: usize = THREADS * PER_THREAD;
 
-    let map = SkipMap::new(ARENA_SIZE).unwrap();
+    let map = SkipMap::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
     thread::scope(|s| {
       for t in 0..THREADS {
         let map = map.clone();

@@ -921,6 +921,8 @@ mod driver {
   }
 
   impl Fixture {
+    #[cold]
+    #[inline(never)]
     fn build(kind: CaseKind, pool_size: usize) -> Self {
       match kind {
         CaseKind::SeqInsert | CaseKind::RandInsert | CaseKind::GetOrInsert => {
@@ -1520,6 +1522,58 @@ mod driver {
   }
 
   #[inline(never)]
+  fn run_list_scan_back_plain(fixture: &Fixture) -> u64 {
+    let Fixture::ListRead {
+      data,
+      map,
+      expected,
+      ..
+    } = fixture
+    else {
+      unreachable!();
+    };
+    let map = black_box(map);
+    let data = black_box(data);
+    let found = data.starts.iter().fold(0u64, |sum, &first| {
+      let start = Bound::Included(data.sorted[first].as_slice());
+      let end = Bound::Excluded(data.sorted[first + RANGE_WIDTH].as_slice());
+      let entries = map.range(2, start, end);
+      let part = entries.rev().fold(0u64, |acc, (key, value)| {
+        acc.rotate_left(1).wrapping_add(list_digest(key, value))
+      });
+      sum.wrapping_add(part)
+    });
+    assert_eq!(found, *expected);
+    found
+  }
+
+  #[inline(never)]
+  fn run_list_scan_back_mvcc(fixture: &Fixture) -> u64 {
+    let Fixture::ListReadVersions {
+      data,
+      map,
+      expected,
+      ..
+    } = fixture
+    else {
+      unreachable!();
+    };
+    let map = black_box(map);
+    let data = black_box(data);
+    let found = data.starts.iter().fold(0u64, |sum, &first| {
+      let start = Bound::Included(data.sorted[first].as_slice());
+      let end = Bound::Excluded(data.sorted[first + RANGE_WIDTH].as_slice());
+      let entries = map.range(2, start, end);
+      let part = entries.rev().fold(0u64, |acc, (key, value)| {
+        acc.rotate_left(1).wrapping_add(list_digest(key, value))
+      });
+      sum.wrapping_add(part)
+    });
+    assert_eq!(found, *expected);
+    found
+  }
+
+  #[inline(never)]
   fn run_list_read_short_plain(fixture: &Fixture) -> u64 {
     let Fixture::ListRead {
       data,
@@ -1597,6 +1651,16 @@ mod driver {
         work,
         ..
       } if work.is_insert() => run_list_insert_mvcc,
+      CaseKind::List {
+        versions: false,
+        work: ListWork::ScanBack,
+        ..
+      } => run_list_scan_back_plain,
+      CaseKind::List {
+        versions: true,
+        work: ListWork::ScanBack,
+        ..
+      } => run_list_scan_back_mvcc,
       CaseKind::List {
         versions: false,
         work: ListWork::RangeShort,

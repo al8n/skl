@@ -121,12 +121,12 @@ where
       .seek_lower_bound(Bound::Included(b"a".as_slice()))
       .unwrap();
     assert_eq!(ent.key(), b"a".as_slice());
-    assert_eq!(ent.value().unwrap(), &[]);
+    assert_eq!(ent.value().unwrap(), b"");
     assert_eq!(ent.version(), 2);
 
     let ent = it.next().unwrap();
     assert_eq!(ent.key(), b"a".as_slice());
-    assert_eq!(ent.value().unwrap(), &[]);
+    assert_eq!(ent.value().unwrap(), b"");
     assert_eq!(ent.version(), 1);
   }
 
@@ -139,17 +139,17 @@ where
       .seek_lower_bound::<[u8]>(Bound::Included(b"b".as_slice()))
       .unwrap();
     assert_eq!(ent.key(), b"b");
-    assert_eq!(ent.value().unwrap(), &[]);
+    assert_eq!(ent.value().unwrap(), b"");
     assert_eq!(ent.version(), 2);
 
     let ent = it.next().unwrap();
     assert_eq!(ent.key(), b"b");
-    assert_eq!(ent.value().unwrap(), &[]);
+    assert_eq!(ent.value().unwrap(), b"");
     assert_eq!(ent.version(), 1);
 
     let ent = it.head().unwrap();
     assert_eq!(ent.key(), b"b");
-    assert_eq!(ent.value().unwrap(), &[]);
+    assert_eq!(ent.value().unwrap(), b"");
     assert_eq!(ent.version(), 1);
   }
 
@@ -1538,14 +1538,14 @@ where
   let ent = it
     .seek_lower_bound(Bound::Included(b"".as_slice()))
     .unwrap();
-  assert_eq!(ent.key(), &[]);
-  assert_eq!(ent.value().unwrap(), &[]);
+  assert_eq!(ent.key(), b"");
+  assert_eq!(ent.value().unwrap(), b"");
 
   let ent = it
     .seek_lower_bound(Bound::Included(b"".as_slice()))
     .unwrap();
-  assert_eq!(ent.key(), &[]);
-  assert_eq!(ent.value().unwrap(), &[]);
+  assert_eq!(ent.key(), b"");
+  assert_eq!(ent.value().unwrap(), b"");
 }
 
 pub(crate) fn iter_all_seek_lt<M>(l: M)
@@ -1604,8 +1604,8 @@ where
   let ent = it
     .seek_upper_bound::<[u8]>(Bound::Excluded(b"\x01"))
     .unwrap();
-  assert_eq!(ent.key(), &[]);
-  assert_eq!(ent.value().unwrap(), &[]);
+  assert_eq!(ent.key(), b"");
+  assert_eq!(ent.value().unwrap(), b"");
 }
 
 pub(crate) fn range<M>(l: M)

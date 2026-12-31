@@ -260,7 +260,7 @@ fn meta_cache_line_layout() {
       unique::{sync::SkipMap as UniqueSkipMap, Map as UniqueMap},
       Ascend, Builder,
     },
-    sync, unsync,
+    legacy_unsync as unsync, sync,
   };
 
   assert_eq!(align_of::<sync::VersionedMeta>(), 128);

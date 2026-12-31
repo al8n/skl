@@ -117,14 +117,14 @@ where
     assert_eq!(ent.key(), b"a".as_slice());
     assert_eq!(ent.raw_key(), b"a".as_slice());
     assert_eq!(ent.value().unwrap(), &[]);
-    assert_eq!(ent.raw_value().unwrap(), &[]);
+    assert_eq!(ent.raw_value().unwrap(), b"");
     assert_eq!(ent.version(), 2);
 
     let ent = it.next().unwrap();
     assert_eq!(ent.key(), b"a".as_slice());
     assert_eq!(ent.raw_key(), b"a".as_slice());
     assert_eq!(ent.value().unwrap(), &[]);
-    assert_eq!(ent.raw_value().unwrap(), &[]);
+    assert_eq!(ent.raw_value().unwrap(), b"");
     assert_eq!(ent.version(), 1);
   }
 
@@ -137,21 +137,21 @@ where
     assert_eq!(ent.key(), b"b");
     assert_eq!(ent.raw_key(), b"b");
     assert_eq!(ent.value().unwrap(), &[]);
-    assert_eq!(ent.raw_value().unwrap(), &[]);
+    assert_eq!(ent.raw_value().unwrap(), b"");
     assert_eq!(ent.version(), 2);
 
     let ent = it.next().unwrap();
     assert_eq!(ent.key(), b"b");
     assert_eq!(ent.raw_key(), b"b");
     assert_eq!(ent.value().unwrap(), &[]);
-    assert_eq!(ent.raw_value().unwrap(), &[]);
+    assert_eq!(ent.raw_value().unwrap(), b"");
     assert_eq!(ent.version(), 1);
 
     let ent = it.head().unwrap();
     assert_eq!(ent.key(), b"b");
     assert_eq!(ent.raw_key(), b"b");
     assert_eq!(ent.value().unwrap(), &[]);
-    assert_eq!(ent.raw_value().unwrap(), &[]);
+    assert_eq!(ent.raw_value().unwrap(), b"");
     assert_eq!(ent.version(), 1);
   }
 

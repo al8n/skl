@@ -106,7 +106,7 @@ where
     let mut it = l.iter();
     let ent = it.seek_lower_bound(Bound::Included(b"a")).unwrap();
     assert_eq!(ent.key(), b"a");
-    assert_eq!(ent.value(), &[]);
+    assert_eq!(ent.value(), b"");
 
     let ent = it.next().unwrap();
     assert_eq!(ent.key(), b"key1");
@@ -120,7 +120,7 @@ where
     let mut it = l.iter();
     let ent = it.seek_lower_bound(Bound::Included(b"b")).unwrap();
     assert_eq!(ent.key(), b"b");
-    assert_eq!(ent.value(), &[]);
+    assert_eq!(ent.value(), b"");
 
     let ent = it.next().unwrap();
     assert_eq!(ent.key(), b"key1");
@@ -946,12 +946,12 @@ where
 
   l.get_or_insert([].as_slice(), [].as_slice()).unwrap();
   let ent = it.seek_lower_bound(Bound::Included(b"")).unwrap();
-  assert_eq!(ent.key(), &[]);
-  assert_eq!(ent.value(), &[]);
+  assert_eq!(ent.key(), b"");
+  assert_eq!(ent.value(), b"");
 
   let ent = it.seek_lower_bound(Bound::Included(b"")).unwrap();
-  assert_eq!(ent.key(), &[]);
-  assert_eq!(ent.value(), &[]);
+  assert_eq!(ent.key(), b"");
+  assert_eq!(ent.value(), b"");
 }
 
 pub(crate) fn iter_with_tombstone_seek_lt<M>(l: M)
@@ -991,8 +991,8 @@ where
   assert!(ent.is_none());
 
   let ent = it.seek_upper_bound(Bound::Excluded(b"\x01")).unwrap();
-  assert_eq!(ent.key(), &[]);
-  assert_eq!(ent.value(), &[]);
+  assert_eq!(ent.key(), b"");
+  assert_eq!(ent.value(), b"");
 }
 
 pub(crate) fn range<M>(l: M)

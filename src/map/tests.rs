@@ -95,6 +95,39 @@ impl Equivalentor<&[u8]> for FirstByte {
   }
 }
 
+/// Prefix query over `&str` keys that agrees with `Ascend`, `Descend`, `With`, and `By(Natural)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Prefix<'a>(pub(super) &'a str);
+
+impl Equivalent<Prefix<'_>> for &str {
+  fn equivalent(&self, prefix: &Prefix<'_>) -> bool {
+    self.starts_with(prefix.0)
+  }
+}
+
+impl Comparable<Prefix<'_>> for &str {
+  fn compare(&self, prefix: &Prefix<'_>) -> Ordering {
+    let n = prefix.0.len().min(self.len());
+    self.as_bytes()[..n].cmp(prefix.0.as_bytes())
+  }
+}
+
+/// Coarser reader equivalence over `&str`: keys with the same first three bytes are equivalent.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FirstThree;
+
+impl Equivalentor<&str> for FirstThree {
+  fn equivalent(&self, a: &str, b: &str) -> bool {
+    a.as_bytes()[..a.len().min(3)] == b.as_bytes()[..b.len().min(3)]
+  }
+}
+
+impl Equivalentor<&str, Prefix<'_>> for FirstThree {
+  fn equivalent(&self, key: &str, prefix: Prefix<'_>) -> bool {
+    key.starts_with(prefix.0)
+  }
+}
+
 /// A typed record view stored as big-endian `id` followed by UTF-8 `name`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Person<'a> {

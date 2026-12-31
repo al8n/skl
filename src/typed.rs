@@ -322,9 +322,11 @@ impl<K: Stored + ?Sized, C, Q: Copy> Probe for QueryProbe<'_, K, C, Q>
 where
   C: for<'a> Comparator<K::View<'a>, Q>,
 {
+  const CODED: bool = false;
+
   #[inline(always)]
   fn code(&self, _shared: u32) -> Code {
-    Code::from_summary(0)
+    Code::END
   }
 
   #[inline(always)]

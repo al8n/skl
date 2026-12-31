@@ -648,10 +648,12 @@ macro_rules! define_unversioned_map {
         self.view().contains(key)
       }
 
-      /// Returns the visible entry matching `query`, decoding keys and asking `C` at each step.
+      /// Returns the first visible entry matching `query`, decoding keys and asking `C` at each
+      /// step.
       ///
-      /// With a custom reader equivalence (`With` or `By`), `get_by` finds the first equivalent
-      /// entry *from the probe on*.
+      /// `C` must agree with the order of the map: first the keys before `query`, then those equal
+      /// to it, then those behind. Then `get_by` returns the first of them and
+      /// [`range_by`](Self::range_by)`(query..=query)` returns all.
       #[inline]
       #[must_use]
       pub fn get_by<Q: Copy>(&self, query: Q) -> Option<Entry<'_, K, V, C, T, false>>
@@ -662,7 +664,11 @@ macro_rules! define_unversioned_map {
         self.view().get_by(query)
       }
 
-      /// Returns `true` if a visible entry matching `query` exists, asking `C` at each step.
+      /// Returns `true` if a visible entry matching `query` exists, decoding keys and asking `C` at
+      /// each step.
+      ///
+      /// `C` must agree with the order of the map: first the keys before `query`, then those equal
+      /// to it, then those behind.
       #[inline]
       #[must_use]
       pub fn contains_by<Q: Copy>(&self, query: Q) -> bool
@@ -721,7 +727,11 @@ macro_rules! define_unversioned_map {
         self.view().upper_bound(bound)
       }
 
-      /// Returns the first visible entry satisfying `bound`, asking `C` at each step.
+      /// Returns the first visible entry satisfying `bound`, decoding keys and asking `C` at each
+      /// step.
+      ///
+      /// `C` must agree with the order of the map: first the keys before a query, then those equal
+      /// to it, then those behind.
       #[inline]
       #[must_use]
       pub fn lower_bound_by<Q: Copy>(
@@ -735,7 +745,11 @@ macro_rules! define_unversioned_map {
         self.view().lower_bound_by(bound)
       }
 
-      /// Returns the last visible entry satisfying `bound`, asking `C` at each step.
+      /// Returns the last visible entry satisfying `bound`, decoding keys and asking `C` at each
+      /// step.
+      ///
+      /// `C` must agree with the order of the map: first the keys before a query, then those equal
+      /// to it, then those behind.
       #[inline]
       #[must_use]
       pub fn upper_bound_by<Q: Copy>(
@@ -768,8 +782,11 @@ macro_rules! define_unversioned_map {
         self.view().range(range)
       }
 
-      /// Returns a double-ended iterator over visible entries within `range`, asking `C` at each
-      /// step.
+      /// Returns a double-ended iterator over visible entries within `range`, decoding keys and
+      /// asking `C` at each step.
+      ///
+      /// `C` must agree with the order of the map: first the keys before a query, then those equal
+      /// to it, then those behind. Then `range_by(query..=query)` yields every matching entry.
       #[inline]
       #[must_use]
       pub fn range_by<Q, R>(&self, range: R) -> RangeBy<'_, K, V, C, Q, T, false>

@@ -1,14 +1,16 @@
 //! Differential model tests against `BTreeMap` for all four maps, `Ascend`, `Descend`, `By`,
 //! `With`, trailers (`Ttl` and `Expires`), and `*_by` queries, forwards and backwards.
 
-use core::ops::Bound;
+use core::{cmp::Ordering, ops::Bound};
 use std::{collections::BTreeMap, vec, vec::Vec};
 
-use keyway::{Ascend, Descend, Natural};
+use keyway::{Ascend, Comparable, Descend, Natural};
 
 use crate::{By, With};
 
-use super::{ByPersonId, FirstByte, LeU64, Person, PersonStore, Random, Ttl, ARENA_SIZE};
+use super::{
+  ByPersonId, FirstByte, FirstThree, LeU64, Person, PersonStore, Prefix, Random, Ttl, ARENA_SIZE,
+};
 
 const OPS: usize = if cfg!(miri) { 60 } else { 300 };
 
@@ -16,6 +18,74 @@ fn check_bounds<T: PartialEq + core::fmt::Debug>(fwd: &[T], mut bwd: Vec<T>, mod
   bwd.reverse();
   assert_eq!(fwd, model);
   assert_eq!(bwd.as_slice(), model);
+}
+
+fn prefix_cmp(key: &str, prefix: Prefix<'_>, descending: bool) -> Ordering {
+  let ord = Comparable::compare(&key, &prefix);
+  if descending {
+    ord.reverse()
+  } else {
+    ord
+  }
+}
+
+fn visible_prefix_model(
+  rows: &[(&'static str, u64, Option<u64>)],
+  descending: bool,
+  coarser: bool,
+  snapshot: u64,
+) -> Vec<(&'static str, u64, u64)> {
+  let mut sorted: Vec<_> = rows
+    .iter()
+    .copied()
+    .filter(|&(_, v, _)| v <= snapshot)
+    .collect();
+  sorted.sort_by(|a, b| {
+    let key_ord = if descending {
+      b.0.cmp(a.0)
+    } else {
+      a.0.cmp(b.0)
+    };
+    key_ord.then(b.1.cmp(&a.1))
+  });
+  let mut out = Vec::new();
+  let mut prev_group: Option<&str> = None;
+  for (k, v, val) in sorted {
+    let group = if coarser { &k[..k.len().min(3)] } else { k };
+    if prev_group == Some(group) {
+      continue;
+    }
+    prev_group = Some(group);
+    if let Some(val) = val {
+      out.push((k, v, val));
+    }
+  }
+  out
+}
+
+fn filter_prefix_range(
+  visible: &[(&'static str, u64, u64)],
+  start: Bound<Prefix<'_>>,
+  end: Bound<Prefix<'_>>,
+  descending: bool,
+) -> Vec<(&'static str, u64, u64)> {
+  visible
+    .iter()
+    .copied()
+    .filter(|&(k, _, _)| {
+      let ge = match start {
+        Bound::Unbounded => true,
+        Bound::Included(p) => prefix_cmp(k, p, descending) != Ordering::Less,
+        Bound::Excluded(p) => prefix_cmp(k, p, descending) == Ordering::Greater,
+      };
+      let le = match end {
+        Bound::Unbounded => true,
+        Bound::Included(p) => prefix_cmp(k, p, descending) != Ordering::Greater,
+        Bound::Excluded(p) => prefix_cmp(k, p, descending) == Ordering::Less,
+      };
+      ge && le
+    })
+    .collect()
 }
 
 macro_rules! model_unversioned {
@@ -373,6 +443,165 @@ macro_rules! model_unversioned {
         }
         map.check().unwrap();
       }
+
+      #[test]
+      fn prefix_by_queries_against_model() {
+        // Middle key `ab4a` has height 5 while first keys `ab0a` and `ab8a` have height 1, so
+        // `Stand::At` in `first` stops on `ab4a` and misses earlier matching keys.
+        const BASE: &[(&str, usize, u64)] = &[
+          ("aa0a", 2, 1),
+          ("ab0a", 1, 10),
+          ("ab1a", 1, 11),
+          ("ab2a", 2, 12),
+          ("ab3a", 1, 13),
+          ("ab4a", 5, 14),
+          ("ab5a", 1, 15),
+          ("ab6a", 2, 16),
+          ("ab7a", 1, 17),
+          ("ab8a", 1, 18),
+          ("ac0a", 2, 20),
+          ("ba0a", 2, 30),
+        ];
+        const WITH_EXTRA: &[(&str, usize, u64)] = &[("ab0b", 1, 110), ("ab4b", 1, 114)];
+
+        macro_rules! check_order {
+          ($map:expr, $descending:expr, $coarser:expr) => {{
+            let map = $map;
+            let mut rows: Vec<(&'static str, u64, Option<u64>)> = Vec::new();
+            for &(k, h, v) in BASE {
+              map.insert_at_height(h, k, v, ()).unwrap();
+              rows.push((k, 0, Some(v)));
+            }
+            if $coarser {
+              for &(k, h, v) in WITH_EXTRA {
+                map.insert_at_height(h, k, v, ()).unwrap();
+                rows.push((k, 0, Some(v)));
+              }
+            }
+
+            let verify = |rows: &[(&'static str, u64, Option<u64>)]| {
+              let visible = visible_prefix_model(rows, $descending, $coarser, 0);
+              for p in ["aa", "ab", "ac", "az", "ba"] {
+                let q = Prefix(p);
+                let want_all = filter_prefix_range(
+                  &visible,
+                  Bound::Included(q),
+                  Bound::Included(q),
+                  $descending,
+                );
+                assert_eq!(map.contains_by(q), !want_all.is_empty());
+                assert_eq!(
+                  map.get_by(q).map(|e| (e.key(), 0u64, e.value())),
+                  want_all.first().copied()
+                );
+
+                for b in [Bound::Unbounded, Bound::Included(q), Bound::Excluded(q)] {
+                  let want_lo = filter_prefix_range(&visible, b, Bound::Unbounded, $descending);
+                  assert_eq!(
+                    map.lower_bound_by(b).map(|e| (e.key(), 0u64, e.value())),
+                    want_lo.first().copied()
+                  );
+                  let want_hi = filter_prefix_range(&visible, Bound::Unbounded, b, $descending);
+                  assert_eq!(
+                    map.upper_bound_by(b).map(|e| (e.key(), 0u64, e.value())),
+                    want_hi.last().copied()
+                  );
+                }
+              }
+
+              let pairs: &[(&str, &str)] = if $descending {
+                &[
+                  ("ba", "ab"),
+                  ("ab", "ab"),
+                  ("ac", "ab"),
+                  ("az", "ab"),
+                  ("ab", "ac"),
+                  ("az", "az"),
+                ]
+              } else {
+                &[
+                  ("aa", "ab"),
+                  ("ab", "ab"),
+                  ("ab", "ac"),
+                  ("ab", "az"),
+                  ("ac", "ab"),
+                  ("az", "az"),
+                ]
+              };
+              for &(p1, p2) in pairs {
+                let starts = [
+                  Bound::Unbounded,
+                  Bound::Included(Prefix(p1)),
+                  Bound::Excluded(Prefix(p1)),
+                ];
+                let ends = [
+                  Bound::Unbounded,
+                  Bound::Included(Prefix(p2)),
+                  Bound::Excluded(Prefix(p2)),
+                ];
+                for s in starts {
+                  for e in ends {
+                    let want = filter_prefix_range(&visible, s, e, $descending);
+                    let fwd: Vec<_> = map
+                      .range_by((s, e))
+                      .map(|ent| (ent.key(), 0u64, ent.value()))
+                      .collect();
+                    let bwd: Vec<_> = map
+                      .range_by((s, e))
+                      .rev()
+                      .map(|ent| (ent.key(), 0u64, ent.value()))
+                      .collect();
+                    check_bounds(&fwd, bwd, &want);
+                  }
+                }
+              }
+            };
+
+            // 0 keys (`az`), 1 key (`ac`), and 9 keys (`ab`).
+            verify(&rows);
+            assert!(map.get_by(Prefix("az")).is_none());
+            assert_eq!(map.get_by(Prefix("ac")).unwrap().key(), "ac0a");
+            let first_ab = if $descending { "ab8a" } else { "ab0a" };
+            let second_ab = if $descending { "ab7a" } else { "ab1a" };
+            assert_eq!(map.get_by(Prefix("ab")).unwrap().key(), first_ab);
+            assert_eq!(map.range_by(Prefix("ab")..=Prefix("ab")).count(), 9);
+
+            // Remove the first matching key of `ab` and the sole key of `ac`.
+            assert!(map.remove(first_ab).is_some());
+            assert!(map.remove("ac0a").is_some());
+            for row in &mut rows {
+              if row.0 == first_ab || row.0 == "ac0a" {
+                row.2 = None;
+              }
+            }
+            verify(&rows);
+            assert_eq!(map.get_by(Prefix("ab")).unwrap().key(), second_ab);
+            assert!(map.get_by(Prefix("ac")).is_none());
+            map.check().unwrap();
+          }};
+        }
+
+        check_order!(Map::<str, u64>::new(ARENA_SIZE).unwrap(), false, false);
+        check_order!(
+          Map::<str, u64, Descend>::with_comparator(ARENA_SIZE, Descend).unwrap(),
+          true,
+          false
+        );
+        check_order!(
+          Map::<str, u64, With<Ascend, FirstThree>>::with_comparator(
+            ARENA_SIZE,
+            With(Ascend, FirstThree),
+          )
+          .unwrap(),
+          false,
+          true
+        );
+        check_order!(
+          Map::<str, u64, By<Natural>>::with_comparator(ARENA_SIZE, By(Natural)).unwrap(),
+          false,
+          false
+        );
+      }
     }
   };
 }
@@ -516,6 +745,185 @@ macro_rules! model_versioned {
         assert_eq!(fwd3, [(b"a1".to_vec(), 3, 30)]);
         assert_eq!(bwd3, [(b"a1".to_vec(), 3, 30)]);
         with_map.check().unwrap();
+      }
+
+      #[test]
+      fn versioned_prefix_by_queries_against_model() {
+        // Middle key `ab4a` has height 5 while first keys `ab0a` and `ab8a` have height 1, so
+        // `Stand::At(5)` in `first` stops on `ab4a` and misses earlier matching keys.
+        const BASE: &[(&str, usize, u64)] = &[
+          ("aa0a", 2, 1),
+          ("ab0a", 1, 10),
+          ("ab1a", 1, 11),
+          ("ab2a", 2, 12),
+          ("ab3a", 1, 13),
+          ("ab4a", 5, 14),
+          ("ab5a", 1, 15),
+          ("ab6a", 2, 16),
+          ("ab7a", 1, 17),
+          ("ab8a", 1, 18),
+          ("ac0a", 2, 20),
+          ("ba0a", 2, 30),
+        ];
+        const WITH_EXTRA: &[(&str, usize, u64)] = &[("ab0b", 1, 110), ("ab4b", 1, 114)];
+
+        macro_rules! check_versioned_order {
+          ($map:expr, $descending:expr, $coarser:expr) => {{
+            let map = $map;
+            let mut rows: Vec<(&'static str, u64, Option<u64>)> = Vec::new();
+            for &(k, h, v) in BASE {
+              map.insert_at_height(5, h, k, v, ()).unwrap();
+              rows.push((k, 5, Some(v)));
+            }
+            if $coarser {
+              for &(k, h, v) in WITH_EXTRA {
+                map.insert_at_height(5, h, k, v, ()).unwrap();
+                rows.push((k, 5, Some(v)));
+              }
+            }
+
+            let first_ab = if $descending { "ab8a" } else { "ab0a" };
+            let second_ab = if $descending { "ab7a" } else { "ab1a" };
+            // First matching key of `ab`: removed at version 7, revived with a newer version at 10.
+            map.remove(7, first_ab).unwrap();
+            rows.push((first_ab, 7, None));
+            map.insert_at_height(10, 1, first_ab, 999, ()).unwrap();
+            rows.push((first_ab, 10, Some(999)));
+
+            // Sole matching key of `ac`: removed at version 7.
+            map.remove(7, "ac0a").unwrap();
+            rows.push(("ac0a", 7, None));
+
+            // Prefix `ad`: first key in map order only exists at version 10 (too new for reader at
+            // 5), while the second key exists at version 5.
+            let (first_ad, second_ad) = if $descending {
+              ("ad1a", "ad0a")
+            } else {
+              ("ad0a", "ad1a")
+            };
+            map.insert_at_height(10, 1, first_ad, 400, ()).unwrap();
+            rows.push((first_ad, 10, Some(400)));
+            map.insert_at_height(5, 3, second_ad, 401, ()).unwrap();
+            rows.push((second_ad, 5, Some(401)));
+
+            let pairs: &[(&str, &str)] = if $descending {
+              &[
+                ("ba", "ab"),
+                ("ad", "ab"),
+                ("ab", "ab"),
+                ("ac", "ab"),
+                ("az", "ab"),
+                ("ab", "ac"),
+              ]
+            } else {
+              &[
+                ("aa", "ab"),
+                ("ab", "ab"),
+                ("ab", "ad"),
+                ("ab", "az"),
+                ("ac", "ab"),
+                ("az", "az"),
+              ]
+            };
+
+            for ver in [1u64, 5, 7, 10] {
+              let view = map.at(ver);
+              let visible = visible_prefix_model(&rows, $descending, $coarser, ver);
+
+              for p in ["aa", "ab", "ac", "ad", "az", "ba"] {
+                let q = Prefix(p);
+                let want_all = filter_prefix_range(
+                  &visible,
+                  Bound::Included(q),
+                  Bound::Included(q),
+                  $descending,
+                );
+                assert_eq!(view.contains_by(q), !want_all.is_empty());
+                assert_eq!(
+                  view.get_by(q).map(|e| (e.key(), e.version(), e.value())),
+                  want_all.first().copied()
+                );
+
+                for b in [Bound::Unbounded, Bound::Included(q), Bound::Excluded(q)] {
+                  let want_lo = filter_prefix_range(&visible, b, Bound::Unbounded, $descending);
+                  assert_eq!(
+                    view
+                      .lower_bound_by(b)
+                      .map(|e| (e.key(), e.version(), e.value())),
+                    want_lo.first().copied()
+                  );
+                  let want_hi = filter_prefix_range(&visible, Bound::Unbounded, b, $descending);
+                  assert_eq!(
+                    view
+                      .upper_bound_by(b)
+                      .map(|e| (e.key(), e.version(), e.value())),
+                    want_hi.last().copied()
+                  );
+                }
+              }
+
+              for &(p1, p2) in pairs {
+                let starts = [
+                  Bound::Unbounded,
+                  Bound::Included(Prefix(p1)),
+                  Bound::Excluded(Prefix(p1)),
+                ];
+                let ends = [
+                  Bound::Unbounded,
+                  Bound::Included(Prefix(p2)),
+                  Bound::Excluded(Prefix(p2)),
+                ];
+                for s in starts {
+                  for e in ends {
+                    let want = filter_prefix_range(&visible, s, e, $descending);
+                    let fwd: Vec<_> = view
+                      .range_by((s, e))
+                      .map(|ent| (ent.key(), ent.version(), ent.value()))
+                      .collect();
+                    let bwd: Vec<_> = view
+                      .range_by((s, e))
+                      .rev()
+                      .map(|ent| (ent.key(), ent.version(), ent.value()))
+                      .collect();
+                    check_bounds(&fwd, bwd, &want);
+                  }
+                }
+              }
+            }
+
+            // Spot-check key edge cases explicitly.
+            assert_eq!(map.at(5).get_by(Prefix("ab")).unwrap().key(), first_ab);
+            assert_eq!(map.at(5).get_by(Prefix("ab")).unwrap().version(), 5);
+            assert_eq!(map.at(5).range_by(Prefix("ab")..=Prefix("ab")).count(), 9);
+            assert_eq!(map.at(5).get_by(Prefix("ad")).unwrap().key(), second_ad);
+            assert_eq!(map.at(7).get_by(Prefix("ab")).unwrap().key(), second_ab);
+            assert!(map.at(7).get_by(Prefix("ac")).is_none());
+            assert_eq!(map.at(10).get_by(Prefix("ab")).unwrap().version(), 10);
+            assert_eq!(map.at(10).get_by(Prefix("ad")).unwrap().key(), first_ad);
+            map.check().unwrap();
+          }};
+        }
+
+        check_versioned_order!(Map::<str, u64>::new(ARENA_SIZE).unwrap(), false, false);
+        check_versioned_order!(
+          Map::<str, u64, Descend>::with_comparator(ARENA_SIZE, Descend).unwrap(),
+          true,
+          false
+        );
+        check_versioned_order!(
+          Map::<str, u64, With<Ascend, FirstThree>>::with_comparator(
+            ARENA_SIZE,
+            With(Ascend, FirstThree),
+          )
+          .unwrap(),
+          false,
+          true
+        );
+        check_versioned_order!(
+          Map::<str, u64, By<Natural>>::with_comparator(ARENA_SIZE, By(Natural)).unwrap(),
+          false,
+          false
+        );
       }
     }
   };

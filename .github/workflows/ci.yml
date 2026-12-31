@@ -233,7 +233,7 @@ jobs:
           fi
         done
     - name: Verify list core tests fail without their fixes
-      if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest' && github.base_ref == 'fix/validate-arena-open' && github.head_ref == 'feat/list-core'
+      if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest' && github.base_ref == 'fix/validate-arena-open' && (github.head_ref == 'feat/list-core' || github.head_ref == 'feat/one-list')
       env:
         CARGO_TERM_COLOR: never
       run: |
@@ -307,6 +307,14 @@ jobs:
           $'    let shared = start.map_or(0, |start| start.is_behind(entry.key(), 0).1);\n    Self {\n      back: Some(entry),\n      shared,\n      ..Self::at(entry.list, version, now)\n    }' \
           $'    let _ = (now, start);\n    Self {\n      back: Some(entry),\n      ..Self::new(entry.list, version)\n    }'
         expect_failure 'list::tests::walk::a_walk_from_an_entry_respects_its_far_edge_and_time'
+        cp "$RUNNER_TEMP/walk-original.rs" "$tree/src/list/walk.rs"
+
+        # Uncoded probe Stand::Before fix in walk.rs::first
+        replace_once "$tree/src/list/walk.rs" \
+          $'    let stand = if edge.behind {\n      Stand::Behind\n    } else if P::CODED {\n      Stand::At(version)\n    } else {\n      Stand::Before\n    };' \
+          $'    let stand = if edge.behind {\n      Stand::Behind\n    } else {\n      Stand::At(version)\n    };'
+        expect_failure 'map::tests::model::sync_versioned::versioned_prefix_by_queries_against_model'
+        expect_failure 'map::tests::model::unsync_versioned::versioned_prefix_by_queries_against_model'
         cp "$RUNNER_TEMP/walk-original.rs" "$tree/src/list/walk.rs"
 
         # Equivalence and expiry hooks in trailer.rs

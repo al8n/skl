@@ -148,7 +148,11 @@ macro_rules! model_unversioned {
 
         // Ranges and bounds.
         for (a, b) in [(5u64, 25u64), (0, 39), (10, 10), (20, 10)] {
-          let want: Vec<_> = model.range(a..=b).map(|(&k, &v)| (k, v)).collect();
+          let want: Vec<_> = if a <= b {
+            model.range(a..=b).map(|(&k, &v)| (k, v)).collect()
+          } else {
+            Vec::new()
+          };
           let fwd: Vec<_> = up.range(a..=b).map(|e| (e.key(), e.value())).collect();
           let bwd: Vec<_> = up
             .range(a..=b)
@@ -157,7 +161,7 @@ macro_rules! model_unversioned {
             .collect();
           check_bounds(&fwd, bwd, &want);
 
-          let want_rev: Vec<_> = model.range(a..=b).rev().map(|(&k, &v)| (k, v)).collect();
+          let want_rev: Vec<_> = want.iter().copied().rev().collect();
           let fwd_d: Vec<_> = down.range(b..=a).map(|e| (e.key(), e.value())).collect();
           let bwd_d: Vec<_> = down
             .range(b..=a)
@@ -315,6 +319,15 @@ macro_rules! model_unversioned {
         }
 
         let expected = |start: Bound<[u8; 2]>, end: Bound<[u8; 2]>| -> Vec<([u8; 2], u64)> {
+          let empty = match (start, end) {
+            (Bound::Included(a), Bound::Included(b)) => a > b,
+            (Bound::Included(a) | Bound::Excluded(a), Bound::Excluded(b))
+            | (Bound::Excluded(a), Bound::Included(b)) => a >= b,
+            _ => false,
+          };
+          if empty {
+            return Vec::new();
+          }
           let mut out = Vec::new();
           let mut last_group: Option<u8> = None;
           for (&k, &v) in model.range((start, end)) {

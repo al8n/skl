@@ -284,6 +284,164 @@ macro_rules! versioned_suite {
         );
         l.check().unwrap();
       }
+
+      #[test]
+      fn expired_trailer_writes_and_removals_mvcc() {
+        let map = Map::<str, u64, keyway::Ascend, Ttl>::new(4096).unwrap();
+
+        // `Ttl::now()` is `0`, so `Ttl(0)` is already expired at write time.
+        assert!(map
+          .insert_with_trailer(1, "k", 1, Ttl(0))
+          .unwrap()
+          .is_none());
+        assert!(map.at(1).get("k").is_none());
+
+        // Replacing an expired entry at `(key, version)` returns `Ok(None)`.
+        assert!(map
+          .insert_with_trailer(1, "k", 2, Ttl(0))
+          .unwrap()
+          .is_none());
+        assert_eq!(map.all().get("k").unwrap().value(), Some(2));
+
+        // `get_or_insert_with_trailer` overwrites an expired entry at `(key, version)`.
+        assert!(map
+          .get_or_insert_with_trailer(1, "k", 3, Ttl(10))
+          .unwrap()
+          .is_none());
+        assert_eq!(map.at(1).get("k").unwrap().value(), 3);
+
+        // Once live, `get_or_insert_with_trailer` keeps it.
+        let kept = map
+          .get_or_insert_with_trailer(1, "k", 4, Ttl(20))
+          .unwrap()
+          .unwrap();
+        assert_eq!(kept.value(), 3);
+        assert_eq!(kept.trailer(), Ttl(10));
+
+        // `remove_with_trailer` on a live entry returns it with its trailer; a second remove returns `None`.
+        let old = map.remove_with_trailer(1, "k", Ttl(50)).unwrap().unwrap();
+        assert_eq!(old.value(), 3);
+        assert_eq!(old.trailer(), Ttl(10));
+        assert!(map.remove_with_trailer(1, "k", Ttl(60)).unwrap().is_none());
+
+        // `remove_with_trailer` on an expired entry writes the removal trailer and returns `Ok(None)`.
+        assert!(map
+          .insert_with_trailer(2, "k", 7, Ttl(0))
+          .unwrap()
+          .is_none());
+        assert!(map.remove_with_trailer(2, "k", Ttl(80)).unwrap().is_none());
+        let top = map.all().get("k").unwrap();
+        assert_eq!(top.version(), 2);
+        assert!(top.is_removed());
+        assert_eq!(top.trailer(), Ttl(80));
+        map.check().unwrap();
+      }
+
+      #[test]
+      fn versioned_tombstone_full_and_duplicate_get_or_remove() {
+        // Calling `get_or_remove` when `(key, version)` already holds a tombstone is a no-op.
+        let map = Map::<[u8], [u8]>::new(4096).unwrap();
+        assert!(map.get_or_remove(2, b"k").unwrap().is_none());
+        let rem_before = map.remaining();
+        let len_before = map.len();
+        assert!(map.get_or_remove(2, b"k").unwrap().is_none());
+        assert_eq!(map.remaining(), rem_before);
+        assert_eq!(map.len(), len_before);
+        map.check().unwrap();
+
+        // Full unversioned-trailer map refuses new versioned tombstones and preserves existing state.
+        let full = Map::<[u8], [u8]>::new(1024).unwrap();
+        for i in 0..100 {
+          if full.insert(1, &key(i), &make_value(i)).is_err() {
+            break;
+          }
+        }
+        let len_full = full.len();
+        assert!(len_full > 0);
+        assert!(matches!(full.remove(2, &key(0)), Err(Error::Full { .. })));
+        assert!(matches!(
+          full.get_or_remove(2, &key(0)),
+          Err(Error::Full { .. })
+        ));
+        assert_eq!(full.len(), len_full);
+        assert_eq!(
+          full.at(2).get(&key(0)).unwrap().value(),
+          make_value(0).as_slice()
+        );
+        full.check().unwrap();
+
+        // Full trailer map refuses `remove_with_trailer` both on existing and new versions.
+        let tight = Map::<[u8], [u8], keyway::Ascend, Ttl>::new(1024).unwrap();
+        tight
+          .insert_with_trailer(1, &key(0), b"1234567890", Ttl(100))
+          .unwrap();
+        for i in 1..100 {
+          if tight
+            .insert_with_trailer(1, &key(i), b"1234567890", Ttl(100))
+            .is_err()
+          {
+            break;
+          }
+        }
+        let expected_zero = if tight.remaining() >= 8 {
+          let fill = std::vec![b'x'; tight.remaining() - 8];
+          tight
+            .insert_with_trailer(1, &key(0), &fill, Ttl(100))
+            .unwrap();
+          fill
+        } else {
+          b"1234567890".to_vec()
+        };
+        assert!(tight.remaining() < 8);
+        assert!(matches!(
+          tight.remove_with_trailer(1, &key(0), Ttl(200)),
+          Err(Error::Full { .. })
+        ));
+        assert!(matches!(
+          tight.remove_with_trailer(2, &key(0), Ttl(200)),
+          Err(Error::Full { .. })
+        ));
+        assert_eq!(
+          tight.at(2).valid_at(0).get(&key(0)).unwrap().value(),
+          expected_zero.as_slice()
+        );
+        tight.check().unwrap();
+      }
+
+      #[test]
+      fn most_bounds_height_31_allocation() {
+        assert_eq!(Map::<[u8], [u8]>::most(10, 20), 279 + 10 + 20);
+        assert_eq!(
+          Map::<[u8], [u8], keyway::Ascend, Ttl>::most(10, 20),
+          279 + 8 + 10 + 20
+        );
+
+        let plain = Map::<[u8], [u8]>::new(4096).unwrap();
+        let mut i = 0usize;
+        while plain.remaining() >= Map::<[u8], [u8]>::most(5, 6) {
+          assert!(plain
+            .insert_at_height(i as u64 + 1, 31, &key(i), &make_value(i), ())
+            .unwrap()
+            .is_none());
+          i += 1;
+        }
+        assert!(i > 0);
+        assert_eq!(plain.len(), i);
+        plain.check().unwrap();
+
+        let trailed = Map::<[u8], [u8], keyway::Ascend, Ttl>::new(4096).unwrap();
+        let mut j = 0usize;
+        while trailed.remaining() >= Map::<[u8], [u8], keyway::Ascend, Ttl>::most(5, 6) {
+          assert!(trailed
+            .insert_at_height(j as u64 + 1, 31, &key(j), &make_value(j), Ttl(100))
+            .unwrap()
+            .is_none());
+          j += 1;
+        }
+        assert!(j > 0);
+        assert_eq!(trailed.len(), j);
+        trailed.check().unwrap();
+      }
     }
   };
 }

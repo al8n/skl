@@ -578,6 +578,61 @@ macro_rules! unversioned_suite {
         map.check().unwrap();
       }
 
+      #[test]
+      fn expired_trailer_writes_and_removals() {
+        // `Ttl::now()` is `0`, so `Ttl(0)` is already expired (`0 < 0 == false`).
+        let map = Map::<str, u64, keyway::Ascend, Ttl>::new(4096).unwrap();
+
+        assert!(map
+          .insert_with_trailer("k", 1, Ttl(0))
+          .unwrap()
+          .is_none());
+        assert!(map.get("k").is_none());
+        let expired = map.all().get("k").unwrap();
+        assert_eq!(expired.value(), Some(1));
+        assert!(!expired.is_valid());
+
+        // Replacing an expired entry returns `Ok(None)`, not the expired entry.
+        assert!(map
+          .insert_with_trailer("k", 2, Ttl(0))
+          .unwrap()
+          .is_none());
+        assert_eq!(map.all().get("k").unwrap().value(), Some(2));
+        assert_eq!(map.all().get("k").unwrap().trailer(), Ttl(0));
+
+        // `get_or_insert_with_trailer` overwrites an expired entry instead of keeping it.
+        assert!(map
+          .get_or_insert_with_trailer("k", 3, Ttl(10))
+          .unwrap()
+          .is_none());
+        assert_eq!(map.get("k").unwrap().value(), 3);
+        assert_eq!(map.get("k").unwrap().trailer(), Ttl(10));
+
+        // Once live, `get_or_insert_with_trailer` keeps the live entry.
+        let kept = map
+          .get_or_insert_with_trailer("k", 4, Ttl(20))
+          .unwrap()
+          .unwrap();
+        assert_eq!(kept.value(), 3);
+        assert_eq!(kept.trailer(), Ttl(10));
+
+        // Replacing the live entry with an expired one returns the old live entry.
+        let prev = map
+          .insert_with_trailer("k", 5, Ttl(0))
+          .unwrap()
+          .unwrap();
+        assert_eq!(prev.value(), 3);
+        assert_eq!(prev.trailer(), Ttl(10));
+
+        // Removing an expired entry records the removal trailer and returns `Ok(None)`.
+        assert!(map.remove_with_trailer("k", Ttl(99)).unwrap().is_none());
+        let removed = map.all().get("k").unwrap();
+        assert!(removed.is_removed());
+        assert_eq!(removed.trailer(), Ttl(99));
+        assert!(removed.is_valid());
+        map.check().unwrap();
+      }
+
       #[cfg(feature = "std")]
       #[test]
       fn expires_trailer() {

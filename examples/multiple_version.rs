@@ -1,3 +1,7 @@
+#![deny(unsafe_code)]
+
+//! Concurrent MVCC `versioned::SkipMap` writes, snapshot reads, and tombstones.
+
 use skl::versioned::SkipMap;
 
 fn key(i: usize) -> String {
@@ -27,6 +31,8 @@ fn main() {
     }
   });
 
+  assert_eq!(map.len(), N);
+
   std::thread::scope(|s| {
     for t in 0..THREADS {
       let map = map.clone();
@@ -43,4 +49,18 @@ fn main() {
       });
     }
   });
+
+  // Snapshot at version 0 sees only keys inserted at version 0 (`0..N/2`).
+  assert_eq!(map.at(0).iter().count(), N / 2);
+  assert_eq!(map.at(1).iter().count(), N);
+
+  // Removing a key at version 2 hides it from readers at version >= 2 while preserving version 0.
+  let target = key(0);
+  map.remove(2, &target).unwrap();
+  assert!(map.at(2).get(&target).is_none());
+  assert_eq!(
+    map.at(0).get(&target).map(|e| e.value()),
+    Some(new_value(0).as_str())
+  );
+  assert!(map.all().get(&target).unwrap().is_removed());
 }

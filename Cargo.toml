@@ -29,14 +29,22 @@ harness = false
 [[example]]
 name = "heap"
 path = "examples/heap.rs"
+required-features = ["std"]
 
 [[example]]
 name = "generic"
 path = "examples/generic.rs"
+required-features = ["std"]
 
 [[example]]
 name = "multiple-version"
 path = "examples/multiple_version.rs"
+required-features = ["std"]
+
+[[example]]
+name = "options"
+path = "examples/options.rs"
+required-features = ["std"]
 
 [features]
 default = ["std"]

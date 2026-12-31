@@ -1,3 +1,7 @@
+#![deny(unsafe_code)]
+
+//! Concurrent byte-slice `SkipMap` writes, reads, and range scans.
+
 use skl::SkipMap;
 
 fn key(i: usize) -> Vec<u8> {
@@ -26,6 +30,8 @@ fn main() {
     }
   });
 
+  assert_eq!(map.len(), N);
+
   std::thread::scope(|s| {
     for t in 0..THREADS {
       let map = map.clone();
@@ -41,4 +47,13 @@ fn main() {
       });
     }
   });
+
+  let start = key(10);
+  let end = key(20);
+  let slice: Vec<_> = map
+    .range(start.as_slice()..end.as_slice())
+    .map(|entry| entry.key().to_vec())
+    .collect();
+  let expected: Vec<_> = (10..20).map(key).collect();
+  assert_eq!(slice, expected);
 }

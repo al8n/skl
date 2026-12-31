@@ -193,6 +193,13 @@ jobs:
         key: ${{ runner.os }}-coverage-dotcargo
     - name: Run test
       run: cargo test --all-features
+    - name: Run examples
+      run: |
+        set -euo pipefail
+        cargo build --examples --all-features
+        for example in heap generic multiple-version options; do
+          cargo run --example "$example" --all-features
+        done
     - name: Verify file-opening regressions against the base
       if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest' && github.base_ref == 'chore/rarena-main' && github.head_ref == 'fix/validate-arena-open'
       env:

@@ -1,4 +1,8 @@
-use skl::SkipMap;
+#![deny(unsafe_code)]
+
+//! Concurrent typed `SkipMap<str, str>` writes, in-place encoding, and reads.
+
+use skl::{Out, SkipMap};
 
 fn key(i: usize) -> String {
   format!("{i:05}")
@@ -26,6 +30,8 @@ fn main() {
     }
   });
 
+  assert_eq!(map.len(), N);
+
   std::thread::scope(|s| {
     for t in 0..THREADS {
       let map = map.clone();
@@ -41,4 +47,12 @@ fn main() {
       });
     }
   });
+
+  map
+    .insert_with("greeting", 12, |mut out: Out<'_>| {
+      out.put(b"hello ")?;
+      out.put(b"world")
+    })
+    .unwrap();
+  assert_eq!(map.get("greeting").map(|e| e.value()), Some("hello world"));
 }

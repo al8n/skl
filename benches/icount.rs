@@ -325,6 +325,11 @@ mod driver {
       expect_zero_alloc: true,
     },
     Case {
+      name: "probe_get_hit_extra",
+      kind: CaseKind::GetHit,
+      expect_zero_alloc: true,
+    },
+    Case {
       name: "get_miss",
       kind: CaseKind::GetMiss,
       expect_zero_alloc: true,

@@ -570,14 +570,32 @@ def evaluate_artifacts_dir(
         raise TableError(f"artifacts directory does not exist: `{artifacts_dir}`")
 
     discovered: dict[str, tuple[dict[str, str], dict[str, Any]]] = {}
+    incomplete_labels: list[str] = []
+    seen_labels: set[str] = set()
     for entry in sorted(os.listdir(artifacts_dir)):
         leg_dir = os.path.join(artifacts_dir, entry)
         if not os.path.isdir(leg_dir):
             continue
         machine = _read_machine_file(os.path.join(leg_dir, "machine.txt"))
+        label = machine["label"]
+        if label in seen_labels:
+            raise TableError(f"duplicate platform label `{label}` in `{artifacts_dir}`")
+        seen_labels.add(label)
+
         meta_path = os.path.join(leg_dir, "ab-meta.json")
+        criterion_dir = os.path.join(leg_dir, "criterion")
         if not os.path.isfile(meta_path):
+            if allow_partial:
+                incomplete_labels.append(label)
+                continue
             raise TableError(f"missing required `{meta_path}`")
+        if not os.path.isdir(criterion_dir):
+            if allow_partial:
+                incomplete_labels.append(label)
+                continue
+            raise TableError(
+                f"platform `{label}`: criterion directory does not exist: `{criterion_dir}`"
+            )
         try:
             with open(meta_path, encoding="utf-8") as handle:
                 meta = json.load(handle)
@@ -586,11 +604,7 @@ def evaluate_artifacts_dir(
         if not isinstance(meta, dict):
             raise TableError(f"`{meta_path}` must contain a JSON object")
 
-        label = machine["label"]
-        if label in discovered:
-            raise TableError(f"duplicate platform label `{label}` in `{artifacts_dir}`")
         host = f"{machine['cpu']} ({machine['arch']})"
-        criterion_dir = os.path.join(leg_dir, "criterion")
         try:
             timings, source, rounds, bl_label = load_criterion_timings(
                 criterion_dir, meta=meta
@@ -609,10 +623,13 @@ def evaluate_artifacts_dir(
         discovered[label] = (machine, evaluated)
 
     if not discovered:
-        raise TableError(f"no platform artifact directories found under `{artifacts_dir}`")
+        raise TableError(f"no completed platform artifact directories found under `{artifacts_dir}`")
 
     expected_list = list(expected or [])
     missing_labels = [lbl for lbl in expected_list if lbl not in discovered]
+    for lbl in incomplete_labels:
+        if lbl not in missing_labels:
+            missing_labels.append(lbl)
     if missing_labels and not allow_partial:
         raise TableError(f"missing expected platform artifact(s): {', '.join(missing_labels)}")
 
@@ -1227,6 +1244,91 @@ def selftest() -> int:
         expect(
             "--artifacts-dir succeeds with --allow-partial on missing platform",
             code == 0 and "**partial matrix**" in out,
+            out,
+        )
+
+        # 7b. Incomplete uploaded leg (machine.txt only, crashed before ab-meta.json/criterion/).
+        root_inc = tempfile.mkdtemp(prefix="memtable-table-inc-")
+        roots.append(root_inc)
+        good_leg = os.path.join(root_inc, "matrix-bench-ubuntu-x86_64")
+        os.makedirs(good_leg, exist_ok=True)
+        with open(os.path.join(good_leg, "machine.txt"), "w", encoding="utf-8") as handle:
+            handle.write(
+                f"label=ubuntu-x86_64\nos=Linux\narch=x86_64\ncpu=EPYC\n"
+                f"rustc=rustc 1.100.0\nhead={'e' * 12}\nbase={'f' * 12}\n"
+            )
+        with open(os.path.join(good_leg, "ab-meta.json"), "w", encoding="utf-8") as handle:
+            json.dump({"mode": "ab", "rounds": 1, "head_rev": "e" * 12}, handle)
+        write_est(os.path.join(good_leg, "criterion"), "scan/random16/2048/skl", "head_r1", 80.0)
+        write_est(
+            os.path.join(good_leg, "criterion"), "scan/random16/2048/artmap", "head_r1", 100.0
+        )
+
+        crashed_leg = os.path.join(root_inc, "matrix-bench-windows-x86_64")
+        os.makedirs(crashed_leg, exist_ok=True)
+        with open(os.path.join(crashed_leg, "machine.txt"), "w", encoding="utf-8") as handle:
+            handle.write(
+                f"label=windows-x86_64\nos=Windows\narch=x86_64\ncpu=EPYC\n"
+                f"rustc=rustc 1.100.0\nhead={'e' * 12}\nbase={'f' * 12}\n"
+            )
+
+        code, out = run_cli(["--artifacts-dir", root_inc])
+        expect(
+            "incomplete uploaded leg fails without --allow-partial",
+            code == 1 and "ab-meta.json" in out,
+            out,
+        )
+        inc_json = os.path.join(root_inc, "inc.json")
+        code, out = run_cli(
+            [
+                "--artifacts-dir",
+                root_inc,
+                "--allow-partial",
+                "--json-out",
+                inc_json,
+            ]
+        )
+        expect(
+            "incomplete uploaded leg treated as missing with --allow-partial",
+            code == 0
+            and "**partial matrix**" in out
+            and "`windows-x86_64`" in out
+            and "0.80x (`artmap`)" in out,
+            out,
+        )
+        if os.path.isfile(inc_json):
+            with open(inc_json, encoding="utf-8") as handle:
+                inc_payload = json.load(handle)
+            expect(
+                "incomplete uploaded leg recorded in JSON missing list",
+                inc_payload["missing"] == ["windows-x86_64"],
+                json.dumps(inc_payload["missing"]),
+            )
+
+        # Incomplete leg with valid ab-meta.json but missing criterion/ directory.
+        with open(os.path.join(crashed_leg, "ab-meta.json"), "w", encoding="utf-8") as handle:
+            json.dump({"mode": "ab", "rounds": 1, "head_rev": "e" * 12}, handle)
+        code, out = run_cli(["--artifacts-dir", root_inc])
+        expect(
+            "leg missing criterion/ fails without --allow-partial",
+            code == 1 and "criterion directory does not exist" in out,
+            out,
+        )
+        code, out = run_cli(["--artifacts-dir", root_inc, "--allow-partial"])
+        expect(
+            "leg missing criterion/ treated as missing with --allow-partial",
+            code == 0 and "**partial matrix**" in out and "`windows-x86_64`" in out,
+            out,
+        )
+
+        # Even with --allow-partial, corrupt ab-meta.json must still fail closed.
+        with open(os.path.join(crashed_leg, "ab-meta.json"), "w", encoding="utf-8") as handle:
+            handle.write("{")
+        os.makedirs(os.path.join(crashed_leg, "criterion"), exist_ok=True)
+        code, out = run_cli(["--artifacts-dir", root_inc, "--allow-partial"])
+        expect(
+            "corrupt ab-meta.json still fails closed under --allow-partial",
+            code == 1 and "cannot read" in out,
             out,
         )
 

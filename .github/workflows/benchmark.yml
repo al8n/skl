@@ -473,7 +473,8 @@ jobs:
             echo "::error::ci/bench/memtable_table.py produced empty output"
             exit 1
           fi
-          if [ -z "$AB_FILTER" ] && [ -z "$SKL_BENCH_MAPS" ] && ! grep -q '^|' "$memtable_md"; then
+          memtable_ran="$(python3 -B -c 'import json, sys; m = json.load(open(sys.argv[1], encoding="utf-8")); ran = "memtable" in (m.get("common") or []) or (m.get("mode") == "head-only" and "memtable" in (m.get("only_head") or [])); print("true" if ran else "false")' "$RUNNER_TEMP/ab/ab-meta.json")"
+          if [ "$memtable_ran" = "true" ] && [ -z "$AB_FILTER" ] && [ -z "$SKL_BENCH_MAPS" ] && ! grep -q '^|' "$memtable_md"; then
             echo "::error::ci/bench/memtable_table.py produced no Markdown table"
             exit 1
           fi
@@ -744,7 +745,8 @@ jobs:
             echo "::error::ci/bench/memtable_table.py produced empty output"
             exit 1
           fi
-          if [ -z "$FILTER_INPUT" ] && [ -z "$MAPS_INPUT" ] && ! grep -q '^|' memtable-matrix-table.md; then
+          memtable_ran="$(python3 -B -c 'import glob, json, os, sys; metas = [json.load(open(p, encoding="utf-8")) for p in glob.glob(sys.argv[1]) if os.path.isdir(os.path.join(os.path.dirname(p), "criterion"))]; ran = any("memtable" in (m.get("common") or []) or (m.get("mode") == "head-only" and "memtable" in (m.get("only_head") or [])) for m in metas); print("true" if ran else "false")' 'matrix-artifacts/*/ab-meta.json')"
+          if [ "$memtable_ran" = "true" ] && [ -z "$FILTER_INPUT" ] && [ -z "$MAPS_INPUT" ] && ! grep -q '^|' memtable-matrix-table.md; then
             echo "::error::ci/bench/memtable_table.py produced no Markdown table"
             exit 1
           fi

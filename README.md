@@ -17,58 +17,67 @@
 <img alt="wakatime" src="https://wakatime.com/badge/user/9203ce16-5227-4320-acdb-c8b6135e4730/project/9e07939d-5f12-4f23-bc46-5e1430137b9f.svg?style=for-the-badge&color=e5928d" height="22">
 <img alt="license" src="https://img.shields.io/badge/License-Apache%202.0/MIT-blue.svg?style=for-the-badge&fontColor=white&logoColor=f5c076&logo=data:image/svg+xml;base64,PCFET0NUWVBFIHN2ZyBQVUJMSUMgIi0vL1czQy8vRFREIFNWRyAxLjEvL0VOIiAiaHR0cDovL3d3dy53My5vcmcvR3JhcGhpY3MvU1ZHLzEuMS9EVEQvc3ZnMTEuZHRkIj4KDTwhLS0gVXBsb2FkZWQgdG86IFNWRyBSZXBvLCB3d3cuc3ZncmVwby5jb20sIFRyYW5zZm9ybWVkIGJ5OiBTVkcgUmVwbyBNaXhlciBUb29scyAtLT4KPHN2ZyBmaWxsPSIjZmZmZmZmIiBoZWlnaHQ9IjgwMHB4IiB3aWR0aD0iODAwcHgiIHZlcnNpb249IjEuMSIgaWQ9IkNhcGFfMSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIiB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayIgdmlld0JveD0iMCAwIDI3Ni43MTUgMjc2LjcxNSIgeG1sOnNwYWNlPSJwcmVzZXJ2ZSIgc3Ryb2tlPSIjZmZmZmZmIj4KDTxnIGlkPSJTVkdSZXBvX2JnQ2FycmllciIgc3Ryb2tlLXdpZHRoPSIwIi8+Cg08ZyBpZD0iU1ZHUmVwb190cmFjZXJDYXJyaWVyIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KDTxnIGlkPSJTVkdSZXBvX2ljb25DYXJyaWVyIj4gPGc+IDxwYXRoIGQ9Ik0xMzguMzU3LDBDNjIuMDY2LDAsMCw2Mi4wNjYsMCwxMzguMzU3czYyLjA2NiwxMzguMzU3LDEzOC4zNTcsMTM4LjM1N3MxMzguMzU3LTYyLjA2NiwxMzguMzU3LTEzOC4zNTcgUzIxNC42NDgsMCwxMzguMzU3LDB6IE0xMzguMzU3LDI1OC43MTVDNzEuOTkyLDI1OC43MTUsMTgsMjA0LjcyMywxOCwxMzguMzU3UzcxLjk5MiwxOCwxMzguMzU3LDE4IHMxMjAuMzU3LDUzLjk5MiwxMjAuMzU3LDEyMC4zNTdTMjA0LjcyMywyNTguNzE1LDEzOC4zNTcsMjU4LjcxNXoiLz4gPHBhdGggZD0iTTE5NC43OTgsMTYwLjkwM2MtNC4xODgtMi42NzctOS43NTMtMS40NTQtMTIuNDMyLDIuNzMyYy04LjY5NCwxMy41OTMtMjMuNTAzLDIxLjcwOC0zOS42MTQsMjEuNzA4IGMtMjUuOTA4LDAtNDYuOTg1LTIxLjA3OC00Ni45ODUtNDYuOTg2czIxLjA3Ny00Ni45ODYsNDYuOTg1LTQ2Ljk4NmMxNS42MzMsMCwzMC4yLDcuNzQ3LDM4Ljk2OCwyMC43MjMgYzIuNzgyLDQuMTE3LDguMzc1LDUuMjAxLDEyLjQ5NiwyLjQxOGM0LjExOC0yLjc4Miw1LjIwMS04LjM3NywyLjQxOC0xMi40OTZjLTEyLjExOC0xNy45MzctMzIuMjYyLTI4LjY0NS01My44ODItMjguNjQ1IGMtMzUuODMzLDAtNjQuOTg1LDI5LjE1Mi02NC45ODUsNjQuOTg2czI5LjE1Miw2NC45ODYsNjQuOTg1LDY0Ljk4NmMyMi4yODEsMCw0Mi43NTktMTEuMjE4LDU0Ljc3OC0zMC4wMDkgQzIwMC4yMDgsMTY5LjE0NywxOTguOTg1LDE2My41ODIsMTk0Ljc5OCwxNjAuOTAzeiIvPiA8L2c+IDwvZz4KDTwvc3ZnPg==" height="22">
 
-1. A lock-free thread-safe concurrent `SkipMap` implementation based on ARENA skiplist which helps develop MVCC memtable for LSM-Tree.
-2. A lock-free thread-safe concurrent memory map based on-disk `SkipMap`.
+A lock-free, arena-backed concurrent skip map (`SkipMap` and MVCC `versioned::SkipMap`) for building LSM-Tree memtables and ordered in-memory indexes.
 
 </div>
 
+## Quick Start
+
+```rust
+use skl::SkipMap;
+
+fn main() -> Result<(), skl::Error> {
+  // 64 MiB for everything: the keys, the values, and about 36 bytes for each entry.
+  let map = SkipMap::<str, u64>::new(64 << 20)?;
+
+  std::thread::scope(|s| {
+    s.spawn(|| map.insert("ada", 36).unwrap());
+    s.spawn(|| map.insert("grace", 85).unwrap());
+  });
+
+  assert_eq!(map.get("ada").map(|entry| entry.value()), Some(36));
+  for entry in map.range("b"..) {
+    println!("{}: {}", entry.key(), entry.value());
+  }
+  Ok(())
+}
+```
+
 ## Installation
 
-- Only use heap backend (suppport `no_std`)
-  
-    ```toml
-    [dependencies]
-    skl = "0.22"
-    ```
+- Standard library (default):
 
-- Enable memory map backend
+  ```toml
+  [dependencies]
+  skl = "0.23"
+  ```
 
-    ```toml
-    [dependencies]
-    skl = { version = "0.22", features = ["memmap"] }
-    ```
+- `no_std` with `alloc`:
+
+  ```toml
+  [dependencies]
+  skl = { version = "0.23", default-features = false, features = ["alloc"] }
+  ```
 
 ## Features
 
-- **MVCC and 3D access**: Builtin MVCC (multiple versioning concurrency control) and key-value-version access support.
-- **Customable Statefull Comparator**: Not limited by `Borrow` and the stateless comparator like `HashMap` or `BTreeMap`, `SkipMap` supports statefull custom comparators.
-- **Multiple Maps**: Users can create multiple `SkipMap`s on the same ARENA.
-- **Lock-free and Concurrent-Safe:** `SkipMap` provide lock-free operations, ensuring efficient concurrent access without the need for explicit locking mechanisms.
-- **Extensible for Key-Value Database Developers:** Designed as a low-level crate, `SkipMap` offer a flexible foundation for key-value database developers. You can easily build your own memtable or durable storage using these structures.
-- **Memory Efficiency:** These data structures are optimized for minimal memory overhead. They operate around references, avoiding unnecessary allocations and deep copies, which can be crucial for efficient memory usage.
-  - **Segment tracker:** Builtin segment recollection support, a lock-free freelist helps reuse free segments.
-  - **MVCC key reuse:** With `CompressionPolicy::Fast`, identical keys across multiple MVCC versions share a single stored key slice without hot-path scanning.
-  - **Discard tracker:** Builtin discard tracker, which will track discarded bytes to help end-users decide when to compact or rewrite.
-- **Efficient Iteration:** Enjoy fast forward and backward iteration through the elements in your `SkipMap`. Additionally, bounded iterators are supported, allowing you to traverse only a specified range of elements efficiently.
-- **Snapshot Support:** Create snapshots of your `SkipMap`, offering a read-only view of the contents at a specific moment in time. Snapshots provide a consistent view of the data, enabling implementations of transactional semantics and other use cases where data consistency is crucial.
-- **Memory Management Options:**
-  - **Heap Allocation:** Memory allocation is handled by Rust's allocator, ensuring all data resides in RAM.
-  - **Mmap:** Data can be mapped to a disk file by the operating system, making it suitable for durable storage.
-  - **Mmap Anonymous:** Mapped to anonymous memory (virtual memory) by the OS, ideal for large in-memory memtables, optimizing memory utilization.
+- **Unified single-list core:** Concurrent lock-free `SkipMap<K, V, C, T>` and MVCC `versioned::SkipMap<K, V, C, T>`, plus single-threaded counterparts under `unsync`, all built on one byte-level arena skip list.
+- **Offset-value-coded links:** Each link carries a 32-bit comparison code alongside its node offset so searches avoid touching unrelated keys, while bottom-level back-links keep reverse scans fast.
+- **Typed keys and values:** Powered by `keyway::Stored`, supporting raw `[u8]`, `str`, numeric primitives, and custom encoded types with zero-copy in-place value writing via `insert_with` and `get_or_insert_with`.
+- **Byte-ordered and custom comparators:** `Ascend` and `Descend` compare encoded bytes and reject unordered key encodings (`Stored::ORDERED == false`) at compile time. Use `By(Natural)` or `By(comparator)` for custom decoded orderings, `With(order, equivalence)` for coarser reader equivalence, and `get_by` / `range_by` / `lower_bound_by` / `upper_bound_by` for queries of another type.
+- **MVCC snapshots and views:** `versioned::SkipMap` tracks `u64` versions per entry and provides lightweight `at(version)`, `all()`, and `valid_at(now)` views with double-ended `iter()` and `range(...)` iterators.
+- **Value trailers and expiration:** Attach a fixed-size `Trailer` (such as `Expires` under `std`) in front of each value and removal, evaluated once per lookup or walk rather than at every search step.
+- **Explicit fixed-capacity arenas:** Capacities are specified in bytes via `SkipMap::new(capacity)` / `with_comparator(capacity, cmp)`, or configured with alignment, reserved bytes, free-list policy (`Freelist`), metadata locking, and magic version through `Options` and `Builder`. Maps never grow (returning `Error::Full { needs, left }` unchanged) and leave untouched pages unzeroed by default (`with_zeroed(false)`).
+- **`no_std` support:** Works without the standard library when the `alloc` feature is enabled.
 
 ## Examples
 
-Please see [examples](https://github.com/al8n/skl/tree/main/examples) folder for more details.
+See the [examples](https://github.com/al8n/skl/tree/main/examples) directory:
 
-## Q & A
-
-- Does the on-disk version `SkipMap` ensure crash safety or power failure resilience?
-  
-  No, If you really need a crash safe, power failure resilience, concurrent-safe and durable ordered write-ahead log implementation,
-  see [`orderwal`](https://github.com/al8n/orderwal) project.
-  
-  On-disk version `SkipMap` does not ensure crash safety or power failure resilience. Hence, it is not recommended to directly
-  use the `SkipMap` as a durable database. It is recommended to use the on-disk version `SkipMap` as a final frozen file for quick lookup.
+- `heap`: concurrent byte-slice `SkipMap` writes, reads, and range iteration.
+- `generic`: concurrent typed `SkipMap<str, str>` writes, `insert_with`, and lookups.
+- `multiple-version`: concurrent MVCC `versioned::SkipMap` with `at(version)` snapshots, tombstones, and `all()`.
+- `options`: `Options`, `Builder`, custom `By` comparators, `With` reader equivalence, and `Expires` value trailers.
 
 ## Related projects
 
@@ -77,31 +86,38 @@ Please see [examples](https://github.com/al8n/skl/tree/main/examples) folder for
 
 ## Tests
 
-- `test`:
+- Unit and doc tests:
 
-    ```sh
-    cargo test --all-features
-    ```
+  ```sh
+  cargo test --all-features
+  ```
 
-- `miri` (Stack Borrows)
+- Examples:
 
-    ```sh
-    MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check" \
-    RUSTFLAGS = "--cfg all_skl_tests" \
-    cargo miri test --all-features
-    ```
+  ```sh
+  cargo run --example heap --all-features
+  cargo run --example generic --all-features
+  cargo run --example multiple-version --all-features
+  cargo run --example options --all-features
+  ```
 
-- `miri` (Tree Borrows)
+- Miri (Stacked Borrows):
 
-    ```sh
-    MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
-    RUSTFLAGS = "--cfg all_skl_tests" \
-    cargo miri test --all-features
-    ```
+  ```sh
+  MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check" \
+  cargo miri test --lib --features memmap
+  ```
+
+- Miri (Tree Borrows):
+
+  ```sh
+  MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
+  cargo miri test --lib --features memmap
+  ```
 
 ## Support Platforms
 
-See `cross` section in [GitHub CI file](https://github.com/al8n/skl/blob/main/.github/workflows/ci.yml#L69).
+See the `cross` job in [GitHub CI file](https://github.com/al8n/skl/blob/main/.github/workflows/ci.yml).
 
 ## Pedigree
 

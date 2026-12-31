@@ -22,16 +22,6 @@ case "$model" in
 esac
 export MIRIFLAGS
 
-# Under Miri, a group of tests is compiled only if its cfg is set. One binary gets all of them.
-RUSTFLAGS=""
-for list in generic dynamic; do
-  for group in unsync_map unsync_versioned sync_map sync_versioned \
-    sync_{map,multiple_version}_concurrent{,_with_optimistic_freelist,_with_pessimistic_freelist}; do
-    RUSTFLAGS+=" --cfg test_${list}_${group}"
-  done
-done
-export RUSTFLAGS
-
 rustup toolchain install nightly --component miri,rust-src
 rustup override set nightly
 cargo miri setup --target "$target"

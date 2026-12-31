@@ -38,21 +38,6 @@ path = "examples/generic.rs"
 name = "multiple-version"
 path = "examples/multiple_version.rs"
 
-[[example]]
-name = "mmap"
-path = "examples/mmap.rs"
-required-features = ["memmap"]
-
-[[example]]
-name = "mmap-anon"
-path = "examples/mmap_anon.rs"
-required-features = ["memmap"]
-
-[[example]]
-name = "multiple_maps"
-path = "examples/multiple_maps.rs"
-required-features = ["memmap"]
-
 [features]
 default = ["std"]
 alloc = ["rarena-allocator/alloc", "keyway/alloc"]

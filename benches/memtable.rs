@@ -21,17 +21,7 @@ use std::{
 use common::{splitmix64, SplitMix64};
 use criterion::{measurement::WallTime, BenchmarkGroup, Criterion, Throughput};
 use crossbeam_skiplist::SkipMap as CrossbeamMap;
-use skl::{
-  dynamic::{
-    unique::{sync::SkipMap as DynamicMap, Map as _},
-    Builder as DynamicBuilder,
-  },
-  generic::{
-    multiple_version::{sync::SkipMap as VersionedMap, Map as _},
-    unique::{sync::SkipMap as GenericMap, Map as _},
-    Ascend, Builder as GenericBuilder,
-  },
-};
+use skl::{versioned::SkipMap as VersionedMap, SkipMap};
 
 const VALUE_LEN: usize = 16;
 /// Range scans in one measurement, and the entries that each of them returns.
@@ -239,94 +229,13 @@ fn arena_size(entries: usize) -> u32 {
   (entries * 128 + (1 << 20)).try_into().unwrap()
 }
 
-struct Skl(GenericMap<[u8], [u8]>);
+struct Skl(SkipMap);
 
 impl Table for Skl {
   const NAME: &'static str = "skl";
 
   fn new(entries: usize) -> Self {
-    Self(
-      GenericBuilder::<Ascend>::new()
-        .with_capacity(arena_size(entries))
-        .alloc()
-        .unwrap(),
-    )
-  }
-
-  fn insert(&self, key: &[u8], value: &[u8]) {
-    self.0.insert(key, value).unwrap();
-  }
-
-  fn get(&self, key: &[u8]) -> Option<u64> {
-    let ent = self.0.get(key)?;
-    Some(digest(ent.raw_key(), ent.raw_value()))
-  }
-
-  fn scan(&self) -> u64 {
-    digest_all!(self.0.iter(), raw_key, raw_value)
-  }
-
-  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
-    digest_all!(self.0.range(from..to), raw_key, raw_value)
-  }
-
-  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
-    digest_back!(self.0.range(from..to), raw_key, raw_value)
-  }
-}
-
-/// The same map. A thread inserts through a handle, which has memory of its own and remembers
-/// where the last entry went.
-struct SklWriter(Skl);
-
-impl Table for SklWriter {
-  const NAME: &'static str = "skl_writer";
-  const ONLY_WRITES: bool = true;
-
-  fn new(entries: usize) -> Self {
-    Self(Skl::new(entries))
-  }
-
-  fn insert(&self, key: &[u8], value: &[u8]) {
-    self.0.insert(key, value);
-  }
-
-  fn insert_all(&self, keys: &Keys, part: Range<usize>) {
-    let mut writer = self.0 .0.writer().unwrap();
-    for key in keys.part(part) {
-      writer.insert(key, value_of(key).as_slice()).unwrap();
-    }
-  }
-
-  fn get(&self, key: &[u8]) -> Option<u64> {
-    self.0.get(key)
-  }
-
-  fn scan(&self) -> u64 {
-    self.0.scan()
-  }
-
-  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
-    self.0.range(from, to)
-  }
-
-  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
-    self.0.range_back(from, to)
-  }
-}
-
-struct SklDynamic(DynamicMap);
-
-impl Table for SklDynamic {
-  const NAME: &'static str = "skl_dynamic";
-
-  fn new(entries: usize) -> Self {
-    Self(
-      DynamicBuilder::new()
-        .with_capacity(arena_size(entries))
-        .alloc()
-        .unwrap(),
-    )
+    Self(SkipMap::new(arena_size(entries)).unwrap())
   }
 
   fn insert(&self, key: &[u8], value: &[u8]) {
@@ -352,18 +261,13 @@ impl Table for SklDynamic {
 }
 
 /// Written at one version and read at a later one, as from a snapshot.
-struct SklVersions(VersionedMap<[u8], [u8]>);
+struct SklVersions(VersionedMap);
 
 impl Table for SklVersions {
   const NAME: &'static str = "skl_mvcc";
 
   fn new(entries: usize) -> Self {
-    Self(
-      GenericBuilder::<Ascend>::new()
-        .with_capacity(arena_size(entries))
-        .alloc()
-        .unwrap(),
-    )
+    Self(VersionedMap::new(arena_size(entries)).unwrap())
   }
 
   fn insert(&self, key: &[u8], value: &[u8]) {
@@ -371,20 +275,20 @@ impl Table for SklVersions {
   }
 
   fn get(&self, key: &[u8]) -> Option<u64> {
-    let ent = self.0.get(2, key)?;
-    Some(digest(ent.raw_key(), ent.raw_value()))
+    let ent = self.0.at(2).get(key)?;
+    Some(digest(ent.key(), ent.value()))
   }
 
   fn scan(&self) -> u64 {
-    digest_all!(self.0.iter(2), raw_key, raw_value)
+    digest_all!(self.0.at(2).iter(), key, value)
   }
 
   fn range(&self, from: &[u8], to: &[u8]) -> u64 {
-    digest_all!(self.0.range(2, from..to), raw_key, raw_value)
+    digest_all!(self.0.at(2).range(from..to), key, value)
   }
 
   fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
-    digest_back!(self.0.range(2, from..to), raw_key, raw_value)
+    digest_back!(self.0.at(2).range(from..to), key, value)
   }
 }
 
@@ -835,7 +739,7 @@ type SklListVersions = list::SklList<true>;
 /// Calls a method of `Bench` for every map that can hold the keys.
 macro_rules! every_table {
   ($bench:ident.$method:ident) => {
-    every_table!($bench.$method: Skl, SklWriter, SklDynamic, SklVersions);
+    every_table!($bench.$method: Skl, SklVersions);
     every_table!($bench.$method: SklList, SklListWriter, SklListVersions);
     every_table!($bench.$method: CrossbeamArray, CrossbeamBoxed, ArenaSkiplist);
   };

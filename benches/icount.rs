@@ -21,20 +21,12 @@ mod driver {
     sync::atomic::{AtomicBool, Ordering},
   };
 
-  use skl::{
-    __list::Bytes,
-    generic::{
-      multiple_version::sync::SkipMap as MvccSkipMap, unique::sync::SkipMap as GenericSkipMap,
-    },
-    options::CompressionPolicy,
-  };
+  use skl::{__list::Bytes, versioned::SkipMap as VersionedSkipMap, SkipMap};
 
   use super::common::{
-    build_generic_unique_fixture, build_mvcc_fixture, build_prefix_keys, run_skl_dynamic_insert,
-    run_skl_freelist_overwrite_churn, run_skl_generic_get_hit, run_skl_generic_get_miss,
-    run_skl_generic_insert, run_skl_generic_prefix_insert, run_skl_generic_range_scan,
-    run_skl_generic_writer_insert, run_skl_mvcc_get_hit, run_skl_mvcc_insert, splitmix64,
-    SplitMix64, WorkloadData,
+    build_mvcc_fixture, build_skl_fixture, run_skl_get_hit, run_skl_get_miss, run_skl_insert,
+    run_skl_mvcc_get_hit, run_skl_mvcc_insert, run_skl_range_scan, splitmix64, SplitMix64,
+    WorkloadData,
   };
 
   const INSERT_N: usize = 512;
@@ -178,16 +170,11 @@ mod driver {
   enum CaseKind {
     SeqInsert,
     RandInsert,
-    RandInsertFastCompress,
     MvccInsert,
-    DynamicRandInsert,
     GetHit,
     GetMiss,
     RangeScan,
     MvccGetHit,
-    WriterSeqInsert,
-    WriterRandInsert,
-    FreelistOverwriteChurn,
     List {
       shape: ListShape,
       versions: bool,
@@ -259,18 +246,8 @@ mod driver {
       expect_zero_alloc: false,
     },
     Case {
-      name: "rand_insert_fast_compress",
-      kind: CaseKind::RandInsertFastCompress,
-      expect_zero_alloc: false,
-    },
-    Case {
       name: "mvcc_insert",
       kind: CaseKind::MvccInsert,
-      expect_zero_alloc: false,
-    },
-    Case {
-      name: "dynamic_rand_insert",
-      kind: CaseKind::DynamicRandInsert,
       expect_zero_alloc: false,
     },
     Case {
@@ -292,21 +269,6 @@ mod driver {
       name: "mvcc_get_hit",
       kind: CaseKind::MvccGetHit,
       expect_zero_alloc: true,
-    },
-    Case {
-      name: "writer_seq_insert",
-      kind: CaseKind::WriterSeqInsert,
-      expect_zero_alloc: false,
-    },
-    Case {
-      name: "writer_rand_insert",
-      kind: CaseKind::WriterRandInsert,
-      expect_zero_alloc: false,
-    },
-    Case {
-      name: "freelist_overwrite_churn",
-      kind: CaseKind::FreelistOverwriteChurn,
-      expect_zero_alloc: false,
     },
     list_case!(
       "list_random16_plain_insert_random",
@@ -663,18 +625,14 @@ mod driver {
   /// maps before the counted loop.
   enum Fixture {
     Insert(WorkloadData),
-    PrefixInsert {
-      data: WorkloadData,
-      prefix_keys: Vec<Vec<u8>>,
-    },
     MvccInsert(WorkloadData),
-    GenericRead {
+    Read {
       data: WorkloadData,
-      map: GenericSkipMap<[u8], [u8]>,
+      map: SkipMap,
     },
     MvccRead {
       data: WorkloadData,
-      map: MvccSkipMap<[u8], [u8]>,
+      map: VersionedSkipMap,
     },
     ListInsert(ListData),
     ListRead {
@@ -692,23 +650,14 @@ mod driver {
   impl Fixture {
     fn build(kind: CaseKind) -> Self {
       match kind {
-        CaseKind::SeqInsert
-        | CaseKind::RandInsert
-        | CaseKind::DynamicRandInsert
-        | CaseKind::WriterSeqInsert
-        | CaseKind::WriterRandInsert
-        | CaseKind::FreelistOverwriteChurn => {
+        CaseKind::SeqInsert | CaseKind::RandInsert => {
           Self::Insert(WorkloadData::generate(INSERT_N, 1, 1, 1))
         }
-        CaseKind::RandInsertFastCompress => Self::PrefixInsert {
-          data: WorkloadData::generate(INSERT_N, 1, 1, 1),
-          prefix_keys: build_prefix_keys(INSERT_N),
-        },
         CaseKind::MvccInsert => Self::MvccInsert(WorkloadData::generate(INSERT_N / 2, 1, 1, 1)),
         CaseKind::GetHit | CaseKind::GetMiss | CaseKind::RangeScan => {
           let data = WorkloadData::generate(READ_MAP_N, READ_QUERY_N, RANGE_WINDOWS_N, RANGE_WIDTH);
-          let map = build_generic_unique_fixture(&data);
-          Self::GenericRead { data, map }
+          let map = build_skl_fixture(&data);
+          Self::Read { data, map }
         }
         CaseKind::MvccGetHit => {
           let data = WorkloadData::generate(READ_MAP_N, READ_QUERY_N, RANGE_WINDOWS_N, RANGE_WIDTH);
@@ -756,57 +705,28 @@ mod driver {
   #[inline(never)]
   fn run_once(kind: CaseKind, fixture: &Fixture) -> u64 {
     match (kind, fixture) {
-      (CaseKind::SeqInsert, Fixture::Insert(data)) => run_skl_generic_insert(
-        black_box(&data.seq_keys),
-        black_box(&data.values),
-        CompressionPolicy::None,
-      ),
-      (CaseKind::RandInsert, Fixture::Insert(data)) => run_skl_generic_insert(
-        black_box(&data.rand_keys),
-        black_box(&data.values),
-        CompressionPolicy::None,
-      ),
-      (CaseKind::RandInsertFastCompress, Fixture::PrefixInsert { data, prefix_keys }) => {
-        run_skl_generic_prefix_insert(
-          black_box(prefix_keys),
-          black_box(&data.values),
-          CompressionPolicy::Fast,
-        )
+      (CaseKind::SeqInsert, Fixture::Insert(data)) => {
+        run_skl_insert(black_box(&data.seq_keys), black_box(&data.values))
+      }
+      (CaseKind::RandInsert, Fixture::Insert(data)) => {
+        run_skl_insert(black_box(&data.rand_keys), black_box(&data.values))
       }
       (CaseKind::MvccInsert, Fixture::MvccInsert(data)) => {
-        run_skl_mvcc_insert(black_box(&data.rand_keys), 2, CompressionPolicy::Fast)
+        run_skl_mvcc_insert(black_box(&data.rand_keys), 2)
       }
-      (CaseKind::DynamicRandInsert, Fixture::Insert(data)) => run_skl_dynamic_insert(
-        black_box(&data.rand_keys),
-        black_box(&data.values),
-        CompressionPolicy::None,
-      ),
-      (CaseKind::GetHit, Fixture::GenericRead { data, map }) => {
-        run_skl_generic_get_hit(black_box(map), black_box(data))
+      (CaseKind::GetHit, Fixture::Read { data, map }) => {
+        run_skl_get_hit(black_box(map), black_box(data))
       }
-      (CaseKind::GetMiss, Fixture::GenericRead { data, map }) => {
-        let misses = run_skl_generic_get_miss(black_box(map), black_box(data));
+      (CaseKind::GetMiss, Fixture::Read { data, map }) => {
+        let misses = run_skl_get_miss(black_box(map), black_box(data));
         assert_eq!(misses as usize, READ_QUERY_N);
         misses
       }
-      (CaseKind::RangeScan, Fixture::GenericRead { data, map }) => {
-        run_skl_generic_range_scan(black_box(map), black_box(data))
+      (CaseKind::RangeScan, Fixture::Read { data, map }) => {
+        run_skl_range_scan(black_box(map), black_box(data))
       }
       (CaseKind::MvccGetHit, Fixture::MvccRead { data, map }) => {
         run_skl_mvcc_get_hit(black_box(map), black_box(data))
-      }
-      (CaseKind::WriterSeqInsert, Fixture::Insert(data)) => run_skl_generic_writer_insert(
-        black_box(&data.seq_keys),
-        black_box(&data.values),
-        CompressionPolicy::None,
-      ),
-      (CaseKind::WriterRandInsert, Fixture::Insert(data)) => run_skl_generic_writer_insert(
-        black_box(&data.rand_keys),
-        black_box(&data.values),
-        CompressionPolicy::None,
-      ),
-      (CaseKind::FreelistOverwriteChurn, Fixture::Insert(data)) => {
-        run_skl_freelist_overwrite_churn(black_box(&data.rand_keys), black_box(&data.values))
       }
       (CaseKind::List { versions, work, .. }, Fixture::ListInsert(data)) => {
         if versions {
@@ -858,20 +778,6 @@ mod driver {
       if first == 0 || first != second {
         eprintln!(
           "icount check failed for `{}`: checksums ({first:#x}, {second:#x}) must be deterministic and non-zero",
-          case.name
-        );
-        process::exit(1);
-      }
-      // A writer must leave the same map behind as the plain inserts.
-      let plain = match case.kind {
-        CaseKind::WriterSeqInsert => CaseKind::SeqInsert,
-        CaseKind::WriterRandInsert => CaseKind::RandInsert,
-        _ => continue,
-      };
-      let expected = run_once(plain, &fixture);
-      if first != expected {
-        eprintln!(
-          "icount check failed for `{}`: checksum {first:#x}, but plain inserts give {expected:#x}",
           case.name
         );
         process::exit(1);

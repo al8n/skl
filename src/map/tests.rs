@@ -225,3 +225,60 @@ impl Trailer for Ttl {
     Self(u64::from_le_bytes(bytes.try_into().unwrap()))
   }
 }
+
+/// Key codec that rejects keys starting with `b'!'` in `encode` and keys starting with `b'?'` in
+/// `decode`, for testing invalid-key handling.
+pub(super) struct RejectingKey;
+
+impl Stored for RejectingKey {
+  type View<'a> = &'a [u8];
+  const ORDERED: bool = true;
+
+  fn size(view: &&[u8]) -> usize {
+    view.len()
+  }
+
+  fn encode(view: &&[u8], mut out: Out<'_>) -> Result<(), Invalid> {
+    if view.first() == Some(&b'!') {
+      return Err(Invalid::new("unencodable key"));
+    }
+    out.put(view)
+  }
+
+  fn decode(bytes: &[u8]) -> Result<&[u8], Invalid> {
+    if bytes.first() == Some(&b'?') {
+      return Err(Invalid::new("undecodable key"));
+    }
+    Ok(bytes)
+  }
+}
+
+/// Non-`as_bytes` value codec that rejects `u64::MAX` in `encode` and `u64::MAX - 1` in `decode`.
+pub(super) struct RejectingVal;
+
+impl Stored for RejectingVal {
+  type View<'a> = u64;
+  const ORDERED: bool = false;
+
+  fn size(_: &u64) -> usize {
+    8
+  }
+
+  fn encode(v: &u64, mut out: Out<'_>) -> Result<(), Invalid> {
+    if *v == u64::MAX {
+      return Err(Invalid::new("unencodable value"));
+    }
+    out.put(&v.to_le_bytes())
+  }
+
+  fn decode(bytes: &[u8]) -> Result<u64, Invalid> {
+    let raw: [u8; 8] = bytes
+      .try_into()
+      .map_err(|_| Invalid::new("expected 8 bytes"))?;
+    let v = u64::from_le_bytes(raw);
+    if v == u64::MAX - 1 {
+      return Err(Invalid::new("undecodable value"));
+    }
+    Ok(v)
+  }
+}

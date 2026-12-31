@@ -9,7 +9,7 @@ use crate::error::Error;
 #[cfg(feature = "std")]
 use crate::versioned;
 
-use super::{key, make_value, new_value, Ttl, ARENA_SIZE};
+use super::{key, make_value, new_value, RejectingKey, RejectingVal, Ttl, ARENA_SIZE};
 
 macro_rules! versioned_suite {
   ($mod_name:ident, $map:path) => {
@@ -441,6 +441,80 @@ macro_rules! versioned_suite {
         assert!(j > 0);
         assert_eq!(trailed.len(), j);
         trailed.check().unwrap();
+      }
+
+      #[test]
+      fn heap_backed_range_bounds_mvcc() {
+        let map = Map::<[u8], u64>::new(16 * 1024).unwrap();
+        let k64 = std::vec![b'a'; 64];
+        let k65 = std::vec![b'b'; 65];
+        let k90 = std::vec![b'c'; 90];
+        let k100 = std::vec![b'd'; 100];
+
+        map.insert(1, k64.as_slice(), 1).unwrap();
+        map.insert(1, k65.as_slice(), 2).unwrap();
+        map.insert(2, k65.as_slice(), 20).unwrap();
+        map.insert(1, k90.as_slice(), 3).unwrap();
+        map.insert(1, k100.as_slice(), 4).unwrap();
+
+        let fwd: Vec<u64> = map
+          .at(2)
+          .range(k65.as_slice()..=k100.as_slice())
+          .map(|e| e.value())
+          .collect();
+        let bwd: Vec<u64> = map
+          .at(2)
+          .range(k65.as_slice()..=k100.as_slice())
+          .rev()
+          .map(|e| e.value())
+          .collect();
+        assert_eq!(fwd, [20, 3, 4]);
+        assert_eq!(bwd, [4, 3, 20]);
+        map.check().unwrap();
+      }
+
+      #[test]
+      fn unencodable_keys_and_values_mvcc() {
+        let map = Map::<RejectingKey, RejectingVal>::new(4096).unwrap();
+        assert!(map.insert(1, b"good", 1).unwrap().is_none());
+
+        assert!(map.at(1).get(b"!bad").is_none());
+        assert!(!map.at(1).contains(b"!bad"));
+        assert!(matches!(
+          map.insert(1, b"!bad", 2),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          map.insert(1, b"?bad", 2),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          map.insert(1, b"k2", u64::MAX),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          map.insert(1, b"k2", u64::MAX - 1),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          map.remove(1, b"!bad"),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          map.remove(1, b"?bad"),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          map.get_or_remove(1, b"!bad"),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          map.get_or_remove(1, b"?bad"),
+          Err(Error::Invalid(_))
+        ));
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.at(1).get(b"good").unwrap().value(), 1);
+        map.check().unwrap();
       }
     }
   };

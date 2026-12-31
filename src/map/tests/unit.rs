@@ -7,9 +7,11 @@ use keyway::{Invalid, Natural, Out};
 
 #[cfg(feature = "std")]
 use crate::SkipMap;
-use crate::{error::Error, By};
+use crate::{error::Error, By, With};
 
-use super::{key, make_value, new_value, LeU64, NoCase, Ttl, ARENA_SIZE};
+use super::{
+  key, make_value, new_value, FirstByte, LeU64, NoCase, RejectingKey, RejectingVal, Ttl, ARENA_SIZE,
+};
 
 macro_rules! unversioned_suite {
   ($mod_name:ident, $map:path) => {
@@ -631,6 +633,209 @@ macro_rules! unversioned_suite {
         assert_eq!(removed.trailer(), Ttl(99));
         assert!(removed.is_valid());
         map.check().unwrap();
+      }
+
+      #[test]
+      fn remove_absent_key_in_present_with_group_writes_nothing() {
+        let map =
+          Map::<[u8], u64, With<keyway::Ascend, FirstByte>>::with_comparator(
+            4096,
+            With(keyway::Ascend, FirstByte),
+          )
+          .unwrap();
+        map.insert(b"a1", 1).unwrap();
+        map.insert(b"a3", 3).unwrap();
+        map.insert(b"b1", 10).unwrap();
+
+        // `get(b"a2")` finds `"a3"` (first equivalent from probe on), while `"a2"` is absent.
+        assert_eq!(map.get(b"a2").unwrap().key(), b"a3");
+        let len_before = map.len();
+        let rem_before = map.remaining();
+
+        // Removing absent keys in the same equivalence group writes nothing and returns `None`.
+        assert!(map.remove(b"a2").is_none());
+        assert!(map.remove(b"a0").is_none());
+        assert_eq!(map.len(), len_before);
+        assert_eq!(map.remaining(), rem_before);
+        assert_eq!(map.all().iter().count(), 3);
+        assert_eq!(map.get(b"a1").unwrap().value(), 1);
+        assert_eq!(map.get(b"a3").unwrap().value(), 3);
+        map.check().unwrap();
+
+        // Same invariant for `remove_with_trailer`.
+        let tmap =
+          Map::<[u8], u64, With<keyway::Ascend, FirstByte>, Ttl>::with_comparator(
+            4096,
+            With(keyway::Ascend, FirstByte),
+          )
+          .unwrap();
+        tmap.insert_with_trailer(b"a1", 1, Ttl(10)).unwrap();
+        tmap.insert_with_trailer(b"a3", 3, Ttl(30)).unwrap();
+        let tlen_before = tmap.len();
+        let trem_before = tmap.remaining();
+        assert!(tmap.remove_with_trailer(b"a2", Ttl(50)).unwrap().is_none());
+        assert!(tmap.remove_with_trailer(b"a0", Ttl(50)).unwrap().is_none());
+        assert_eq!(tmap.len(), tlen_before);
+        assert_eq!(tmap.remaining(), trem_before);
+        assert_eq!(tmap.get(b"a1").unwrap().value(), 1);
+        assert_eq!(tmap.get(b"a3").unwrap().value(), 3);
+        tmap.check().unwrap();
+      }
+
+      #[test]
+      fn heap_backed_range_bounds() {
+        let map = Map::<[u8], u64>::new(16 * 1024).unwrap();
+        let k64 = std::vec![b'a'; 64]; // inline boundary (`INLINE_BYTES == 64`)
+        let k65 = std::vec![b'b'; 65]; // heap path (`> 64`)
+        let k80 = std::vec![b'c'; 80];
+        let k100 = std::vec![b'd'; 100];
+        let k101 = std::vec![b'e'; 101];
+
+        for (k, v) in [
+          (&k64, 1u64),
+          (&k65, 2),
+          (&k80, 3),
+          (&k100, 4),
+          (&k101, 5),
+        ] {
+          map.insert(k.as_slice(), v).unwrap();
+        }
+
+        // Mixed inline start + heap end.
+        let fwd: Vec<u64> = map
+          .range(k64.as_slice()..=k100.as_slice())
+          .map(|e| e.value())
+          .collect();
+        let bwd: Vec<u64> = map
+          .range(k64.as_slice()..=k100.as_slice())
+          .rev()
+          .map(|e| e.value())
+          .collect();
+        assert_eq!(fwd, [1, 2, 3, 4]);
+        assert_eq!(bwd, [4, 3, 2, 1]);
+
+        // Both ends on the heap, including `Clone` and seeks.
+        let mut r1 = map.range(k65.as_slice()..k101.as_slice());
+        assert_eq!(r1.next().unwrap().value(), 2);
+        let mut r2 = r1.clone();
+        assert_eq!(r1.next().unwrap().value(), 3);
+        assert_eq!(r1.next().unwrap().value(), 4);
+        assert!(r1.next().is_none());
+
+        assert_eq!(r2.next_back().unwrap().value(), 4);
+        assert_eq!(r2.next_back().unwrap().value(), 3);
+        assert!(r2.next_back().is_none());
+
+        let mut r3 = map.range(k65.as_slice()..=k100.as_slice());
+        assert_eq!(
+          r3.seek_lower_bound(Bound::Included(k64.as_slice()))
+            .unwrap()
+            .value(),
+          2
+        );
+        assert_eq!(
+          r3.seek_upper_bound(Bound::Excluded(k101.as_slice()))
+            .unwrap()
+            .value(),
+          4
+        );
+        map.check().unwrap();
+      }
+
+      #[test]
+      fn unencodable_keys_and_values_handling() {
+        let map = Map::<RejectingKey, RejectingVal>::new(4096).unwrap();
+        assert!(map.insert(b"good", 1).unwrap().is_none());
+
+        // `get`, `contains`, and unversioned `remove` return `None`/`false` on unencodable keys.
+        assert!(map.get(b"!bad").is_none());
+        assert!(!map.contains(b"!bad"));
+        assert!(map.remove(b"!bad").is_none());
+        assert_eq!(map.len(), 1);
+
+        // Failing `K::encode`, `K::decode`, `V::encode`, and `V::decode` return `Error::Invalid`
+        // and leave the map unchanged.
+        assert!(matches!(
+          map.insert(b"!bad", 2),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          map.insert(b"?bad", 2),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          map.insert(b"k2", u64::MAX),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          map.insert(b"k2", u64::MAX - 1),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          map.insert(b"good", u64::MAX),
+          Err(Error::Invalid(_))
+        ));
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(b"good").unwrap().value(), 1);
+        assert!(map.get(b"k2").is_none());
+        map.check().unwrap();
+
+        // `remove_with_trailer` and `insert_with_trailer` surface `Error::Invalid` on bad keys.
+        let tmap = Map::<RejectingKey, RejectingVal, keyway::Ascend, Ttl>::new(4096).unwrap();
+        assert!(matches!(
+          tmap.insert_with_trailer(b"!bad", 1, Ttl(10)),
+          Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+          tmap.remove_with_trailer(b"!bad", Ttl(10)),
+          Err(Error::Invalid(_))
+        ));
+        assert_eq!(tmap.len(), 0);
+        tmap.check().unwrap();
+      }
+
+      #[test]
+      #[should_panic(expected = "failed to encode")]
+      fn range_panics_on_unencodable_start() {
+        let map = Map::<RejectingKey, u64>::new(4096).unwrap();
+        let _ = map.range(b"!bad".as_slice()..);
+      }
+
+      #[test]
+      #[should_panic(expected = "failed to encode")]
+      fn range_panics_on_unencodable_end() {
+        let map = Map::<RejectingKey, u64>::new(4096).unwrap();
+        let _ = map.range(..=b"!bad".as_slice());
+      }
+
+      #[test]
+      #[should_panic(expected = "failed to encode")]
+      fn lower_bound_panics_on_unencodable_key() {
+        let map = Map::<RejectingKey, u64>::new(4096).unwrap();
+        let _ = map.lower_bound(Bound::Included(b"!bad"));
+      }
+
+      #[test]
+      #[should_panic(expected = "failed to encode")]
+      fn upper_bound_panics_on_unencodable_key() {
+        let map = Map::<RejectingKey, u64>::new(4096).unwrap();
+        let _ = map.upper_bound(Bound::Excluded(b"!bad"));
+      }
+
+      #[test]
+      #[should_panic(expected = "failed to encode")]
+      fn seek_lower_bound_panics_on_unencodable_key() {
+        let map = Map::<RejectingKey, u64>::new(4096).unwrap();
+        let mut it = map.iter();
+        let _ = it.seek_lower_bound(Bound::Included(b"!bad"));
+      }
+
+      #[test]
+      #[should_panic(expected = "failed to encode")]
+      fn seek_upper_bound_panics_on_unencodable_key() {
+        let map = Map::<RejectingKey, u64>::new(4096).unwrap();
+        let mut it = map.iter();
+        let _ = it.seek_upper_bound(Bound::Excluded(b"!bad"));
       }
 
       #[cfg(feature = "std")]

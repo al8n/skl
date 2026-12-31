@@ -571,6 +571,42 @@ macro_rules! versioned_suite {
         assert_eq!(mid, [30, 31]);
         map.check().unwrap();
       }
+
+      #[test]
+      fn same_seed_gives_same_remaining_and_heights_mvcc() {
+        use crate::{Builder, Options};
+
+        const N: usize = if cfg!(miri) { 64 } else { 2_000 };
+        const CAP: u32 = if cfg!(miri) { 32 << 10 } else { 512 << 10 };
+        const SEED: u64 = 0xfedc_ba98_7654_3210;
+
+        let from_opts = Builder::from(Options::new(CAP).with_seed(SEED));
+        let from_builder = Builder::new(CAP).with_seed(SEED);
+        assert_eq!(from_opts.seed(), Some(SEED));
+        assert_eq!(from_builder.seed(), Some(SEED));
+
+        let run = |builder: Builder| -> (usize, Vec<usize>, Vec<usize>) {
+          let map: Map<[u8], [u8]> = builder.alloc().unwrap();
+          let mut heights = Vec::with_capacity(N);
+          let mut deltas = Vec::with_capacity(N);
+          for i in 0..N {
+            let k = (i as u64).to_be_bytes();
+            let v = (i as u64).to_le_bytes();
+            let h = map.next_height();
+            let before = map.remaining();
+            map.insert(i as u64 + 1, &k, &v).unwrap();
+            heights.push(h);
+            deltas.push(before - map.remaining());
+          }
+          let rem = map.remaining();
+          map.check().unwrap();
+          (rem, heights, deltas)
+        };
+
+        let r1 = run(from_opts);
+        let r2 = run(from_builder);
+        assert_eq!(r1, r2);
+      }
     }
   };
 }

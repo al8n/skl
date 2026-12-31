@@ -596,12 +596,14 @@ mod tests {
 
     for zeroed in [false, true] {
       let map: SkipMap<str, u64> = Builder::new(8192).with_zeroed(zeroed).alloc().unwrap();
+      assert_eq!(map.arena().zeroed(), zeroed);
       map.insert("k", 7).unwrap();
       assert_eq!(map.get("k").unwrap().value(), 7);
       map.check().unwrap();
 
       let vmap: unsync::versioned::SkipMap<str, u64> =
         Builder::new(8192).with_zeroed(zeroed).alloc().unwrap();
+      assert_eq!(vmap.arena().zeroed(), zeroed);
       vmap.insert(1, "k", 9).unwrap();
       assert_eq!(vmap.at(1).get("k").unwrap().value(), 9);
       vmap.check().unwrap();

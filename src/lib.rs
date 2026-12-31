@@ -82,6 +82,22 @@ pub(crate) fn default_seed() -> u64 {
   splitmix64(SEED.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed))
 }
 
+#[cfg(all(test, not(feature = "std")))]
+mod no_std_seed_tests {
+  #[test]
+  fn no_std_default_seed_produces_distinct_values() {
+    let mut seeds = [0u64; 8];
+    for slot in &mut seeds {
+      *slot = crate::default_seed();
+    }
+    for i in 0..seeds.len() {
+      for j in (i + 1)..seeds.len() {
+        assert_ne!(seeds[i], seeds[j]);
+      }
+    }
+  }
+}
+
 #[cfg(all(test, skl_msan_neg))]
 mod tests {
   #[test]

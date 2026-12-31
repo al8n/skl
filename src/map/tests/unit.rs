@@ -61,7 +61,9 @@ macro_rules! unversioned_suite {
               inserted += 1;
             }
             Err(Error::Full { needs, left }) => {
-              assert!(needs > left);
+              // Node reservations align up to `LINK` (8 bytes), so `requested` can be up to 7
+              // bytes below `available` when alignment padding pushes the allocation past capacity.
+              assert!(needs > 0 && needs + 7 > left);
               saw_full = true;
               break;
             }
@@ -207,14 +209,25 @@ macro_rules! unversioned_suite {
         }
         assert!(it.next().is_none());
 
+        // `seek_upper_bound` sets the front cursor to the last matching entry; `prev()` walks back.
         let mut it = l.iter();
         let mut ent = it.seek_upper_bound(Bound::Unbounded).unwrap();
+        assert!(it.next().is_none());
+        assert!(it.next_back().is_none());
         for i in (0..N).rev() {
           assert_eq!(ent.key(), key(i).as_slice());
           assert_eq!(ent.value(), make_value(i).as_slice());
           if i != 0 {
-            ent = it.next_back().unwrap();
+            ent = ent.prev().unwrap();
           }
+        }
+        assert!(ent.prev().is_none());
+
+        let mut it = l.iter();
+        for i in (0..N).rev() {
+          let ent = it.next_back().unwrap();
+          assert_eq!(ent.key(), key(i).as_slice());
+          assert_eq!(ent.value(), make_value(i).as_slice());
         }
         assert!(it.next_back().is_none());
 

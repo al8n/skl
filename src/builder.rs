@@ -431,7 +431,9 @@ impl<C> Builder<C> {
   /// - **A map that outlives a restart of its program.** If the file is in memory, as in `/dev/shm`, the
   ///   map is as fast as one without a file, and a loss of power takes all of it.
   /// - **A map that is built once and then read,** by [`map`](Self::map). Build it under another name,
-  ///   flush it, and then rename the file. So whoever finds a file of that name finds a whole map.
+  ///   flush it, and then rename the file. So whoever finds a file of that name finds a whole map. A
+  ///   program that was killed while it built one leaves a file of the other name: remove it before you
+  ///   begin again.
   ///
   /// # Errors
   ///

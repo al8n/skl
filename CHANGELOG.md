@@ -1,15 +1,18 @@
 # CHANGELOG
 
-## UNRELEASED
+## 0.23.0 (UNRELEASED)
+
+See [`MIGRATING.md`](MIGRATING.md) for a step-by-step upgrade guide from `0.22` to `0.23`.
 
 - **Breaking (`Ascend`)**: `Ascend` orders keys by their encoded bytes. Numeric types in `keyway` are encoded in order-preserving big-endian form (`Stored::ORDERED == true`) so they work directly with `Ascend`; any key type whose encoded bytes are not in its logical order (`Stored::ORDERED == false`) is rejected at compile time under `Ascend` / `Descend` and uses `By(Natural)` (or a custom comparator) instead.
 - **Breaking**: Replace the separate `generic` and `dynamic` map hierarchies, `Map` / `Arena` traits, and legacy writers with a single arena-backed skip list core serving `skl::SkipMap`, `skl::versioned::SkipMap`, and their single-threaded counterparts under `skl::unsync` (`With` for custom reader equivalence, `By` for decoded-key comparators, `*_by` queries of another type, `Trailer` and `Expires` for value trailers / expiration, `at(version)` / `all()` / `valid_at(now)` views).
 - **Breaking**: Require an explicit byte capacity in `SkipMap::new(capacity)` / `with_comparator` (no default capacity, no `Default`); full maps return `Error::Full { needs, left }` and leave the map unchanged. Unversioned `remove` retries on concurrent replacement and returns `Option<Entry>` without leaving a tombstone for absent keys.
-- **Breaking**: Temporarily remove file-backed mmap APIs (`map`, `map_mut`, `flush`) and `Options` / `Builder` pending their reintroduction over the unified list.
+- **Breaking**: Reintroduce `Options` and `Builder` (`Options::new(capacity)`, `with_maximum_alignment`, `with_reserved`, `with_freelist`, `with_lock_meta`, `with_magic_version`, `with_zeroed`, `with_seed`, `Builder::alloc`) over the unified list; file-backed mmap APIs (`map`, `map_mut`, `flush`) remain temporarily removed pending reintroduction.
+- **Breaking**: Minimum supported Rust version is Rust 1.100. Move to `rarena-allocator` 0.7 (`segment`).
+- Derive node heights deterministically from a per-list seed (configurable via `Options::with_seed`) and each node's arena offset, removing `rand` / `getrandom` dependencies and working identically in `no_std`.
 - Drop the `among`, `arbitrary-int`, `bitflags`, `dbutils`, `either`, `paste`, and `viewit` dependencies.
-- Replace `rand::rng()` ChaCha12 CSPRNG with a fast `no_std`-compatible PRNG (`xorshift64*` thread-local under `std`, lock-free `AtomicU64` + `SplitMix64` under `no_std`) and drop `rand`/`getrandom` dependencies.
+- Rewrite runnable examples (`heap`, `generic`, `multiple-version`, `options`) for the unified API and run them in CI.
 - Add portable deterministic cross-arch ABBA and Valgrind Callgrind (`Ir`/`D1mr`/`DLmr`) benchmark suite and CI workflow.
-- **Breaking**: Move to `rarena-allocator` 0.7 (`segment`).
 
 ## 0.22
 

@@ -67,8 +67,12 @@ fn main() -> Result<(), skl::Error> {
 - **Byte-ordered and custom comparators:** `Ascend` and `Descend` compare encoded bytes and reject unordered key encodings (`Stored::ORDERED == false`) at compile time. Use `By(Natural)` or `By(comparator)` for custom decoded orderings, `With(order, equivalence)` for coarser reader equivalence, and `get_by` / `range_by` / `lower_bound_by` / `upper_bound_by` for queries of another type.
 - **MVCC snapshots and views:** `versioned::SkipMap` tracks `u64` versions per entry and provides lightweight `at(version)`, `all()`, and `valid_at(now)` views with double-ended `iter()` and `range(...)` iterators.
 - **Value trailers and expiration:** Attach a fixed-size `Trailer` (such as `Expires` under `std`) in front of each value and removal, evaluated once per lookup or walk rather than at every search step.
-- **Explicit fixed-capacity arenas:** Capacities are specified in bytes via `SkipMap::new(capacity)` / `with_comparator(capacity, cmp)`, or configured with alignment, reserved bytes, free-list policy (`Freelist`), metadata locking, and magic version through `Options` and `Builder`. Maps never grow (returning `Error::Full { needs, left }` unchanged) and leave untouched pages unzeroed by default (`with_zeroed(false)`).
+- **Explicit fixed-capacity arenas:** Capacities are specified in bytes via `SkipMap::new(capacity)` / `with_comparator(capacity, cmp)`, or configured with alignment, reserved bytes, free-list policy (`Freelist`), metadata locking, magic version, and deterministic height seed (`with_seed`) through `Options` and `Builder`. Maps never grow (returning `Error::Full { needs, left }` unchanged) and leave untouched pages unzeroed by default (`with_zeroed(false)`).
 - **`no_std` support:** Works without the standard library when the `alloc` feature is enabled.
+
+## Migrating from 0.22 to 0.23
+
+Upgrading from `0.22`? See [`MIGRATING.md`](https://github.com/al8n/skl/blob/main/MIGRATING.md) for the full map-type mapping, capacity and comparator changes, versioned views, and removal semantics.
 
 ## Examples
 

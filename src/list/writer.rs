@@ -100,10 +100,13 @@ fn chunk_size(bytes: u32) -> NonZeroU32 {
   NonZeroU32::new(bytes).unwrap_or(NonZeroU32::MIN)
 }
 
-const WRITABLE: &str = "only an arena for reading refuses a writer, and no map has one";
+const WRITABLE: &str = "a map that was opened for reading has no writer";
 
 impl<'a, O, M: Memory, const VERSIONS: bool, T: Trailer> Borrowed<'a, O, M, VERSIONS, T> {
   /// Makes a writer. It takes no memory before its first entry.
+  ///
+  /// # Panics
+  /// If the list was opened for reading.
   pub(crate) fn new(list: &'a List<O, M, VERSIONS, T>) -> Self {
     let space = list.arena().sub_bump(usual_chunk(list.arena()));
     Self {
@@ -130,6 +133,9 @@ impl<'a, O, M: Memory, const VERSIONS: bool, T: Trailer> Borrowed<'a, O, M, VERS
   /// eight, and a value anywhere. So none of them begins later than the sum of those before it.
   pub(crate) fn with_room(list: &'a List<O, M, VERSIONS, T>, size: u64) -> Result<Self, Error> {
     const ALIGN: u64 = LINK as u64;
+    if list.arena().read_only() {
+      return Err(Error::read_only());
+    }
     let writer = Self::new(list);
     if size == 0 {
       return Ok(writer);
@@ -185,6 +191,9 @@ impl<'a, O, M: Memory, const VERSIONS: bool, T: Trailer> Borrowed<'a, O, M, VERS
 
 impl<O, M: Memory, const VERSIONS: bool, T: Trailer> Owned<O, M, VERSIONS, T> {
   /// Makes a writer. It takes no memory before its first entry.
+  ///
+  /// # Panics
+  /// If the list was opened for reading.
   pub(crate) fn new(list: List<O, M, VERSIONS, T>) -> Self {
     let space = list.arena().sub_bump_owned(usual_chunk(list.arena()));
     Self {

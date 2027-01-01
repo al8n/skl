@@ -19,11 +19,20 @@ pub(crate) trait Policy: for<'a> Comparator<&'a [u8]> {
   fn hint(&self, _key: &[u8]) -> u32 {
     0
   }
+
+  /// What a file calls this order. `None` if it has no name, and then only its user knows it.
+  fn named(&self) -> Option<&str> {
+    None
+  }
 }
 
 impl<O: Order> Policy for O {
   const DIRECTION: Option<Direction> = O::BYTES;
   const COARSER: bool = false;
+
+  fn named(&self) -> Option<&str> {
+    Some(self.name())
+  }
 
   #[inline]
   fn hint(&self, key: &[u8]) -> u32 {
@@ -51,6 +60,10 @@ impl<'a, O: Order, E: Equivalentor<&'a [u8]>> Comparator<&'a [u8]> for Grouped<O
 
 impl<O: Order, E: for<'a> Equivalentor<&'a [u8]>> Policy for Grouped<O, E> {
   const DIRECTION: Option<Direction> = O::BYTES;
+
+  fn named(&self) -> Option<&str> {
+    self.0.named()
+  }
 
   #[inline]
   fn hint(&self, key: &[u8]) -> u32 {

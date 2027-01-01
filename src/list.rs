@@ -8,6 +8,7 @@
 
 use core::{
   marker::PhantomData,
+  mem::offset_of,
   ptr::NonNull,
   slice,
   sync::atomic::Ordering::{Acquire, Relaxed, Release},
@@ -19,6 +20,7 @@ use rarena_allocator::segment::{AnySegment, Error as ArenaError, Freelist};
 pub mod bench;
 
 mod check;
+mod file;
 mod finger;
 mod many;
 mod memory;
@@ -33,19 +35,21 @@ mod writer;
 pub(crate) use node::Direction;
 pub(crate) use order::{Ascend, Descend, Order};
 
-pub(crate) use check::Damage;
-pub(crate) use memory::{Local, Memory, Shared, Space};
+pub use check::{Damage, State};
+pub use file::Found;
+pub(crate) use memory::{Local, Memory, Shared, Space, BLOCK};
 pub(crate) use node::{Code, MAX_HEIGHT, MAX_KEY};
 pub(crate) use order::{Key, Policy, Probe};
 pub(crate) use search::Stand;
 #[cfg(test)]
-pub(crate) use tests::{at, AtHeight, Moment};
+pub(crate) use tests::{at, forget, AtHeight, Moment};
 pub use trailer::Trailer;
 pub(crate) use walk::{Edge, Walk};
 pub(crate) use write::{Existing, Fill, Known, Put, PutError, Source, Write};
 pub(crate) use writer::{Borrowed, Owned, Way};
 
-use memory::{Header, Word, BLOCK, BLOCK_ALIGN, HEAD, TAIL};
+use file::Format;
+use memory::{Header, Word, BLOCK_ALIGN, HEAD, TAIL};
 use node::{key_at, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION};
 
 /// A list of entries in an arena.
@@ -94,9 +98,14 @@ impl<O: Clone, M: Memory, const VERSIONS: bool, T: Trailer> Clone for List<O, M,
   }
 }
 
-impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
+impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
   /// Makes an empty list in `arena`.
   pub(crate) fn new_in(arena: M::Arena, order: O, seed: u64) -> Result<Self, ArenaError> {
+    let format = Format::new::<O, T>(&order, VERSIONS, 0);
+    Self::new_with(arena, order, seed, format)
+  }
+
+  fn new_with(arena: M::Arena, order: O, seed: u64, format: Format) -> Result<Self, ArenaError> {
     let mut block = arena.alloc_uninit_aligned(BLOCK as u32, BLOCK_ALIGN as u32)?;
     let start = block.offset();
     block
@@ -104,8 +113,44 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
       .expect("the reservation has this size");
     block.commit();
 
+    let list = Self::over(arena, start, order, seed);
+    // SAFETY: The block was given to nobody else, and all of it was written.
+    unsafe { list.begin(format) };
+    Ok(list)
+  }
+
+  /// Makes an empty list in the block of this handle. Where nothing is written here, the block has to
+  /// have zeros.
+  ///
+  /// # Safety
+  /// The block lies in the arena, and nobody else uses it.
+  unsafe fn begin(&self, is: Format) {
+    // This part of the header is no word, so it is written before there is a reference to it.
+    self
+      .base
+      .add(self.start as usize + offset_of!(Header<M>, format))
+      .cast::<Format>()
+      .write(is);
+    // `Relaxed`, because nobody else has the list yet. Whoever gets it synchronizes with this thread.
+    let header = self.header();
+    header.oldest.store(u64::MAX, Relaxed);
+    let (head, tail) = (self.head(), self.tail());
+    let end = Link::new(tail, Code::END);
+    for level in 0..MAX_HEIGHT {
+      // The head has a link on every level, and the tail a way back.
+      self.link(head, level).store(end.0, Relaxed);
+    }
+    self.back(tail).store(head.0, Relaxed);
+    // Stored last so that a non-zero height marks an initialized list.
+    header.height.store(1, Release);
+  }
+}
+
+impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
+  /// A handle to the list whose block begins at `start`.
+  fn over(arena: M::Arena, start: u32, order: O, seed: u64) -> Self {
     let base = NonNull::new(arena.raw_mut_ptr()).expect("an arena that has bytes has a start");
-    let list = Self {
+    Self {
       arena,
       base,
       start,
@@ -113,21 +158,7 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
       seed,
       order,
       trailer: PhantomData,
-    };
-    // `Relaxed`, because nobody else has the list yet. Whoever gets it synchronizes with this thread.
-    let header = list.header();
-    header.oldest.store(u64::MAX, Relaxed);
-    let (head, tail) = (list.head(), list.tail());
-    let end = Link::new(tail, Code::END);
-    for level in 0..MAX_HEIGHT {
-      // SAFETY: The head has a link on every level, and the tail a way back.
-      unsafe { list.link(head, level).store(end.0, Relaxed) };
     }
-    // SAFETY: As above.
-    unsafe { list.back(tail).store(head.0, Relaxed) };
-    // Stored last so that a non-zero height marks an initialized list.
-    header.height.store(1, Release);
-    Ok(list)
   }
 
   /// Says what the arena does with bytes that are given back. Without this, it keeps none of them.

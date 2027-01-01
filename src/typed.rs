@@ -90,6 +90,10 @@ mod sealed {
     fn compare_bytes(&self, key: &[u8], query: &[u8]) -> cmp::Ordering;
 
     fn equivalent_bytes(&self, key: &[u8], query: &[u8]) -> bool;
+
+    fn named(&self) -> Option<&str> {
+      None
+    }
   }
 
   impl<K: ?Sized, O: Order> OrderPolicy<K> for O {
@@ -109,6 +113,10 @@ mod sealed {
     #[inline]
     fn equivalent_bytes(&self, key: &[u8], query: &[u8]) -> bool {
       self.equivalent(key, query)
+    }
+
+    fn named(&self) -> Option<&str> {
+      Some(self.name())
     }
   }
 
@@ -131,6 +139,10 @@ mod sealed {
     #[inline]
     fn equivalent_bytes(&self, key: &[u8], query: &[u8]) -> bool {
       self.1.equivalent(decode::<K>(key), decode::<K>(query))
+    }
+
+    fn named(&self) -> Option<&str> {
+      Some(self.0.name())
     }
   }
 
@@ -210,6 +222,10 @@ impl<K: ?Sized, C: KeyOrder<K>> Policy for Adapter<K, C> {
   #[inline]
   fn hint(&self, key: &[u8]) -> u32 {
     self.comparator.hint(key)
+  }
+
+  fn named(&self) -> Option<&str> {
+    self.comparator.named()
   }
 }
 

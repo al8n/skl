@@ -34,6 +34,13 @@ macro_rules! rows {
   }};
 }
 
+#[cfg(all(
+  feature = "memmap",
+  target_pointer_width = "64",
+  not(target_family = "wasm"),
+  not(miri)
+))]
+mod file;
 mod model;
 mod unit;
 mod versioned;

@@ -1,120 +1,97 @@
 use integration::{big_value, key, new_value};
-use skl::generic::{
-  unique::{sync::SkipMap, Map},
-  Builder,
-};
+use skl::{versioned::SkipMap as VersionedSkipMap, SkipMap};
 
 fn main() {
   {
     const N: usize = 10;
-    let l = Builder::new()
-      .with_capacity(1 << 20)
-      .alloc::<SkipMap<[u8], [u8]>>()
-      .unwrap();
-    for i in 0..N {
-      let l = l.clone();
-      std::thread::spawn(move || {
-        l.insert(key(i).as_slice(), new_value(i).as_slice())
-          .unwrap();
-        drop(l);
-      });
-    }
-    while l.refs() > 1 {
-      core::hint::spin_loop();
-    }
-    for i in 0..N {
-      let l = l.clone();
-      std::thread::spawn(move || {
-        let k = key(i);
-        assert_eq!(
-          l.get(k.as_slice()).unwrap().value(),
-          new_value(i).as_slice(),
-          "broken: {i}"
-        );
-        drop(l);
-      });
-    }
-    while l.refs() > 1 {
-      core::hint::spin_loop();
-    }
+    let map: SkipMap = SkipMap::new(1 << 20).unwrap();
+    std::thread::scope(|s| {
+      for i in 0..N {
+        let map = map.clone();
+        s.spawn(move || {
+          map.insert(&key(i), &new_value(i)).unwrap();
+        });
+      }
+    });
+    std::thread::scope(|s| {
+      for i in 0..N {
+        let map = map.clone();
+        s.spawn(move || {
+          let k = key(i);
+          assert_eq!(
+            map.get(&k).unwrap().value(),
+            new_value(i).as_slice(),
+            "broken: {i}"
+          );
+        });
+      }
+    });
   }
 
   {
     const N2: usize = 10;
-    let l = Builder::new()
-      .with_capacity(120 << 20)
-      .alloc::<SkipMap<[u8], [u8]>>()
-      .unwrap();
-    for i in 0..N2 {
-      let l = l.clone();
-      std::thread::spawn(move || {
-        l.insert(key(i).as_slice(), big_value(i).as_slice())
-          .unwrap();
-      });
-    }
-    while l.refs() > 1 {
-      core::hint::spin_loop();
-    }
-    assert_eq!(N2, l.len());
-    for i in 0..N2 {
-      let l = l.clone();
-      std::thread::spawn(move || {
-        let k = key(i);
-        assert_eq!(
-          l.get(k.as_slice()).unwrap().value(),
-          big_value(i).as_slice(),
-          "broken: {i}"
-        );
-      });
-    }
-    while l.refs() > 1 {
-      core::hint::spin_loop();
-    }
+    let map: SkipMap = SkipMap::new(120 << 20).unwrap();
+    std::thread::scope(|s| {
+      for i in 0..N2 {
+        let map = map.clone();
+        s.spawn(move || {
+          map.insert(&key(i), &big_value(i)).unwrap();
+        });
+      }
+    });
+    assert_eq!(N2, map.len());
+    std::thread::scope(|s| {
+      for i in 0..N2 {
+        let map = map.clone();
+        s.spawn(move || {
+          let k = key(i);
+          assert_eq!(
+            map.get(&k).unwrap().value(),
+            big_value(i).as_slice(),
+            "broken: {i}"
+          );
+        });
+      }
+    });
   }
 
   {
     const WRITERS: usize = 2;
     const PER_WRITER: usize = 32;
-    let l = Builder::new()
-      .with_capacity(1 << 20)
-      .alloc::<SkipMap<[u8], [u8]>>()
-      .unwrap();
+    let map: VersionedSkipMap = VersionedSkipMap::new(1 << 20).unwrap();
     for i in 0..PER_WRITER {
-      l.insert(key(i).as_slice(), new_value(i).as_slice())
-        .unwrap();
+      map.insert(1, &key(i), &new_value(i)).unwrap();
     }
     std::thread::scope(|s| {
       for w in 0..WRITERS {
-        let mut writer = l.writer_owned().unwrap();
+        let map = map.clone();
         s.spawn(move || {
           let base = (w + 1) * 100;
           for i in 0..PER_WRITER {
             let k = key(base + i);
             let v = new_value(base + i);
-            writer.insert(k.as_slice(), v.as_slice()).unwrap();
+            map.insert(2, &k, &v).unwrap();
           }
-          writer.flush();
         });
       }
       for _ in 0..2 {
-        let reader = l.clone();
+        let reader = map.clone();
         s.spawn(move || {
+          let view = reader.at(1);
           for i in 0..PER_WRITER {
             let k = key(i);
-            assert_eq!(
-              reader.get(k.as_slice()).unwrap().value(),
-              new_value(i).as_slice()
-            );
+            assert_eq!(view.get(&k).unwrap().value(), new_value(i).as_slice());
           }
         });
       }
     });
-    assert_eq!(l.len(), (WRITERS + 1) * PER_WRITER);
+    assert_eq!(map.len(), (WRITERS + 1) * PER_WRITER);
+    let latest = map.at(2);
     for w in 0..WRITERS {
       let base = (w + 1) * 100;
       for i in 0..PER_WRITER {
         assert_eq!(
-          l.get(key(base + i).as_slice()).unwrap().value(),
+          latest.get(&key(base + i)).unwrap().value(),
           new_value(base + i).as_slice()
         );
       }

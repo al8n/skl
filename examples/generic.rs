@@ -1,42 +1,58 @@
-use skl::generic::{
-  unique::{sync::SkipMap, Map},
-  Builder,
-};
+#![deny(unsafe_code)]
 
-pub fn key(i: usize) -> String {
-  format!("{:05}", i)
+//! Concurrent typed `SkipMap<str, str>` writes, in-place encoding, and reads.
+
+use skl::{Out, SkipMap};
+
+fn key(i: usize) -> String {
+  format!("{i:05}")
 }
 
-pub fn new_value(i: usize) -> String {
-  format!("{:05}", i)
+fn new_value(i: usize) -> String {
+  format!("{i:05}")
 }
 
 fn main() {
   const N: usize = 1000;
+  const THREADS: usize = 8;
+  const PER_THREAD: usize = N / THREADS;
 
-  let l = Builder::new()
-    .with_capacity(1 << 20)
-    .alloc::<SkipMap<str, str>>()
+  let map = SkipMap::<str, str>::new(1 << 20).unwrap();
+
+  std::thread::scope(|s| {
+    for t in 0..THREADS {
+      let map = map.clone();
+      s.spawn(move || {
+        for i in t * PER_THREAD..(t + 1) * PER_THREAD {
+          map.insert(&key(i), &new_value(i)).unwrap();
+        }
+      });
+    }
+  });
+
+  assert_eq!(map.len(), N);
+
+  std::thread::scope(|s| {
+    for t in 0..THREADS {
+      let map = map.clone();
+      s.spawn(move || {
+        for i in t * PER_THREAD..(t + 1) * PER_THREAD {
+          let k = key(i);
+          assert_eq!(
+            map.get(&k).unwrap().value(),
+            new_value(i).as_str(),
+            "broken: {i}"
+          );
+        }
+      });
+    }
+  });
+
+  map
+    .insert_with("greeting", 12, |mut out: Out<'_>| {
+      out.put(b"hello ")?;
+      out.put(b"world")
+    })
     .unwrap();
-
-  for i in 0..N {
-    let l = l.clone();
-    std::thread::spawn(move || {
-      l.insert(key(i).as_str(), new_value(i).as_str()).unwrap();
-    });
-  }
-
-  while l.refs() > 1 {}
-
-  for i in 0..N {
-    let l = l.clone();
-    std::thread::spawn(move || {
-      let k = key(i);
-      assert_eq!(
-        l.get(k.as_str()).unwrap().value(),
-        new_value(i).as_str(),
-        "broken: {i}"
-      );
-    });
-  }
+  assert_eq!(map.get("greeting").map(|e| e.value()), Some("hello world"));
 }

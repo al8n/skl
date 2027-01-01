@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## UNRELEASED
+
+- **Breaking (`Ascend`)**: `Ascend` orders keys by their encoded bytes. Numeric types in `keyway` are encoded in order-preserving big-endian form (`Stored::ORDERED == true`) so they work directly with `Ascend`; any key type whose encoded bytes are not in its logical order (`Stored::ORDERED == false`) is rejected at compile time under `Ascend` / `Descend` and uses `By(Natural)` (or a custom comparator) instead.
+- **Breaking**: Replace the separate `generic` and `dynamic` map hierarchies, `Map` / `Arena` traits, and legacy writers with a single arena-backed skip list core serving `skl::SkipMap`, `skl::versioned::SkipMap`, and their single-threaded counterparts under `skl::unsync` (`With` for custom reader equivalence, `By` for decoded-key comparators, `*_by` queries of another type, `Trailer` and `Expires` for value trailers / expiration, `at(version)` / `all()` / `valid_at(now)` views).
+- **Breaking**: Require an explicit byte capacity in `SkipMap::new(capacity)` / `with_comparator` (no default capacity, no `Default`); full maps return `Error::Full { needs, left }` and leave the map unchanged. Unversioned `remove` retries on concurrent replacement and returns `Option<Entry>` without leaving a tombstone for absent keys.
+- **Breaking**: Temporarily remove file-backed mmap APIs (`map`, `map_mut`, `flush`) pending their reintroduction over the unified list; keep `Options` and `Builder` with explicit byte capacity and `with_seed`.
+- Drop the `among`, `arbitrary-int`, `bitflags`, `dbutils`, `either`, `paste`, and `viewit` dependencies.
+- Derive skip list node heights deterministically from a per-list seed (`Options::with_seed`) and the arena allocation offset, dropping the `rand`/`getrandom` dependencies.
+- Add portable deterministic cross-arch ABBA and Valgrind Callgrind (`Ir`/`D1mr`/`DLmr`) benchmark suite and CI workflow.
+- **Breaking**: Mark `Error` as `#[non_exhaustive]` so feature-gated and future variants do not break external `match` expressions.
+- **Breaking**: Move to `rarena-allocator` 0.7 (`segment`).
+
 ## 0.22
 
 - Improve the flexibility of generic version `SkipMap`
@@ -127,12 +139,3 @@
 ## 0.5.1
 
 - Add `flush` API
-
-## UNRELEASED
-
-- **Breaking**: Remove `CompressionPolicy::High`, the `experimental` feature, and the `memchr` dependency; `CompressionPolicy::Fast` now performs zero-scan exact-equal MVCC key reuse only instead of hot-path prefix/substring scanning.
-- **Breaking**: Cache-line-pad `Meta` and `VersionedMeta` (128-byte alignment, isolating read-mostly `height`/`minimum_version` from write-hot `len`/`maximum_version`) to eliminate false sharing under concurrent reads and writes; bump the on-disk mmap format version (`0 -> 1`) and validate it before header construction so files created with earlier versions are cleanly rejected.
-- Replace `rand::rng()` ChaCha12 CSPRNG in `random_height` with a fast `no_std`-compatible PRNG (`xorshift64*` thread-local under `std`, lock-free `AtomicU64` + `SplitMix64` under `no_std`) and drop `rand`/`getrandom` dependencies.
-- Relax audited `Ordering::SeqCst` atomics in node tower linking, height updates, and MVCC version-bound updates to `Ordering::Release`/`Ordering::Relaxed` paired with `Ordering::Acquire` readers.
-- Guard retry-path key-pointer reuse to level 0 and preserve the node's allocated height.
-- Add portable deterministic cross-arch ABBA and Valgrind Callgrind (`Ir`/`D1mr`/`DLmr`) benchmark suite and CI workflow.

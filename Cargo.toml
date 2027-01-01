@@ -61,7 +61,7 @@ rarena-allocator = { version = "0.7", default-features = false, features = ["seg
 arenaskiplist = "0.2"
 criterion = "0.5"
 crossbeam-skiplist = "0.1"
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Other maps in `benches/memtable.rs` built only on 64-bit x86 and ARM targets.
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]

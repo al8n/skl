@@ -52,7 +52,7 @@ fn main() -> Result<(), skl::Error> {
   skl = "0.23"
   ```
 
-- `no_std` with `alloc`:
+- `no_std` with `alloc` (requires a target with 64-bit atomics, including for the single-threaded maps):
 
   ```toml
   [dependencies]
@@ -68,7 +68,7 @@ fn main() -> Result<(), skl::Error> {
 - **MVCC snapshots and views:** `versioned::SkipMap` tracks `u64` versions per entry and provides lightweight `at(version)`, `all()`, and `valid_at(now)` views with double-ended `iter()` and `range(...)` iterators.
 - **Value trailers and expiration:** Attach a fixed-size `Trailer` (such as `Expires` under `std`) in front of each value and removal, evaluated once per lookup or walk rather than at every search step.
 - **Explicit fixed-capacity arenas:** Capacities are specified in bytes via `SkipMap::new(capacity)` / `with_comparator(capacity, cmp)`, or configured with alignment, reserved bytes, free-list policy (`Freelist`), metadata locking, and magic version through `Options` and `Builder`. Maps never grow (returning `Error::Full { needs, left }` unchanged) and leave untouched pages unzeroed by default (`with_zeroed(false)`).
-- **`no_std` support:** Works without the standard library when the `alloc` feature is enabled.
+- **`no_std` support:** Works without the standard library when the `alloc` feature is enabled. The target needs 64-bit atomics (`target_has_atomic = "64"`), for the single-threaded maps too.
 
 ## Examples
 

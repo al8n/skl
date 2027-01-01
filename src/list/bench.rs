@@ -1,4 +1,4 @@
-//! The list as `benches/memtable.rs` uses it, for as long as no map stands on it.
+//! The list as `benches/memtable.rs` uses it alongside the public maps.
 
 use core::{num::NonZeroU32, ops::Bound};
 

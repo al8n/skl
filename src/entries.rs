@@ -891,3 +891,737 @@ impl<
 }
 
 /// Formats an unversioned entry for `Debug`.
+pub(crate) fn debug_entry<'a, K, V, C, T, M>(
+  entry: &CoreEntry<'a, K, V, C, T, M, (), false, false>,
+  f: &mut fmt::Formatter<'_>,
+) -> fmt::Result
+where
+  K: Stored + ?Sized,
+  V: Stored + ?Sized,
+  K::View<'a>: fmt::Debug,
+  V::View<'a>: fmt::Debug,
+  T: Trailer + fmt::Debug,
+  M: Memory,
+{
+  f.debug_struct("Entry")
+    .field("key", &entry.key())
+    .field("value", &entry.value())
+    .field("trailer", &entry.trailer())
+    .finish()
+}
+
+/// Formats an unversioned `all()` entry for `Debug`.
+pub(crate) fn debug_all_entry<'a, K, V, C, T, M>(
+  entry: &CoreEntry<'a, K, V, C, T, M, (), false, true>,
+  f: &mut fmt::Formatter<'_>,
+) -> fmt::Result
+where
+  K: Stored + ?Sized,
+  V: Stored + ?Sized,
+  K::View<'a>: fmt::Debug,
+  V::View<'a>: fmt::Debug,
+  T: Trailer + fmt::Debug,
+  M: Memory,
+{
+  f.debug_struct("Entry")
+    .field("key", &entry.key())
+    .field("value", &entry.value())
+    .field("trailer", &entry.trailer())
+    .field("valid", &entry.is_valid())
+    .finish()
+}
+
+/// Formats a versioned entry for `Debug`.
+pub(crate) fn debug_versioned_entry<'a, K, V, C, T, M>(
+  entry: &CoreEntry<'a, K, V, C, T, M, u64, true, false>,
+  f: &mut fmt::Formatter<'_>,
+) -> fmt::Result
+where
+  K: Stored + ?Sized,
+  V: Stored + ?Sized,
+  K::View<'a>: fmt::Debug,
+  V::View<'a>: fmt::Debug,
+  T: Trailer + fmt::Debug,
+  M: Memory,
+{
+  f.debug_struct("Entry")
+    .field("key", &entry.key())
+    .field("value", &entry.value())
+    .field("version", &entry.version())
+    .field("trailer", &entry.trailer())
+    .finish()
+}
+
+/// Formats a versioned `all()` entry for `Debug`.
+pub(crate) fn debug_versioned_all_entry<'a, K, V, C, T, M>(
+  entry: &CoreEntry<'a, K, V, C, T, M, u64, true, true>,
+  f: &mut fmt::Formatter<'_>,
+) -> fmt::Result
+where
+  K: Stored + ?Sized,
+  V: Stored + ?Sized,
+  K::View<'a>: fmt::Debug,
+  V::View<'a>: fmt::Debug,
+  T: Trailer + fmt::Debug,
+  M: Memory,
+{
+  f.debug_struct("Entry")
+    .field("key", &entry.key())
+    .field("value", &entry.value())
+    .field("version", &entry.version())
+    .field("trailer", &entry.trailer())
+    .field("valid", &entry.is_valid())
+    .finish()
+}
+
+/// Defines public `Entry`, `Iter`, `Range`, and `RangeBy` wrappers for one map module.
+macro_rules! define_entries {
+  (
+    memory = $mem:ty,
+    snap = $snap:ty,
+    versions = $versions:literal,
+    debug_live = $debug_live:path,
+    debug_all = $debug_all:path
+    $(, version_method = $has_ver:ident)?
+  ) => {
+    /// An entry of a [`SkipMap`], holding the value that was current when it was found.
+    ///
+    /// In an [`all`](SkipMap::all) view (`ALL = true`), `value` returns an `Option` so removed
+    /// entries are visible alongside their trailers.
+    pub struct Entry<
+      'a,
+      K: ?Sized = [u8],
+      V: ?Sized = [u8],
+      C = keyway::Ascend,
+      T: crate::Trailer = (),
+      const ALL: bool = false,
+    >(pub(crate) crate::entries::CoreEntry<'a, K, V, C, T, $mem, $snap, $versions, ALL>);
+
+    impl<K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool> Clone
+      for Entry<'_, K, V, C, T, ALL>
+    {
+      #[inline(always)]
+      fn clone(&self) -> Self {
+        *self
+      }
+    }
+
+    impl<K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool> Copy
+      for Entry<'_, K, V, C, T, ALL>
+    {
+    }
+
+    impl<'a, K, V, C, T> core::fmt::Debug for Entry<'a, K, V, C, T, false>
+    where
+      K: keyway::Stored + ?Sized,
+      V: keyway::Stored + ?Sized,
+      K::View<'a>: core::fmt::Debug,
+      V::View<'a>: core::fmt::Debug,
+      T: crate::Trailer + core::fmt::Debug,
+    {
+      fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        $debug_live(&self.0, f)
+      }
+    }
+
+    impl<'a, K, V, C, T> core::fmt::Debug for Entry<'a, K, V, C, T, true>
+    where
+      K: keyway::Stored + ?Sized,
+      V: keyway::Stored + ?Sized,
+      K::View<'a>: core::fmt::Debug,
+      V::View<'a>: core::fmt::Debug,
+      T: crate::Trailer + core::fmt::Debug,
+    {
+      fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        $debug_all(&self.0, f)
+      }
+    }
+
+    impl<'a, K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool>
+      Entry<'a, K, V, C, T, ALL>
+    {
+      /// Returns the decoded key of this entry.
+      #[inline]
+      #[must_use]
+      pub fn key(&self) -> K::View<'a>
+      where
+        K: keyway::Stored,
+      {
+        self.0.key()
+      }
+
+      /// Returns the trailer stored with this entry's value (or removal).
+      #[inline]
+      #[must_use]
+      pub fn trailer(&self) -> T {
+        self.0.trailer()
+      }
+
+      /// Returns whether this entry's trailer is valid at the view's observation time.
+      #[inline]
+      #[must_use]
+      pub fn is_valid(&self) -> bool {
+        self.0.is_valid()
+      }
+
+      /// Returns the next entry in the same view, preserving its version and observation time.
+      #[inline]
+      #[must_use]
+      pub fn next(&self) -> Option<Self>
+      where
+        C: crate::KeyOrder<K>,
+      {
+        self.0.next().map(Self)
+      }
+
+      /// Returns the previous entry in the same view, preserving its version and observation time.
+      #[inline]
+      #[must_use]
+      pub fn prev(&self) -> Option<Self>
+      where
+        C: crate::KeyOrder<K>,
+      {
+        self.0.prev().map(Self)
+      }
+    }
+
+    $(
+      impl<K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool>
+        Entry<'_, K, V, C, T, ALL>
+      {
+        /// Returns the version of this entry.
+        #[inline]
+        #[must_use]
+        pub fn $has_ver(&self) -> u64 {
+          self.0.version()
+        }
+      }
+    )?
+
+    impl<'a, K: ?Sized, V: keyway::Stored + ?Sized, C, T: crate::Trailer>
+      Entry<'a, K, V, C, T, false>
+    {
+      /// Returns the decoded value of this entry.
+      #[inline]
+      #[must_use]
+      pub fn value(&self) -> V::View<'a> {
+        self.0.value()
+      }
+    }
+
+    impl<'a, K: ?Sized, V: ?Sized, C, T: crate::Trailer> Entry<'a, K, V, C, T, true> {
+      /// Returns the decoded value of this entry, or `None` if it is a removal.
+      #[inline]
+      #[must_use]
+      pub fn value(&self) -> Option<V::View<'a>>
+      where
+        V: keyway::Stored,
+      {
+        self.0.value()
+      }
+
+      /// Returns `true` if this entry is a removal.
+      #[inline]
+      #[must_use]
+      pub fn is_removed(&self) -> bool {
+        self.0.is_removed()
+      }
+    }
+
+    /// A double-ended iterator over the entries of a [`SkipMap`] or [`View`].
+    pub struct Iter<
+      'a,
+      K: ?Sized = [u8],
+      V: ?Sized = [u8],
+      C = keyway::Ascend,
+      T: crate::Trailer = (),
+      const ALL: bool = false,
+    >(pub(crate) crate::entries::CoreIter<'a, K, V, C, T, $mem, $snap, $versions, ALL>);
+
+    impl<K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool> Clone
+      for Iter<'_, K, V, C, T, ALL>
+    {
+      #[inline]
+      fn clone(&self) -> Self {
+        Self(self.0.clone())
+      }
+    }
+
+    impl<'a, K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool>
+      Iter<'a, K, V, C, T, ALL>
+    {
+      /// Returns the entry yielded most recently from the front, or `None` before the first step
+      /// from the front or once the walk has reached its end from either side.
+      #[inline]
+      #[must_use]
+      pub fn front(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
+        self.0.front().map(Entry)
+      }
+
+      /// Returns the entry yielded most recently from the back, or `None` before the first step
+      /// from the back or once the walk has reached its end from either side.
+      #[inline]
+      #[must_use]
+      pub fn back(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
+        self.0.back().map(Entry)
+      }
+
+      /// Repositions the iterator at the first entry satisfying `bound` and returns it.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the map.
+      ///
+      /// If no entry satisfies `bound`, both `next` and `next_back` return `None` until the next
+      /// seek.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
+      #[inline]
+      pub fn seek_lower_bound(
+        &mut self,
+        bound: core::ops::Bound<K::View<'_>>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        self.0.seek_lower_bound(bound).map(Entry)
+      }
+
+      /// Repositions the iterator at the last entry satisfying `bound` and returns it.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the map. To step towards the beginning instead,
+      /// use [`Entry::prev`].
+      ///
+      /// If no entry satisfies `bound`, both `next` and `next_back` return `None` until the next
+      /// seek.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
+      #[inline]
+      pub fn seek_upper_bound(
+        &mut self,
+        bound: core::ops::Bound<K::View<'_>>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        self.0.seek_upper_bound(bound).map(Entry)
+      }
+
+      /// Repositions the iterator at the first entry satisfying `bound`, asking `C` at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the map.
+      ///
+      /// If no entry satisfies `bound`, both `next` and `next_back` return `None` until the next
+      /// seek.
+      #[inline]
+      pub fn seek_lower_bound_by<Q: Copy>(
+        &mut self,
+        bound: core::ops::Bound<Q>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+      {
+        self.0.seek_lower_bound_by(bound).map(Entry)
+      }
+
+      /// Repositions the iterator at the last entry satisfying `bound`, asking `C` at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the map. To step towards the beginning instead,
+      /// use [`Entry::prev`].
+      ///
+      /// If no entry satisfies `bound`, both `next` and `next_back` return `None` until the next
+      /// seek.
+      #[inline]
+      pub fn seek_upper_bound_by<Q: Copy>(
+        &mut self,
+        bound: core::ops::Bound<Q>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+      {
+        self.0.seek_upper_bound_by(bound).map(Entry)
+      }
+    }
+
+    impl<'a, K: ?Sized, V: ?Sized, C: crate::KeyOrder<K>, T: crate::Trailer, const ALL: bool>
+      Iterator for Iter<'a, K, V, C, T, ALL>
+    {
+      type Item = Entry<'a, K, V, C, T, ALL>;
+
+      #[inline]
+      fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Entry)
+      }
+    }
+
+    impl<K: ?Sized, V: ?Sized, C: crate::KeyOrder<K>, T: crate::Trailer, const ALL: bool>
+      DoubleEndedIterator for Iter<'_, K, V, C, T, ALL>
+    {
+      #[inline]
+      fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(Entry)
+      }
+    }
+
+    impl<K: ?Sized, V: ?Sized, C: crate::KeyOrder<K>, T: crate::Trailer, const ALL: bool>
+      core::iter::FusedIterator for Iter<'_, K, V, C, T, ALL>
+    {
+    }
+
+    /// A double-ended iterator over a key range in a [`SkipMap`] or [`View`].
+    pub struct Range<
+      'a,
+      K: ?Sized = [u8],
+      V: ?Sized = [u8],
+      C = keyway::Ascend,
+      T: crate::Trailer = (),
+      const ALL: bool = false,
+    >(pub(crate) crate::entries::CoreRange<'a, K, V, C, T, $mem, $snap, $versions, ALL>);
+
+    impl<K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool> Clone
+      for Range<'_, K, V, C, T, ALL>
+    {
+      #[inline]
+      fn clone(&self) -> Self {
+        Self(self.0.clone())
+      }
+    }
+
+    impl<'a, K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool>
+      Range<'a, K, V, C, T, ALL>
+    {
+      /// Returns the entry yielded most recently from the front, or `None` before the first step
+      /// from the front or once the walk has reached its end from either side.
+      #[inline]
+      #[must_use]
+      pub fn front(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
+        self.0.front().map(Entry)
+      }
+
+      /// Returns the entry yielded most recently from the back, or `None` before the first step
+      /// from the back or once the walk has reached its end from either side.
+      #[inline]
+      #[must_use]
+      pub fn back(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
+        self.0.back().map(Entry)
+      }
+
+      /// Repositions the range iterator at the first in-range entry satisfying `bound`.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
+      #[inline]
+      pub fn seek_lower_bound(
+        &mut self,
+        bound: core::ops::Bound<K::View<'_>>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        self.0.seek_lower_bound(bound).map(Entry)
+      }
+
+      /// Repositions the range iterator at the last in-range entry satisfying `bound`.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range. To step towards the beginning instead,
+      /// use [`Entry::prev`]. It does not know the range, and neither does [`Entry::next`]: both go
+      /// on past its ends.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
+      #[inline]
+      pub fn seek_upper_bound(
+        &mut self,
+        bound: core::ops::Bound<K::View<'_>>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        self.0.seek_upper_bound(bound).map(Entry)
+      }
+
+      /// Repositions the range iterator at the first in-range entry satisfying `bound`, asking `C`
+      /// at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
+      #[inline]
+      pub fn seek_lower_bound_by<Q: Copy>(
+        &mut self,
+        bound: core::ops::Bound<Q>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+      {
+        self.0.seek_lower_bound_by(bound).map(Entry)
+      }
+
+      /// Repositions the range iterator at the last in-range entry satisfying `bound`, asking `C`
+      /// at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range. To step towards the beginning instead,
+      /// use [`Entry::prev`]. It does not know the range, and neither does [`Entry::next`]: both go
+      /// on past its ends.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
+      #[inline]
+      pub fn seek_upper_bound_by<Q: Copy>(
+        &mut self,
+        bound: core::ops::Bound<Q>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+      {
+        self.0.seek_upper_bound_by(bound).map(Entry)
+      }
+    }
+
+    impl<'a, K: ?Sized, V: ?Sized, C: crate::KeyOrder<K>, T: crate::Trailer, const ALL: bool>
+      Iterator for Range<'a, K, V, C, T, ALL>
+    {
+      type Item = Entry<'a, K, V, C, T, ALL>;
+
+      #[inline]
+      fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Entry)
+      }
+    }
+
+    impl<K: ?Sized, V: ?Sized, C: crate::KeyOrder<K>, T: crate::Trailer, const ALL: bool>
+      DoubleEndedIterator for Range<'_, K, V, C, T, ALL>
+    {
+      #[inline]
+      fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(Entry)
+      }
+    }
+
+    impl<K: ?Sized, V: ?Sized, C: crate::KeyOrder<K>, T: crate::Trailer, const ALL: bool>
+      core::iter::FusedIterator for Range<'_, K, V, C, T, ALL>
+    {
+    }
+
+    /// A double-ended iterator over a comparator-query range returned by `range_by`.
+    ///
+    /// Decodes each visited key and asks `C` at every step.
+    pub struct RangeBy<
+      'a,
+      K: ?Sized,
+      V: ?Sized,
+      C,
+      Q,
+      T: crate::Trailer = (),
+      const ALL: bool = false,
+    >(pub(crate) crate::entries::CoreRangeBy<'a, K, V, C, Q, T, $mem, $snap, $versions, ALL>);
+
+    impl<K: ?Sized, V: ?Sized, C, Q: Clone, T: crate::Trailer, const ALL: bool> Clone
+      for RangeBy<'_, K, V, C, Q, T, ALL>
+    {
+      #[inline]
+      fn clone(&self) -> Self {
+        Self(self.0.clone())
+      }
+    }
+
+    impl<'a, K: ?Sized, V: ?Sized, C, Q, T: crate::Trailer, const ALL: bool>
+      RangeBy<'a, K, V, C, Q, T, ALL>
+    {
+      /// Returns the entry yielded most recently from the front, or `None` before the first step
+      /// from the front or once the walk has reached its end from either side.
+      #[inline]
+      #[must_use]
+      pub fn front(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
+        self.0.front().map(Entry)
+      }
+
+      /// Returns the entry yielded most recently from the back, or `None` before the first step
+      /// from the back or once the walk has reached its end from either side.
+      #[inline]
+      #[must_use]
+      pub fn back(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
+        self.0.back().map(Entry)
+      }
+
+      /// Repositions the range iterator at the first in-range entry satisfying `bound`.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
+      #[inline]
+      pub fn seek_lower_bound(
+        &mut self,
+        bound: core::ops::Bound<K::View<'_>>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        Q: Copy,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+      {
+        self.0.seek_lower_bound(bound).map(Entry)
+      }
+
+      /// Repositions the range iterator at the last in-range entry satisfying `bound`.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range. To step towards the beginning instead,
+      /// use [`Entry::prev`]. It does not know the range, and neither does [`Entry::next`]: both go
+      /// on past its ends.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
+      ///
+      /// # Panics
+      ///
+      /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
+      /// `None`).
+      #[inline]
+      pub fn seek_upper_bound(
+        &mut self,
+        bound: core::ops::Bound<K::View<'_>>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        Q: Copy,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+      {
+        self.0.seek_upper_bound(bound).map(Entry)
+      }
+
+      /// Repositions the range iterator at the first in-range entry satisfying `bound`, asking `C`
+      /// at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
+      #[inline]
+      pub fn seek_lower_bound_by<Q2: Copy>(
+        &mut self,
+        bound: core::ops::Bound<Q2>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        Q: Copy,
+        C: crate::KeyOrder<K>
+          + for<'k> keyway::Comparator<K::View<'k>, Q>
+          + for<'k> keyway::Comparator<K::View<'k>, Q2>,
+      {
+        self.0.seek_lower_bound_by(bound).map(Entry)
+      }
+
+      /// Repositions the range iterator at the last in-range entry satisfying `bound`, asking `C`
+      /// at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range. To step towards the beginning instead,
+      /// use [`Entry::prev`]. It does not know the range, and neither does [`Entry::next`]: both go
+      /// on past its ends.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
+      #[inline]
+      pub fn seek_upper_bound_by<Q2: Copy>(
+        &mut self,
+        bound: core::ops::Bound<Q2>,
+      ) -> Option<Entry<'a, K, V, C, T, ALL>>
+      where
+        K: keyway::Stored,
+        Q: Copy,
+        C: crate::KeyOrder<K>
+          + for<'k> keyway::Comparator<K::View<'k>, Q>
+          + for<'k> keyway::Comparator<K::View<'k>, Q2>,
+      {
+        self.0.seek_upper_bound_by(bound).map(Entry)
+      }
+    }
+
+    impl<
+        'a,
+        K: keyway::Stored + ?Sized,
+        V: ?Sized,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+        Q: Copy,
+        T: crate::Trailer,
+        const ALL: bool,
+      > Iterator for RangeBy<'a, K, V, C, Q, T, ALL>
+    {
+      type Item = Entry<'a, K, V, C, T, ALL>;
+
+      #[inline]
+      fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Entry)
+      }
+    }
+
+    impl<
+        K: keyway::Stored + ?Sized,
+        V: ?Sized,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+        Q: Copy,
+        T: crate::Trailer,
+        const ALL: bool,
+      > DoubleEndedIterator for RangeBy<'_, K, V, C, Q, T, ALL>
+    {
+      #[inline]
+      fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(Entry)
+      }
+    }
+
+    impl<
+        K: keyway::Stored + ?Sized,
+        V: ?Sized,
+        C: crate::KeyOrder<K> + for<'k> keyway::Comparator<K::View<'k>, Q>,
+        Q: Copy,
+        T: crate::Trailer,
+        const ALL: bool,
+      > core::iter::FusedIterator for RangeBy<'_, K, V, C, Q, T, ALL>
+    {
+    }
+  };
+}
+
+pub(crate) use define_entries;

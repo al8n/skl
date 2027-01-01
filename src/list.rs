@@ -13,7 +13,7 @@ use core::{
   sync::atomic::Ordering::{Acquire, Relaxed, Release},
 };
 
-use rarena_allocator::offset::{Allocator, Error as ArenaError};
+use rarena_allocator::segment::{AnySegment, Error as ArenaError};
 
 #[doc(hidden)]
 pub mod bench;

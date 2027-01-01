@@ -4,11 +4,11 @@
 
 use core::alloc::Layout;
 
-use rarena_allocator::offset::{
-  Allocator, Error as ArenaError, LayoutError, Options as ArenaOptions,
+use rarena_allocator::segment::{
+  AnySegment, Error as ArenaError, LayoutError, SegmentOptions as ArenaOptions,
 };
 
-pub use rarena_allocator::offset::Freelist;
+pub use rarena_allocator::segment::Freelist;
 
 use crate::error::Error;
 
@@ -362,7 +362,7 @@ impl Options {
   }
 
   /// Allocates a heap arena matching these options.
-  pub(crate) fn alloc_arena<A: Allocator>(self) -> Result<A, Error> {
+  pub(crate) fn alloc_arena<A: AnySegment>(self) -> Result<A, Error> {
     let opts = self.to_arena_options()?;
     opts.alloc::<A>().map_err(|err| match err {
       ArenaError::InsufficientSpace { .. } => Error::ArenaTooSmall,

@@ -9,7 +9,7 @@
 - Drop the `among`, `arbitrary-int`, `bitflags`, `dbutils`, `either`, `paste`, and `viewit` dependencies.
 - Replace `rand::rng()` ChaCha12 CSPRNG with a fast `no_std`-compatible PRNG (`xorshift64*` thread-local under `std`, lock-free `AtomicU64` + `SplitMix64` under `no_std`) and drop `rand`/`getrandom` dependencies.
 - Add portable deterministic cross-arch ABBA and Valgrind Callgrind (`Ir`/`D1mr`/`DLmr`) benchmark suite and CI workflow.
-- **Breaking**: Move to `rarena-allocator` 0.8 (`offset` allocator).
+- **Breaking**: Move to `rarena-allocator` 0.7 (`segment`).
 
 ## 0.22
 

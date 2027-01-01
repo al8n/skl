@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-pub use rarena_allocator::offset::Error as ArenaError;
+pub use rarena_allocator::segment::Error as ArenaError;
 
 /// Error type for skip map operations.
 #[derive(Debug)]
@@ -97,9 +97,9 @@ impl From<ArenaError> for Error {
   }
 }
 
-impl From<rarena_allocator::offset::LayoutError> for Error {
+impl From<rarena_allocator::segment::LayoutError> for Error {
   #[inline]
-  fn from(e: rarena_allocator::offset::LayoutError) -> Self {
+  fn from(e: rarena_allocator::segment::LayoutError) -> Self {
     Self::Arena(ArenaError::Layout(e))
   }
 }

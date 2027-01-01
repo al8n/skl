@@ -21,6 +21,8 @@ The `generic`, `dynamic`, `unique`, and `multiple_version` module trees — alon
 
 All four types are `Clone` (cheap handle clone) and share the same `Entry`, `View`, `Iter`, `Range`, and `RangeBy` shapes.
 
+A seek that finds nothing now ends the walk: `next` and `next_back` return `None` until the next seek. In 0.22 both started over from their ends of the map.
+
 ---
 
 ## 2. Explicit byte capacity, `Options`, and `Builder`
@@ -42,6 +44,7 @@ let map: SkipMap<str, u64> = Builder::from(opts).alloc()?;
 ```
 
 - When the arena runs out of room, write operations return `Err(Error::Full { needs, left })` and leave the map unchanged.
+- `Error` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
 - `SkipMap::most(key_len, value_len)` gives the worst-case byte budget for a single entry.
 - Node heights are derived deterministically from a per-list seed and each node's arena offset (set `Options::with_seed` for reproducible layouts across runs).
 

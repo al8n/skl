@@ -16,10 +16,21 @@ mod sealed {
 
   pub trait Construct<C>: Sized {
     fn alloc(options: Options, comparator: C) -> Result<Self, Error>;
+
+    /// # Safety
+    /// As for [`Builder::map`](super::Builder::map) and [`Builder::map_mut`](super::Builder::map_mut).
+    #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+    #[allow(unsafe_code, reason = "the caller vouches for the file")]
+    unsafe fn open(
+      options: Options,
+      comparator: C,
+      path: &std::path::Path,
+      writing: bool,
+    ) -> Result<(Self, crate::Found), Error>;
   }
 }
 
-/// A skip map type that can be allocated by a [`Builder`].
+/// A skip map type that can be made by a [`Builder`].
 ///
 /// Implemented for [`SkipMap`](crate::SkipMap),
 /// [`versioned::SkipMap`](crate::versioned::SkipMap),
@@ -29,57 +40,40 @@ pub trait Build<C>: sealed::Construct<C> {}
 
 impl<C, T: sealed::Construct<C>> Build<C> for T {}
 
-impl<K, V, C, T> sealed::Construct<C> for crate::SkipMap<K, V, C, T>
-where
-  K: Stored + ?Sized,
-  V: Stored + ?Sized,
-  C: KeyOrder<K>,
-  T: Trailer,
-{
-  #[inline]
-  fn alloc(options: Options, comparator: C) -> Result<Self, Error> {
-    Self::alloc_with_options(options, comparator)
-  }
+macro_rules! construct {
+  ($($map:ty),+ $(,)?) => {$(
+    impl<K, V, C, T> sealed::Construct<C> for $map
+    where
+      K: Stored + ?Sized,
+      V: Stored + ?Sized,
+      C: KeyOrder<K>,
+      T: Trailer,
+    {
+      #[inline]
+      fn alloc(options: Options, comparator: C) -> Result<Self, Error> {
+        Self::alloc_with_options(options, comparator)
+      }
+
+      #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+      #[allow(unsafe_code, reason = "the caller vouches for the file")]
+      unsafe fn open(
+        options: Options,
+        comparator: C,
+        path: &std::path::Path,
+        writing: bool,
+      ) -> Result<(Self, crate::Found), Error> {
+        Self::open_with_options(options, comparator, path, writing)
+      }
+    }
+  )+};
 }
 
-impl<K, V, C, T> sealed::Construct<C> for crate::unsync::SkipMap<K, V, C, T>
-where
-  K: Stored + ?Sized,
-  V: Stored + ?Sized,
-  C: KeyOrder<K>,
-  T: Trailer,
-{
-  #[inline]
-  fn alloc(options: Options, comparator: C) -> Result<Self, Error> {
-    Self::alloc_with_options(options, comparator)
-  }
-}
-
-impl<K, V, C, T> sealed::Construct<C> for crate::versioned::SkipMap<K, V, C, T>
-where
-  K: Stored + ?Sized,
-  V: Stored + ?Sized,
-  C: KeyOrder<K>,
-  T: Trailer,
-{
-  #[inline]
-  fn alloc(options: Options, comparator: C) -> Result<Self, Error> {
-    Self::alloc_with_options(options, comparator)
-  }
-}
-
-impl<K, V, C, T> sealed::Construct<C> for crate::unsync::versioned::SkipMap<K, V, C, T>
-where
-  K: Stored + ?Sized,
-  V: Stored + ?Sized,
-  C: KeyOrder<K>,
-  T: Trailer,
-{
-  #[inline]
-  fn alloc(options: Options, comparator: C) -> Result<Self, Error> {
-    Self::alloc_with_options(options, comparator)
-  }
-}
+construct!(
+  crate::SkipMap<K, V, C, T>,
+  crate::unsync::SkipMap<K, V, C, T>,
+  crate::versioned::SkipMap<K, V, C, T>,
+  crate::unsync::versioned::SkipMap<K, V, C, T>,
+);
 
 /// A builder for constructing an arena-backed skip map with custom [`Options`] and comparator.
 ///
@@ -93,7 +87,6 @@ where
 /// use skl::{Builder, Freelist, SkipMap};
 ///
 /// let map: SkipMap<str, u64> = Builder::new(64 * 1024)
-///   .with_reserved(8)
 ///   .with_freelist(Freelist::Pessimistic)
 ///   .alloc()?;
 /// map.insert("ada", 36)?;
@@ -180,7 +173,7 @@ impl<C> Builder<C> {
   /// ```rust
   /// use skl::{keyway::Descend, Builder, Options, SkipMap};
   ///
-  /// let opts = Options::new(64 * 1024).with_reserved(8);
+  /// let opts = Options::new(64 * 1024).with_seed(8);
   /// let map = Builder::from_options(opts, Descend).alloc::<SkipMap<str, u64, Descend>>()?;
   /// map.insert("a", 1)?;
   /// assert_eq!(map.get("a").map(|entry| entry.value()), Some(1));
@@ -249,23 +242,6 @@ impl<C> Builder<C> {
     self.options.maximum_alignment()
   }
 
-  /// Sets the number of reserved bytes placed before the arena's data region.
-  ///
-  /// See [`Options::with_reserved`].
-  #[inline]
-  #[must_use]
-  pub const fn with_reserved(mut self, reserved: u32) -> Self {
-    self.options = self.options.with_reserved(reserved);
-    self
-  }
-
-  /// Returns the configured number of reserved bytes before the arena's data region.
-  #[inline]
-  #[must_use]
-  pub const fn reserved(&self) -> u32 {
-    self.options.reserved()
-  }
-
   /// Sets the [`Freelist`] policy of the underlying arena.
   ///
   /// See [`Options::with_freelist`].
@@ -283,7 +259,7 @@ impl<C> Builder<C> {
     self.options.freelist()
   }
 
-  /// Sets whether to lock the arena's metadata page in memory when backed by a memory map.
+  /// Sets whether the first page of a file stays in memory (`mlock`).
   ///
   /// See [`Options::with_lock_meta`].
   #[inline]
@@ -293,14 +269,14 @@ impl<C> Builder<C> {
     self
   }
 
-  /// Returns whether metadata page locking is enabled.
+  /// Returns whether the first page of a file stays in memory.
   #[inline]
   #[must_use]
   pub const fn lock_meta(&self) -> bool {
     self.options.lock_meta()
   }
 
-  /// Sets the application-defined magic version stored with the arena.
+  /// Sets a number of your own for what is in the map. A file is opened with the same number only.
   ///
   /// See [`Options::with_magic_version`].
   #[inline]
@@ -310,7 +286,7 @@ impl<C> Builder<C> {
     self
   }
 
-  /// Returns the configured application-defined magic version.
+  /// Returns your own number for what is in the map.
   #[inline]
   #[must_use]
   pub const fn magic_version(&self) -> u16 {
@@ -420,6 +396,163 @@ impl<C> Builder<C> {
   }
 }
 
+#[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
+impl<C> Builder<C> {
+  /// Opens the map in the file at `path` for reading and writing. If there is no file, this makes one
+  /// with an empty map. [`Found`](crate::Found) says what was there.
+  ///
+  /// The file is mapped into memory. So an entry is in the file as soon as it is in the map, and it
+  /// stays there when the program ends. A new file has the capacity of this builder. An old one is
+  /// made longer if it has less, and never shorter.
+  ///
+  /// Most systems give a file room on the disk only where something is written to it. If the disk is
+  /// full at that moment, they end the program. And whoever drops the last handle to the map waits
+  /// until the disk has the file. That is no [`flush`](crate::SkipMap::flush): nobody hears of an
+  /// error there.
+  ///
+  /// Two options belong to the file, and it is opened with the same ones each time: the
+  /// [magic version](Options::with_magic_version), and whether there is a
+  /// [free list](Options::with_freelist).
+  ///
+  /// # What is in the file after an end
+  ///
+  /// - **If the program has ended,** in whatever way: every entry whose insert had returned. An insert
+  ///   in the middle of which it was killed has happened or it has not. Some counts can be behind, and
+  ///   this puts them right with one walk through all entries, unless the map was flushed.
+  /// - **If the power was gone, or the system has crashed:** the whole map, if nobody has written to it
+  ///   since a [`flush`](crate::SkipMap::flush) had returned. **Otherwise nothing is promised.** The disk
+  ///   has some of the newer pages and not the others, and an entry can have lost its bytes.
+  ///
+  /// The file does not know which of the two it was, and [`Found::Flushed`](crate::Found::Flushed) does
+  /// not say it either. So the program has to know, and if it is in doubt, it makes the map anew. There
+  /// are two uses without a doubt:
+  ///
+  /// - **A map that outlives a restart of its program.** If the file is in memory, as in `/dev/shm`, the
+  ///   map is as fast as one without a file, and a loss of power takes all of it.
+  /// - **A map that is built once and then read,** by [`map`](Self::map). Build it under another name,
+  ///   flush it, and then rename the file. So whoever finds a file of that name finds a whole map.
+  ///
+  /// # Errors
+  ///
+  /// - [`Error::Mismatch`] if the file has another kind of map, or none.
+  /// - [`Error::Damaged`] if the walk comes to something that cannot be. It looks at the places of the
+  ///   entries and not at what is in them, which [`check`](crate::SkipMap::check) does.
+  /// - [`Error::ArenaTooSmall`] if the capacity is too small for a map.
+  /// - [`Error::IO`] if the system refuses the file, if it is none of this crate, or if only the file or
+  ///   only this builder has a free list.
+  ///
+  /// # Safety
+  ///
+  /// The map trusts the bytes of the file and hands out references to them. So the caller promises:
+  ///
+  /// - Nobody else changes the file as long as the map is there, or a clone or a writer of it. Another
+  ///   map of the same file, also in this program, counts as somebody else.
+  /// - If the file has a map, this crate has written it, for the same `K`, `V`, `C` and `T`. The file
+  ///   knows the name of the order, the size of a trailer, and whether there are versions. It does not
+  ///   know the types, and an order in [`By`](crate::By) has no name.
+  /// - No power was lost in a way that leaves the map in doubt, as it is said above.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// use skl::{Builder, Found, SkipMap};
+  ///
+  /// # let dir = std::env::temp_dir().join(format!("skl-map-mut-{}", std::process::id()));
+  /// # std::fs::create_dir_all(&dir)?;
+  /// # let path = dir.join("state");
+  /// // SAFETY: Only this program uses the file, and only for this type of map.
+  /// let (map, found) = unsafe { Builder::new(1 << 16).map_mut::<SkipMap<str, u64>>(&path)? };
+  /// assert_eq!(found, Found::New);
+  /// map.insert("ada", 36)?;
+  /// drop(map);
+  ///
+  /// // Later, in a program that was started again.
+  /// // SAFETY: As above, and the system has not stopped in the meantime.
+  /// let (map, found) = unsafe { Builder::new(1 << 16).map_mut::<SkipMap<str, u64>>(&path)? };
+  /// assert_eq!(found, Found::Unflushed);
+  /// assert_eq!(map.get("ada").unwrap().value(), 36);
+  /// # drop(map);
+  /// # std::fs::remove_dir_all(&dir)?;
+  /// # Ok::<(), skl::Error>(())
+  /// ```
+  #[allow(unsafe_code, reason = "the caller vouches for the file")]
+  pub unsafe fn map_mut<M>(
+    self,
+    path: impl AsRef<std::path::Path>,
+  ) -> Result<(M, crate::Found), Error>
+  where
+    M: Build<C>,
+  {
+    <M as sealed::Construct<C>>::open(self.options, self.comparator, path.as_ref(), true)
+  }
+
+  /// Opens the map in the file at `path` for reading only.
+  ///
+  /// Any number of programs can have the same file open like this, and they share its memory. The map
+  /// is as large as the file, whatever the capacity of this builder is.
+  ///
+  /// The map refuses every change: inserts and removals return [`Error::read_only`]. Where there is
+  /// no place for an error, they panic: a removal from a map without versions and trailers, and
+  /// whoever asks for a writer.
+  ///
+  /// The file is taken as it is. If its last program was killed, [`len`](crate::SkipMap::len) can be a
+  /// few entries short. Everything else is there.
+  ///
+  /// This exists only where a processor reads 64 bits at once. Others may have to write where they
+  /// read a link, and this memory cannot be written to.
+  ///
+  /// # Errors
+  ///
+  /// As for [`map_mut`](Self::map_mut), but a file that is not there is an error, and it does not
+  /// matter who has a free list: nobody takes memory.
+  ///
+  /// # Safety
+  ///
+  /// - Nobody changes the file as long as the map is there, or a clone of it.
+  /// - The file has a map of the same type, and no doubt about it, as for [`map_mut`](Self::map_mut).
+  ///   Otherwise call [`check`](crate::SkipMap::check) before anything else. Unless it returns `Ok`,
+  ///   nothing may be done with the map but to drop it.
+  ///
+  /// # Example
+  ///
+  /// ```rust
+  /// use skl::{Builder, SkipMap, State};
+  ///
+  /// # let dir = std::env::temp_dir().join(format!("skl-map-{}", std::process::id()));
+  /// # std::fs::create_dir_all(&dir)?;
+  /// # let (path, unfinished) = (dir.join("table"), dir.join("table.new"));
+  /// // SAFETY: Nobody else knows the file before it has its name.
+  /// let (map, _) = unsafe { Builder::new(1 << 16).map_mut::<SkipMap<str, u64>>(&unfinished)? };
+  /// map.insert("ada", 36)?;
+  /// map.insert("grace", 45)?;
+  /// map.flush()?;
+  /// drop(map);
+  /// std::fs::rename(&unfinished, &path)?;
+  ///
+  /// // In any other program.
+  /// // SAFETY: Nobody changes a file that has this name.
+  /// let map = unsafe { Builder::new(0).map::<SkipMap<str, u64>>(&path)? };
+  /// assert_eq!(map.get("grace").unwrap().value(), 45);
+  /// assert_eq!(map.check().unwrap(), State::Flushed);
+  /// # drop(map);
+  /// # std::fs::remove_dir_all(&dir)?;
+  /// # Ok::<(), skl::Error>(())
+  /// ```
+  // Here the processor reads a link with one instruction that writes nothing. The standard library
+  // promises that for a `Relaxed` load of 64 bits on these targets, and an `Acquire` load differs from
+  // it only in what has to come after it. Elsewhere a load can be a compare and exchange, which writes.
+  #[cfg(target_pointer_width = "64")]
+  #[allow(unsafe_code, reason = "the caller vouches for the file")]
+  pub unsafe fn map<M>(self, path: impl AsRef<std::path::Path>) -> Result<M, Error>
+  where
+    M: Build<C>,
+  {
+    <M as sealed::Construct<C>>::open(self.options, self.comparator, path.as_ref(), false)
+      .map(|(map, _)| map)
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use std::vec::Vec;
@@ -489,7 +622,6 @@ mod tests {
   fn builder_options_roundtrip() {
     let opts = Options::new(8192)
       .with_maximum_alignment(256)
-      .with_reserved(16)
       .with_freelist(Freelist::Pessimistic)
       .with_lock_meta(true)
       .with_magic_version(11)
@@ -499,7 +631,6 @@ mod tests {
     assert_eq!(builder.options(), &opts);
     assert_eq!(builder.capacity(), 8192);
     assert_eq!(builder.maximum_alignment(), 256);
-    assert_eq!(builder.reserved(), 16);
     assert_eq!(builder.freelist(), Freelist::Pessimistic);
     assert!(builder.lock_meta());
     assert_eq!(builder.magic_version(), 11);
@@ -512,14 +643,12 @@ mod tests {
       .with_options(opts)
       .with_capacity(16_384)
       .with_maximum_alignment(512)
-      .with_reserved(32)
       .with_freelist(Freelist::Optimistic)
       .with_lock_meta(false)
       .with_magic_version(22)
       .with_zeroed(false);
     assert_eq!(updated.capacity(), 16_384);
     assert_eq!(updated.maximum_alignment(), 512);
-    assert_eq!(updated.reserved(), 32);
     assert_eq!(updated.freelist(), Freelist::Optimistic);
     assert!(!updated.lock_meta());
     assert_eq!(updated.magic_version(), 22);
@@ -554,42 +683,30 @@ mod tests {
   }
 
   #[test]
-  fn alignment_reserved_magic_and_zeroed_apply() {
+  fn alignment_and_zeroed_apply() {
     for align in [128, 256, 512, 4096] {
       let opts = Options::new(16 * 1024)
         .with_maximum_alignment(align)
-        .with_reserved(32)
-        .with_magic_version(0x1234)
         .with_lock_meta(true);
 
       let s: SkipMap = Builder::from(opts).alloc().unwrap();
       assert!(s.arena().raw_ptr().addr().is_multiple_of(align));
-      assert_eq!(s.arena().reserved_bytes(), 32);
-      assert_eq!(s.arena().reserved_slice(), &[0u8; 32]);
-      assert_eq!(s.arena().magic_version(), 0x1234);
       s.insert(b"k", b"v").unwrap();
       assert_eq!(s.get(b"k").unwrap().value(), b"v");
       s.check().unwrap();
 
       let u: unsync::SkipMap = Builder::from(opts).alloc().unwrap();
       assert!(u.arena().raw_ptr().addr().is_multiple_of(align));
-      assert_eq!(u.arena().reserved_bytes(), 32);
-      assert_eq!(u.arena().reserved_slice(), &[0u8; 32]);
-      assert_eq!(u.arena().magic_version(), 0x1234);
       u.insert(b"k", b"v").unwrap();
       u.check().unwrap();
 
       let vs: versioned::SkipMap = Builder::from(opts).alloc().unwrap();
       assert!(vs.arena().raw_ptr().addr().is_multiple_of(align));
-      assert_eq!(vs.arena().reserved_bytes(), 32);
-      assert_eq!(vs.arena().magic_version(), 0x1234);
       vs.insert(1, b"k", b"v").unwrap();
       vs.check().unwrap();
 
       let vu: unsync::versioned::SkipMap = Builder::from(opts).alloc().unwrap();
       assert!(vu.arena().raw_ptr().addr().is_multiple_of(align));
-      assert_eq!(vu.arena().reserved_bytes(), 32);
-      assert_eq!(vu.arena().magic_version(), 0x1234);
       vu.insert(1, b"k", b"v").unwrap();
       vu.check().unwrap();
     }
@@ -664,13 +781,7 @@ mod tests {
       Err(Error::ArenaTooSmall)
     ));
     assert!(matches!(
-      Builder::new(4096).with_reserved(4096).alloc::<SkipMap>(),
-      Err(Error::ArenaTooSmall)
-    ));
-    assert!(matches!(
-      Builder::new(4096)
-        .with_reserved(3900)
-        .alloc::<versioned::SkipMap>(),
+      Builder::new(500).alloc::<versioned::SkipMap>(),
       Err(Error::ArenaTooSmall)
     ));
 
@@ -706,7 +817,6 @@ mod tests {
     desc.check().unwrap();
 
     let nums = Builder::with_comparator(16 * 1024, By(Natural))
-      .with_reserved(8)
       .alloc::<SkipMap<LeU64, u64, _>>()
       .unwrap();
     for n in [1000u64, 2, 256, 1] {

@@ -2,6 +2,59 @@
 
 pub use rarena_allocator::segment::Error as ArenaError;
 
+pub use crate::list::Damage;
+
+/// In what a file differs from the map that it was opened as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Mismatch {
+  /// The file has no map that this version can read. It is from another version of this crate, or
+  /// from a machine that has the bytes of its numbers in the other order, or no map at all.
+  Format,
+  /// The map has another [magic version](crate::Options::with_magic_version). This is the one in the
+  /// file.
+  MagicVersion(u16),
+  /// The entries have versions in only one of the two.
+  Versions,
+  /// The trailers have another size. This is the one in the file.
+  Trailer(u32),
+  /// The keys are in another order. This is its [name](crate::Order::name) in the file, or the first
+  /// 80 bytes of it. An order in [`By`](crate::By) has none.
+  Order(Option<std::boxed::Box<str>>),
+}
+
+impl core::fmt::Display for Mismatch {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Format => write!(
+        f,
+        "the file has no map that this version of the crate can read"
+      ),
+      Self::MagicVersion(found) => write!(
+        f,
+        "the map in the file has the magic version {found}, and this one has another"
+      ),
+      Self::Versions => write!(
+        f,
+        "either the map in the file or this one has versions, and the other has none"
+      ),
+      Self::Trailer(size) => write!(
+        f,
+        "the entries in the file have trailers of {size} bytes, and those of this map do not"
+      ),
+      Self::Order(Some(name)) => {
+        write!(f, "the keys in the file are in another order: {name:?}")
+      }
+      Self::Order(None) => write!(
+        f,
+        "the keys in the file are in another order, which has no name"
+      ),
+    }
+  }
+}
+
+impl core::error::Error for Mismatch {}
+
 /// Error type for skip map operations.
 #[non_exhaustive]
 #[derive(Debug)]
@@ -50,6 +103,12 @@ pub enum Error {
   /// Arena capacity is too small to initialize a map.
   ArenaTooSmall,
 
+  /// The file has another kind of map.
+  Mismatch(Mismatch),
+
+  /// The map in the file is damaged.
+  Damaged(Damage),
+
   /// I/O error.
   #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
   #[cfg_attr(docsrs, doc(cfg(all(feature = "memmap", not(target_family = "wasm")))))]
@@ -78,6 +137,8 @@ impl core::fmt::Display for Error {
         "entry size {size} larger than the maximum size {maximum_size}",
       ),
       Self::ArenaTooSmall => write!(f, "ARENA capacity is too small"),
+      Self::Mismatch(e) => write!(f, "{e}"),
+      Self::Damaged(e) => write!(f, "{e}"),
       #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
       Self::IO(e) => write!(f, "{e}"),
     }
@@ -90,6 +151,20 @@ impl From<keyway::Invalid> for Error {
   #[inline]
   fn from(e: keyway::Invalid) -> Self {
     Self::Invalid(e)
+  }
+}
+
+impl From<Mismatch> for Error {
+  #[inline]
+  fn from(e: Mismatch) -> Self {
+    Self::Mismatch(e)
+  }
+}
+
+impl From<Damage> for Error {
+  #[inline]
+  fn from(e: Damage) -> Self {
+    Self::Damaged(e)
   }
 }
 

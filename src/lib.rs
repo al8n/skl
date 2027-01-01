@@ -18,7 +18,7 @@ mod list;
 #[doc(hidden)]
 pub use list::bench as __list;
 
-pub use list::Trailer;
+pub use list::{Found, State, Trailer};
 
 #[cfg(feature = "std")]
 mod trailer;
@@ -30,6 +30,7 @@ mod builder;
 mod entries;
 /// Error types for skip map operations.
 pub mod error;
+mod file;
 mod map;
 /// Configuration options for skip maps.
 pub mod options;
@@ -54,7 +55,7 @@ pub mod unsync {
 }
 
 pub use builder::{Build, Builder};
-pub use error::Error;
+pub use error::{Damage, Error, Mismatch};
 pub use keyway::{
   self, Ascend, Comparable, Comparator, Direction, Equivalent, Equivalentor, Invalid, Natural,
   Order, Out, Stored,

@@ -29,6 +29,8 @@ const CAN_FETCH: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"
 /// Asks for a cache line that is read soon, and does not wait for it.
 #[inline(always)]
 fn fetch(at: *const u8) {
+  // For the program nothing is read there. So the address is enough, without the right to read it.
+  let at = at.addr();
   // SAFETY: It changes nothing that a program can see, and any address will do.
   #[cfg(all(target_arch = "x86_64", not(miri)))]
   unsafe {

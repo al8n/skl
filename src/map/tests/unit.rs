@@ -194,6 +194,35 @@ macro_rules! unversioned_suite {
       }
 
       #[test]
+      fn an_empty_seek_ends_the_walk_until_the_next_seek() {
+        macro_rules! check {
+          ($walk:expr, $first:literal..=$last:literal) => {{
+            let mut it = $walk;
+            assert!(it.seek_lower_bound(Bound::Included(&key($last + 1))).is_none());
+            assert!(it.next_back().is_none());
+            assert!(it.next().is_none());
+            assert!(it.seek_upper_bound(Bound::Included(&key($first - 1))).is_none());
+            assert!(it.next().is_none());
+            assert!(it.next_back().is_none());
+
+            let found = it.seek_lower_bound(Bound::Included(&key(4))).unwrap();
+            assert_eq!(found.key(), key(4).as_slice());
+            assert_eq!(it.next().unwrap().key(), key(5).as_slice());
+            assert_eq!(it.next_back().unwrap().key(), key($last).as_slice());
+          }};
+        }
+
+        let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
+        for i in 1..=9 {
+          l.insert(&key(i), &make_value(i)).unwrap();
+        }
+        check!(l.iter(), 1..=9);
+
+        let (first, last) = (key(2), key(8));
+        check!(l.range(first.as_slice()..=last.as_slice()), 2..=8);
+      }
+
+      #[test]
       fn iter_and_range_next_prev() {
         const N: usize = if cfg!(miri) { 30 } else { 100 };
         let l = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();

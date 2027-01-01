@@ -1171,6 +1171,9 @@ macro_rules! define_entries {
       /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
       /// and `next_back` starts from the end of the map.
       ///
+      /// If no entry satisfies `bound`, both `next` and `next_back` return `None` until the next
+      /// seek.
+      ///
       /// # Panics
       ///
       /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
@@ -1193,6 +1196,9 @@ macro_rules! define_entries {
       /// and `next_back` starts from the end of the map. To step towards the beginning instead,
       /// use [`Entry::prev`].
       ///
+      /// If no entry satisfies `bound`, both `next` and `next_back` return `None` until the next
+      /// seek.
+      ///
       /// # Panics
       ///
       /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
@@ -1213,6 +1219,9 @@ macro_rules! define_entries {
       ///
       /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
       /// and `next_back` starts from the end of the map.
+      ///
+      /// If no entry satisfies `bound`, both `next` and `next_back` return `None` until the next
+      /// seek.
       #[inline]
       pub fn seek_lower_bound_by<Q: Copy>(
         &mut self,
@@ -1230,6 +1239,9 @@ macro_rules! define_entries {
       /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
       /// and `next_back` starts from the end of the map. To step towards the beginning instead,
       /// use [`Entry::prev`].
+      ///
+      /// If no entry satisfies `bound`, both `next` and `next_back` return `None` until the next
+      /// seek.
       #[inline]
       pub fn seek_upper_bound_by<Q: Copy>(
         &mut self,
@@ -1311,6 +1323,9 @@ macro_rules! define_entries {
       /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
       /// and `next_back` starts from the end of the range.
       ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
+      ///
       /// # Panics
       ///
       /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
@@ -1331,7 +1346,11 @@ macro_rules! define_entries {
       ///
       /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
       /// and `next_back` starts from the end of the range. To step towards the beginning instead,
-      /// use [`Entry::prev`].
+      /// use [`Entry::prev`]. It does not know the range, and neither does [`Entry::next`]: both go
+      /// on past its ends.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
       ///
       /// # Panics
       ///
@@ -1354,6 +1373,9 @@ macro_rules! define_entries {
       ///
       /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
       /// and `next_back` starts from the end of the range.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
       #[inline]
       pub fn seek_lower_bound_by<Q: Copy>(
         &mut self,
@@ -1371,7 +1393,11 @@ macro_rules! define_entries {
       ///
       /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
       /// and `next_back` starts from the end of the range. To step towards the beginning instead,
-      /// use [`Entry::prev`].
+      /// use [`Entry::prev`]. It does not know the range, and neither does [`Entry::next`]: both go
+      /// on past its ends.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
       #[inline]
       pub fn seek_upper_bound_by<Q: Copy>(
         &mut self,
@@ -1456,6 +1482,9 @@ macro_rules! define_entries {
       /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
       /// and `next_back` starts from the end of the range.
       ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
+      ///
       /// # Panics
       ///
       /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
@@ -1477,7 +1506,11 @@ macro_rules! define_entries {
       ///
       /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
       /// and `next_back` starts from the end of the range. To step towards the beginning instead,
-      /// use [`Entry::prev`].
+      /// use [`Entry::prev`]. It does not know the range, and neither does [`Entry::next`]: both go
+      /// on past its ends.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
       ///
       /// # Panics
       ///
@@ -1501,6 +1534,9 @@ macro_rules! define_entries {
       ///
       /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
       /// and `next_back` starts from the end of the range.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
       #[inline]
       pub fn seek_lower_bound_by<Q2: Copy>(
         &mut self,
@@ -1521,7 +1557,11 @@ macro_rules! define_entries {
       ///
       /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
       /// and `next_back` starts from the end of the range. To step towards the beginning instead,
-      /// use [`Entry::prev`].
+      /// use [`Entry::prev`]. It does not know the range, and neither does [`Entry::next`]: both go
+      /// on past its ends.
+      ///
+      /// If no entry in the range satisfies `bound`, both `next` and `next_back` return `None` until
+      /// the next seek.
       #[inline]
       pub fn seek_upper_bound_by<Q2: Copy>(
         &mut self,

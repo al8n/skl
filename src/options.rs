@@ -189,7 +189,13 @@ impl Options {
   /// Use [`Freelist::Optimistic`] or [`Freelist::Pessimistic`] when many concurrent reservations
   /// lose races behind newer allocations, or when writers come and go and each of them leaves the
   /// rest of its chunk. With a free list, the shared arena takes a short lock when memory is given
-  /// back or reused; without one (the default), every operation is lock-free.
+  /// back or reused.
+  ///
+  /// With and without a free list, an insert through the map that gives its reservation back,
+  /// because another insert was faster or the writer of its value failed, takes a short lock of the
+  /// shared arena if something was allocated after that reservation. So does a writer or a batch
+  /// that gives back what it has not needed. Reads take no lock, and without a free list neither
+  /// does any other insert.
   ///
   /// # Example
   ///

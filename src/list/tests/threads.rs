@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::{collections::BTreeMap, sync::Barrier, thread, vec::Vec};
 
-use rarena_allocator::offset::Allocator;
+use rarena_allocator::segment::AnySegment;
 
 use crate::{
   list::{Ascend, Descend, Edge, Existing, Key, List, Order, Put, Shared, Source, Walk},

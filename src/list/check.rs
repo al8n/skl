@@ -2,7 +2,7 @@
 
 use core::{cmp, sync::atomic::Ordering::Relaxed};
 
-use rarena_allocator::offset::Allocator;
+use rarena_allocator::segment::AnySegment;
 
 use super::{
   node::{compare, key_at, Code, Node, BACK, LINK, VERSION},

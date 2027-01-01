@@ -102,14 +102,14 @@ mod no_std_seed_tests {
 mod tests {
   #[test]
   fn msan_negative_control_reads_uninit_arena_byte() {
-    use rarena_allocator::offset::{
-      sync::Arena as OffsetSyncArena, Allocator as _, Options as OffsetOptions,
+    use rarena_allocator::segment::{
+      AnySegment as _, Segment as OffsetSyncArena, SegmentOptions as OffsetOptions,
     };
 
     let arena = OffsetOptions::new()
       .with_capacity(4096)
       .with_zeroed(false)
-      .alloc::<OffsetSyncArena>()
+      .alloc::<OffsetSyncArena<'static>>()
       .unwrap();
     let mut vb = arena.alloc_uninit(64).unwrap();
     let raw_ptr = core::hint::black_box(vb.spare_capacity_mut().as_ptr().cast::<u8>());

@@ -3,7 +3,7 @@
 use core::cell::RefCell;
 use std::boxed::Box;
 
-use rarena_allocator::offset::{Freelist, Options};
+use rarena_allocator::segment::{Freelist, SegmentOptions};
 
 use super::{List, Memory};
 
@@ -38,7 +38,7 @@ mod walk;
 mod write;
 
 fn arena<M: Memory>(capacity: u32) -> M::Arena {
-  Options::new()
+  SegmentOptions::new()
     .with_capacity(capacity)
     .with_maximum_alignment(128)
     .with_freelist(Freelist::None)

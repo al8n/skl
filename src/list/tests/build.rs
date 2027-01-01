@@ -4,7 +4,7 @@
 use core::sync::atomic::Ordering::Relaxed;
 use std::vec::Vec;
 
-use rarena_allocator::offset::Allocator;
+use rarena_allocator::segment::AnySegment;
 
 use crate::{
   list::{

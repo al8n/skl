@@ -2,7 +2,7 @@
 
 use core::{num::NonZeroU32, sync::atomic::Ordering::Relaxed};
 
-use rarena_allocator::offset::Allocator;
+use rarena_allocator::segment::AnySegment;
 
 use crate::list::{
   memory::{Word, BLOCK, BLOCK_ALIGN},
@@ -37,7 +37,7 @@ fn a_cell_does_what_an_atomic_number_does() {
   word::<<Local as Memory>::U64>();
 }
 
-fn takes_back<A: Allocator>(arena: &A, mut space: impl Space<A>, left: impl Fn() -> usize) {
+fn takes_back<A: AnySegment>(arena: &A, mut space: impl Space<A>, left: impl Fn() -> usize) {
   let before = left();
   for (size, align) in [(24, 8), (7, 1), (100, 8)] {
     let reserved = space.reserve(size, align).unwrap();

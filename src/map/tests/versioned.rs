@@ -353,7 +353,10 @@ macro_rules! versioned_suite {
         map.check().unwrap();
 
         // Full unversioned-trailer map refuses new versioned tombstones and preserves existing state.
-        let full = Map::<[u8], [u8]>::new(1024).unwrap();
+        let full: Map<[u8], [u8]> = crate::Builder::new(1024)
+          .with_seed(0x0123_4567_89ab_cdef)
+          .alloc()
+          .unwrap();
         for i in 0..100 {
           if full.insert(1, &key(i), &make_value(i)).is_err() {
             break;
@@ -361,6 +364,16 @@ macro_rules! versioned_suite {
         }
         let len_full = full.len();
         assert!(len_full > 0);
+        // `insert` failed on a 6-byte value, so enough bytes can remain for a zero-value tombstone
+        // at the same height; drain the remaining bytes in place on `(key(0), 1)`.
+        let expected_zero = if full.remaining() > 0 {
+          let fill = std::vec![b'x'; full.remaining()];
+          full.insert(1, &key(0), &fill).unwrap();
+          fill
+        } else {
+          make_value(0)
+        };
+        assert_eq!(full.remaining(), 0);
         assert!(matches!(full.remove(2, &key(0)), Err(Error::Full { .. })));
         assert!(matches!(
           full.get_or_remove(2, &key(0)),
@@ -369,12 +382,15 @@ macro_rules! versioned_suite {
         assert_eq!(full.len(), len_full);
         assert_eq!(
           full.at(2).get(&key(0)).unwrap().value(),
-          make_value(0).as_slice()
+          expected_zero.as_slice()
         );
         full.check().unwrap();
 
         // Full trailer map refuses `remove_with_trailer` both on existing and new versions.
-        let tight = Map::<[u8], [u8], keyway::Ascend, Ttl>::new(1024).unwrap();
+        let tight: Map<[u8], [u8], keyway::Ascend, Ttl> = crate::Builder::new(1024)
+          .with_seed(0x0123_4567_89ab_cdef)
+          .alloc()
+          .unwrap();
         tight
           .insert_with_trailer(1, &key(0), b"1234567890", Ttl(100))
           .unwrap();

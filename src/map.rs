@@ -5,7 +5,7 @@
 use core::{fmt, marker::PhantomData};
 
 use keyway::{Comparator, Invalid, Out, Stored};
-use rarena_allocator::offset::{Allocator, Error as ArenaError};
+use rarena_allocator::segment::{AnySegment, Error as ArenaError};
 
 use crate::{
   entries::{define_entries, CoreEntry, Snap},
@@ -299,9 +299,7 @@ impl<K: ?Sized, V: ?Sized, C, M: Memory> RawMap<K, V, C, (), M, false> {
       if !self.list.order().compare(found.key(), key_bytes).is_eq() {
         return None;
       }
-      if found.value().is_none() {
-        return None;
-      }
+      found.value()?;
       loop {
         match self
           .list
@@ -311,9 +309,7 @@ impl<K: ?Sized, V: ?Sized, C, M: Memory> RawMap<K, V, C, (), M, false> {
             return old.value().map(|_| CoreEntry::new(old, (), ()));
           }
           Ok(list::Put::Kept(cur)) => {
-            if cur.value().is_none() {
-              return None;
-            }
+            cur.value()?;
           }
           Ok(list::Put::New(_)) | Err(_) => return None,
         }

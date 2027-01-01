@@ -5,7 +5,7 @@
 use core::{fmt, marker::PhantomData};
 
 use keyway::{Comparator, Invalid, Out, Stored};
-use rarena_allocator::offset::{Allocator, Error as ArenaError};
+use rarena_allocator::segment::{AnySegment, Error as ArenaError};
 
 use crate::{
   entries::{define_entries, CoreEntry, Snap},

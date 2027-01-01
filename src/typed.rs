@@ -5,7 +5,7 @@
 use core::{cmp, convert::Infallible, marker::PhantomData};
 
 use keyway::{Comparator, Direction, Equivalentor, Invalid, Out, Stored};
-use rarena_allocator::offset::Error as ArenaError;
+use rarena_allocator::segment::Error as ArenaError;
 
 use crate::{
   error::Error,

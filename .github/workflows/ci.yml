@@ -197,7 +197,7 @@ jobs:
       run: |
         set -euo pipefail
         cargo build --examples --all-features
-        for example in heap generic multiple-version options; do
+        for example in heap generic multiple-version options writer; do
           cargo run --example "$example" --all-features
         done
     - name: Verify file-opening regressions against the base

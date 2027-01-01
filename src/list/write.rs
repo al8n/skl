@@ -542,7 +542,9 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
         }
       },
     };
-    bytes.commit_and_trim();
+    if !bytes.is_empty() {
+      bytes.commit_and_trim();
+    }
     self.discard(old);
     Put::Replaced(Entry {
       value: old,

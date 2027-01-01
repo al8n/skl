@@ -11,6 +11,7 @@
 mod common;
 
 use std::{
+  array,
   collections::BTreeMap,
   hint::black_box,
   ops::{Bound, Range},
@@ -272,6 +273,45 @@ impl Table for Skl {
 
   fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
     digest_back!(self.0.range(from..to), key, value)
+  }
+}
+
+/// The same map. Each thread inserts through a writer of its own.
+struct SklWriter(Skl);
+
+impl Table for SklWriter {
+  const NAME: &'static str = "skl_writer";
+  const ONLY_WRITES: bool = true;
+
+  fn new(entries: usize) -> Self {
+    Self(Skl::new(entries))
+  }
+
+  fn insert(&self, key: &[u8], value: &[u8]) {
+    self.0.insert(key, value);
+  }
+
+  fn insert_all(&self, keys: &Keys, part: Range<usize>) {
+    let mut writer = self.0 .0.writer();
+    for key in keys.part(part) {
+      writer.insert(key, &value_of(key)).unwrap();
+    }
+  }
+
+  fn get(&self, key: &[u8]) -> Option<u64> {
+    self.0.get(key)
+  }
+
+  fn scan(&self) -> u64 {
+    self.0.scan()
+  }
+
+  fn range(&self, from: &[u8], to: &[u8]) -> u64 {
+    self.0.range(from, to)
+  }
+
+  fn range_back(&self, from: &[u8], to: &[u8]) -> u64 {
+    self.0.range_back(from, to)
   }
 }
 
@@ -669,6 +709,50 @@ impl Bench<'_> {
     });
   }
 
+  /// Looks the same keys up as `read` does, eight at a time. No other map has such a call.
+  fn read_many(&mut self) {
+    const NAME: &str = "skl_get_many";
+    const AT_ONCE: usize = 8;
+    if !chosen(NAME) {
+      return;
+    }
+    let data = self.data;
+    let entries = data.entries();
+    let mut map = Skl::new(entries);
+    map.load(&data.keys, 0..entries);
+
+    // How many of the keys are there, and the digest of their entries.
+    let look_up = |keys: &Keys| {
+      let key_len = keys.key_len;
+      let mut found = 0;
+      let mut sum = 0u64;
+      let mut add = |digest: u64| {
+        found += 1;
+        sum = sum.wrapping_add(digest);
+      };
+      let mut groups = keys.bytes.chunks_exact(AT_ONCE * key_len);
+      for group in &mut groups {
+        let keys: [&[u8]; AT_ONCE] = array::from_fn(|i| &group[i * key_len..][..key_len]);
+        let entries = map.0.get_many(keys).into_iter().flatten();
+        entries.for_each(|ent| add(digest(ent.key(), ent.value())));
+      }
+      let rest = groups.remainder().chunks_exact(key_len);
+      rest.filter_map(|key| map.get(key)).for_each(add);
+      (found, sum)
+    };
+    let wanted = data.keys.digest(0..entries);
+    for (work, keys, wanted) in [
+      ("get_hit", &data.hits, (entries, wanted)),
+      ("get_miss", &data.misses, (0, 0)),
+    ] {
+      self.row(work, entries, |group| {
+        group.bench_function(NAME, |b| {
+          b.iter(|| assert_eq!(look_up(black_box(keys)), wanted))
+        });
+      });
+    }
+  }
+
   /// Four threads go on filling the map.
   fn write_together<T: Table + Sync>(&mut self) {
     if T::ONE_WRITER {
@@ -876,7 +960,7 @@ fn chosen(name: &str) -> bool {
 /// Calls a method of `Bench` for every map that can hold the keys.
 macro_rules! every_table {
   ($bench:ident.$method:ident) => {
-    every_table!($bench.$method: Skl, SklVersions);
+    every_table!($bench.$method: Skl, SklWriter, SklVersions);
     every_table!($bench.$method: SklList, SklListWriter, SklListVersions);
     every_table!($bench.$method: CrossbeamArray, CrossbeamBoxed);
     every_table!($bench.$method: ArenaSkiplist, ArenaSkiplistInserter, Locked);
@@ -906,6 +990,7 @@ fn main() {
       };
       every_table!(bench.insert);
       every_table!(bench.read);
+      bench.read_many();
       every_table!(bench.write_together);
       every_table!(bench.write_and_read);
       #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

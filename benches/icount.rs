@@ -24,13 +24,16 @@ mod driver {
   use skl::{__list::Bytes, versioned::SkipMap as VersionedSkipMap, SkipMap};
 
   use super::common::{
-    build_mvcc_fixture, build_skl_fixture, run_skl_get_hit, run_skl_get_miss, run_skl_insert,
-    run_skl_mvcc_get_hit, run_skl_mvcc_insert, run_skl_range_scan, splitmix64, SplitMix64,
-    WorkloadData,
+    build_mvcc_fixture, build_skl_fixture, run_skl_batch_insert, run_skl_get_hit, run_skl_get_many,
+    run_skl_get_miss, run_skl_insert, run_skl_mvcc_get_hit, run_skl_mvcc_insert,
+    run_skl_range_scan, run_skl_writer_insert, splitmix64, SplitMix64, WorkloadData,
   };
 
   const INSERT_N: usize = 512;
+  const BATCH_N: usize = 64;
   const READ_MAP_N: usize = 4_096;
+  /// Enough entries that `get_many` lets its searches take turns.
+  const LARGE_MAP_N: usize = 300_000;
   const READ_QUERY_N: usize = 256;
   const RANGE_WINDOWS_N: usize = 16;
   const RANGE_WIDTH: usize = 64;
@@ -175,6 +178,11 @@ mod driver {
     GetMiss,
     RangeScan,
     MvccGetHit,
+    WriterSeqInsert,
+    WriterRandInsert,
+    BatchInsert,
+    GetMany,
+    GetManyLarge,
     List {
       shape: ListShape,
       versions: bool,
@@ -268,6 +276,31 @@ mod driver {
     Case {
       name: "mvcc_get_hit",
       kind: CaseKind::MvccGetHit,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "writer_seq_insert",
+      kind: CaseKind::WriterSeqInsert,
+      expect_zero_alloc: false,
+    },
+    Case {
+      name: "writer_rand_insert",
+      kind: CaseKind::WriterRandInsert,
+      expect_zero_alloc: false,
+    },
+    Case {
+      name: "batch_rand_insert",
+      kind: CaseKind::BatchInsert,
+      expect_zero_alloc: false,
+    },
+    Case {
+      name: "get_many_hit",
+      kind: CaseKind::GetMany,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "get_many_hit_large",
+      kind: CaseKind::GetManyLarge,
       expect_zero_alloc: true,
     },
     list_case!(
@@ -563,6 +596,7 @@ mod driver {
     map
   }
 
+  #[inline(never)]
   fn list_insert<const VERSIONS: bool>(data: &ListData, work: ListWork) -> u64 {
     let map = Bytes::<VERSIONS>::with_seed(list_capacity(data.keys.len()), ICOUNT_SEED);
     let keys = match work {
@@ -585,6 +619,7 @@ mod driver {
     found
   }
 
+  #[inline(never)]
   fn list_read<const VERSIONS: bool>(
     map: &Bytes<VERSIONS>,
     data: &ListData,
@@ -652,12 +687,22 @@ mod driver {
   impl Fixture {
     fn build(kind: CaseKind) -> Self {
       match kind {
-        CaseKind::SeqInsert | CaseKind::RandInsert => {
-          Self::Insert(WorkloadData::generate(INSERT_N, 1, 1, 1))
-        }
+        CaseKind::SeqInsert
+        | CaseKind::RandInsert
+        | CaseKind::WriterSeqInsert
+        | CaseKind::WriterRandInsert
+        | CaseKind::BatchInsert => Self::Insert(WorkloadData::generate(INSERT_N, 1, 1, 1)),
         CaseKind::MvccInsert => Self::MvccInsert(WorkloadData::generate(INSERT_N / 2, 1, 1, 1)),
-        CaseKind::GetHit | CaseKind::GetMiss | CaseKind::RangeScan => {
-          let data = WorkloadData::generate(READ_MAP_N, READ_QUERY_N, RANGE_WINDOWS_N, RANGE_WIDTH);
+        CaseKind::GetHit
+        | CaseKind::GetMiss
+        | CaseKind::RangeScan
+        | CaseKind::GetMany
+        | CaseKind::GetManyLarge => {
+          let entries = match kind {
+            CaseKind::GetManyLarge => LARGE_MAP_N,
+            _ => READ_MAP_N,
+          };
+          let data = WorkloadData::generate(entries, READ_QUERY_N, RANGE_WINDOWS_N, RANGE_WIDTH);
           let map = build_skl_fixture(&data);
           Self::Read { data, map }
         }
@@ -704,6 +749,8 @@ mod driver {
     }
   }
 
+  /// Whatever is inlined here changes the code of the rows beside it, and they seem slower or faster
+  /// than before. So a workload that is added has to be `#[inline(never)]`.
   #[inline(never)]
   fn run_once(kind: CaseKind, fixture: &Fixture) -> u64 {
     match (kind, fixture) {
@@ -729,6 +776,18 @@ mod driver {
       }
       (CaseKind::MvccGetHit, Fixture::MvccRead { data, map }) => {
         run_skl_mvcc_get_hit(black_box(map), black_box(data))
+      }
+      (CaseKind::WriterSeqInsert, Fixture::Insert(data)) => {
+        run_skl_writer_insert(black_box(&data.seq_keys), black_box(&data.values))
+      }
+      (CaseKind::WriterRandInsert, Fixture::Insert(data)) => {
+        run_skl_writer_insert(black_box(&data.rand_keys), black_box(&data.values))
+      }
+      (CaseKind::BatchInsert, Fixture::Insert(data)) => {
+        run_skl_batch_insert(black_box(&data.rand_keys), black_box(&data.values), BATCH_N)
+      }
+      (CaseKind::GetMany | CaseKind::GetManyLarge, Fixture::Read { data, map }) => {
+        run_skl_get_many(black_box(map), black_box(data))
       }
       (CaseKind::List { versions, work, .. }, Fixture::ListInsert(data)) => {
         if versions {

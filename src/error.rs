@@ -10,7 +10,8 @@ pub enum Error {
   ///
   /// A map does not grow: pass a larger capacity in bytes to `new` or `with_comparator`.
   Full {
-    /// Bytes needed for the entry or value.
+    /// Bytes needed for the entry or value, with the few that it can have to skip so that it is
+    /// aligned. This is always more than `left`.
     needs: usize,
     /// Bytes left in the map.
     left: usize,
@@ -106,6 +107,33 @@ impl From<rarena_allocator::segment::LayoutError> for Error {
 }
 
 impl Error {
+  /// Turns what an arena says into what a map says. The arena was asked for bytes at a multiple of
+  /// `align`.
+  ///
+  /// It does not say how many it would have had to skip before such a place. So this counts the most
+  /// that it can be: nobody can make use of "needs 41, and 47 are left".
+  #[cold]
+  pub(crate) fn from_arena(error: ArenaError, align: usize) -> Self {
+    match error {
+      ArenaError::InsufficientSpace {
+        requested,
+        available,
+      } => Self::full(requested as usize + (align - 1), available as usize),
+      other => Self::Arena(other),
+    }
+  }
+
+  /// There was no room for `needs` bytes.
+  ///
+  /// If `left` was looked up afterwards, another thread can have given bytes back in the meantime. They
+  /// were not there when it mattered.
+  pub(crate) fn full(needs: usize, left: usize) -> Self {
+    Self::Full {
+      needs,
+      left: left.min(needs.saturating_sub(1)),
+    }
+  }
+
   /// Returns a read-only error.
   #[inline]
   pub const fn read_only() -> Self {

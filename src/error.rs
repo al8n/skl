@@ -3,6 +3,7 @@
 pub use rarena_allocator::segment::Error as ArenaError;
 
 /// Error type for skip map operations.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
   /// The map has no room for the entry.

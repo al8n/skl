@@ -1,0 +1,93 @@
+name: Check
+
+# A small run for a branch whose pull request waits for its turn in the full CI.
+# It is started by hand:
+#
+#     gh workflow run check.yml -f ref=<branch>
+#
+# compiles every target and runs all tests. With a part of a name it runs the
+# tests that have it, and with an aliasing model it runs them under Miri:
+#
+#     gh workflow run check.yml -f ref=<branch> -f test=list::tests
+#     gh workflow run check.yml -f ref=<branch> -f test=list::tests -f miri=tree
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The branch or the commit
+        required: true
+        type: string
+      test:
+        description: A part of the names of the tests to run, all of them if empty
+        required: false
+        default: ''
+        type: string
+      miri:
+        description: Run them under Miri, with this aliasing model
+        required: false
+        default: 'no'
+        type: choice
+        options:
+          - 'no'
+          - stacked
+          - tree
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: check-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.miri }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check ${{ inputs.ref }} ${{ inputs.test }}
+    if: ${{ inputs.miri == 'no' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+      - name: Every target with every feature
+        run: cargo check --all-features --all-targets --keep-going
+      - name: Without the standard library
+        if: ${{ !cancelled() }}
+        run: cargo check --no-default-features --features alloc
+      - name: The tests
+        if: ${{ !cancelled() }}
+        env:
+          TEST: ${{ inputs.test }}
+        run: cargo test --all-features --no-fail-fast -- "$TEST"
+
+  miri:
+    name: miri ${{ inputs.miri }} ${{ inputs.ref }} ${{ inputs.test }}
+    if: ${{ inputs.miri != 'no' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check-miri
+      - name: The tests under Miri
+        env:
+          TEST: ${{ inputs.test }}
+          MIRIFLAGS: -Zmiri-disable-isolation ${{ inputs.miri == 'tree' && '-Zmiri-tree-borrows' || '' }}
+        run: |
+          cargo miri setup
+          cargo miri test --lib --no-fail-fast -- "$TEST"

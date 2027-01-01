@@ -792,7 +792,8 @@ macro_rules! define_unversioned_map {
       /// Returns a double-ended iterator over visible entries within `range`.
       ///
       /// A bound longer than 64 bytes is copied to the heap, once for each end, when the range is
-      /// created; nothing else in the maps allocates from the global allocator.
+      /// created. Any call that takes a key without a byte slice of its own encodes it on the
+      /// stack, or on the heap if it is longer than 256 bytes.
       ///
       /// # Panics
       ///
@@ -875,9 +876,10 @@ macro_rules! define_unversioned_map {
       /// Removes `key` and records `trailer` on the removal, returning the previous live visible
       /// entry if there was one.
       ///
-      /// If `key` is not in the map, nothing is written and `Ok(None)` is returned. Retries if a
-      /// concurrent writer replaces the value in between. If the map has no room for `trailer`,
-      /// returns `Err(Error::Full { .. })` and leaves the entry unchanged.
+      /// If `key` is not in the map or is already removed, nothing is written (an existing removal
+      /// keeps its trailer) and `Ok(None)` is returned. Retries if a concurrent writer replaces the
+      /// value in between. If the map has no room for `trailer`, returns `Err(Error::Full { .. })`
+      /// and leaves the entry unchanged.
       #[inline]
       pub fn remove_with_trailer(
         &self,

@@ -215,6 +215,8 @@ macro_rules! define_versioned_map {
       ///
       /// If no entry exists at `(key, version)`, a tombstone entry is inserted so readers at
       /// `version` or newer do not see older versions; this can return `Err(Error::Full { .. })`.
+      /// If a removal already stands at `(key, version)`, it stays as it is with the trailer it
+      /// already has and `Ok(None)` is returned.
       #[inline]
       pub fn remove_with_trailer(
         &self,

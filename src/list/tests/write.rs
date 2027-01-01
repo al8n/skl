@@ -597,7 +597,23 @@ fn empty_value_behind_reclaimed_reservation<M: Memory>() {
   let held = list.arena().alloc_uninit(64).unwrap();
   assert!(list.arena().allocated() >= before + 64);
 
-  let replaced = put(&list, 1, b"k", Some(b""), Existing::Replace);
+  // Reserve a byte behind `held` and write zero bytes into it so `replace` receives a non-zero
+  // reservation offset with an empty payload, then reclaim both reservations.
+  let replaced = list
+    .put(
+      1,
+      0,
+      &b"k"[..],
+      (
+        (),
+        Some(Fill {
+          size: 1,
+          fill: |_: &mut [u8]| Ok::<usize, ()>(0),
+        }),
+      ),
+      Existing::Replace,
+    )
+    .unwrap();
   assert!(matches!(replaced, Put::Replaced(entry) if has(entry, b"old")));
 
   drop(held);

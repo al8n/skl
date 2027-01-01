@@ -876,9 +876,10 @@ macro_rules! define_unversioned_map {
       /// Removes `key` and records `trailer` on the removal, returning the previous live visible
       /// entry if there was one.
       ///
-      /// If `key` is not in the map, nothing is written and `Ok(None)` is returned. Retries if a
-      /// concurrent writer replaces the value in between. If the map has no room for `trailer`,
-      /// returns `Err(Error::Full { .. })` and leaves the entry unchanged.
+      /// If `key` is not in the map or is already removed, nothing is written (an existing removal
+      /// keeps its trailer) and `Ok(None)` is returned. Retries if a concurrent writer replaces the
+      /// value in between. If the map has no room for `trailer`, returns `Err(Error::Full { .. })`
+      /// and leaves the entry unchanged.
       #[inline]
       pub fn remove_with_trailer(
         &self,

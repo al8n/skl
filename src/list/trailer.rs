@@ -27,6 +27,9 @@ pub trait Trailer: Copy {
   fn encode(&self, out: &mut [u8]);
 
   /// Decodes a trailer from `bytes`, which has length [`SIZE`](Self::SIZE).
+  ///
+  /// Every sequence of `SIZE` bytes is a trailer: a map in a file can hold arbitrary bytes there,
+  /// so an implementation must accept whatever comes without panicking.
   fn decode(bytes: &[u8]) -> Self;
 }
 

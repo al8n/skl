@@ -1150,14 +1150,16 @@ macro_rules! define_entries {
     impl<'a, K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool>
       Iter<'a, K, V, C, T, ALL>
     {
-      /// Returns the entry yielded most recently from the front.
+      /// Returns the entry yielded most recently from the front, or `None` before the first step
+      /// from the front or once the walk has reached its end from either side.
       #[inline]
       #[must_use]
       pub fn front(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
         self.0.front().map(Entry)
       }
 
-      /// Returns the entry yielded most recently from the back.
+      /// Returns the entry yielded most recently from the back, or `None` before the first step
+      /// from the back or once the walk has reached its end from either side.
       #[inline]
       #[must_use]
       pub fn back(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
@@ -1165,6 +1167,9 @@ macro_rules! define_entries {
       }
 
       /// Repositions the iterator at the first entry satisfying `bound` and returns it.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the map.
       ///
       /// # Panics
       ///
@@ -1184,6 +1189,10 @@ macro_rules! define_entries {
 
       /// Repositions the iterator at the last entry satisfying `bound` and returns it.
       ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the map. To step towards the beginning instead,
+      /// use [`Entry::prev`].
+      ///
       /// # Panics
       ///
       /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
@@ -1201,6 +1210,9 @@ macro_rules! define_entries {
       }
 
       /// Repositions the iterator at the first entry satisfying `bound`, asking `C` at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the map.
       #[inline]
       pub fn seek_lower_bound_by<Q: Copy>(
         &mut self,
@@ -1214,6 +1226,10 @@ macro_rules! define_entries {
       }
 
       /// Repositions the iterator at the last entry satisfying `bound`, asking `C` at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the map. To step towards the beginning instead,
+      /// use [`Entry::prev`].
       #[inline]
       pub fn seek_upper_bound_by<Q: Copy>(
         &mut self,
@@ -1274,14 +1290,16 @@ macro_rules! define_entries {
     impl<'a, K: ?Sized, V: ?Sized, C, T: crate::Trailer, const ALL: bool>
       Range<'a, K, V, C, T, ALL>
     {
-      /// Returns the entry yielded most recently from the front.
+      /// Returns the entry yielded most recently from the front, or `None` before the first step
+      /// from the front or once the walk has reached its end from either side.
       #[inline]
       #[must_use]
       pub fn front(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
         self.0.front().map(Entry)
       }
 
-      /// Returns the entry yielded most recently from the back.
+      /// Returns the entry yielded most recently from the back, or `None` before the first step
+      /// from the back or once the walk has reached its end from either side.
       #[inline]
       #[must_use]
       pub fn back(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
@@ -1289,6 +1307,9 @@ macro_rules! define_entries {
       }
 
       /// Repositions the range iterator at the first in-range entry satisfying `bound`.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range.
       ///
       /// # Panics
       ///
@@ -1308,6 +1329,10 @@ macro_rules! define_entries {
 
       /// Repositions the range iterator at the last in-range entry satisfying `bound`.
       ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range. To step towards the beginning instead,
+      /// use [`Entry::prev`].
+      ///
       /// # Panics
       ///
       /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
@@ -1326,6 +1351,9 @@ macro_rules! define_entries {
 
       /// Repositions the range iterator at the first in-range entry satisfying `bound`, asking `C`
       /// at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range.
       #[inline]
       pub fn seek_lower_bound_by<Q: Copy>(
         &mut self,
@@ -1340,6 +1368,10 @@ macro_rules! define_entries {
 
       /// Repositions the range iterator at the last in-range entry satisfying `bound`, asking `C`
       /// at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range. To step towards the beginning instead,
+      /// use [`Entry::prev`].
       #[inline]
       pub fn seek_upper_bound_by<Q: Copy>(
         &mut self,
@@ -1403,14 +1435,16 @@ macro_rules! define_entries {
     impl<'a, K: ?Sized, V: ?Sized, C, Q, T: crate::Trailer, const ALL: bool>
       RangeBy<'a, K, V, C, Q, T, ALL>
     {
-      /// Returns the entry yielded most recently from the front.
+      /// Returns the entry yielded most recently from the front, or `None` before the first step
+      /// from the front or once the walk has reached its end from either side.
       #[inline]
       #[must_use]
       pub fn front(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
         self.0.front().map(Entry)
       }
 
-      /// Returns the entry yielded most recently from the back.
+      /// Returns the entry yielded most recently from the back, or `None` before the first step
+      /// from the back or once the walk has reached its end from either side.
       #[inline]
       #[must_use]
       pub fn back(&self) -> Option<Entry<'a, K, V, C, T, ALL>> {
@@ -1418,6 +1452,9 @@ macro_rules! define_entries {
       }
 
       /// Repositions the range iterator at the first in-range entry satisfying `bound`.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range.
       ///
       /// # Panics
       ///
@@ -1438,6 +1475,10 @@ macro_rules! define_entries {
 
       /// Repositions the range iterator at the last in-range entry satisfying `bound`.
       ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range. To step towards the beginning instead,
+      /// use [`Entry::prev`].
+      ///
       /// # Panics
       ///
       /// Panics if `bound` holds a key that fails to encode as `K` (unlike `get`, which returns
@@ -1457,6 +1498,9 @@ macro_rules! define_entries {
 
       /// Repositions the range iterator at the first in-range entry satisfying `bound`, asking `C`
       /// at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range.
       #[inline]
       pub fn seek_lower_bound_by<Q2: Copy>(
         &mut self,
@@ -1474,6 +1518,10 @@ macro_rules! define_entries {
 
       /// Repositions the range iterator at the last in-range entry satisfying `bound`, asking `C`
       /// at each step.
+      ///
+      /// Starts the walk again: the entry found becomes the front, so `next` continues behind it
+      /// and `next_back` starts from the end of the range. To step towards the beginning instead,
+      /// use [`Entry::prev`].
       #[inline]
       pub fn seek_upper_bound_by<Q2: Copy>(
         &mut self,

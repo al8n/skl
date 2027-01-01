@@ -357,8 +357,9 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
   /// X behind P, then one behind X, and so on. `next.back` goes along this row and leaves out none.
   /// Whoever links X sees to it before that `back` leads to P, and moves it from P to X afterwards.
   /// So while X stands directly before `next`, `back` leads to P or to X, and the next one in the
-  /// row, who finds P there, moves it to X in place of the thread that linked X. If it did not, that
-  /// thread would do it later, and the entry behind X would never be found on the way back.
+  /// row, who finds P there, moves it to X in place of the thread that linked X. Without that help,
+  /// `back` would lag behind; a walk would still find every entry by stepping forward along the
+  /// links from wherever `back` stands, only in more steps.
   ///
   /// # Safety
   /// - `node` was written, with the links and the way back that belong to `place`, and no link leads

@@ -186,7 +186,8 @@ impl Options {
   /// arena still reclaims a reservation immediately if nothing was allocated after it.
   ///
   /// Use [`Freelist::Optimistic`] or [`Freelist::Pessimistic`] when many concurrent reservations
-  /// lose races behind newer allocations.
+  /// lose races behind newer allocations. With a free list, the shared arena takes a short lock
+  /// when memory is given back or reused; without one (the default), every operation is lock-free.
   ///
   /// # Example
   ///

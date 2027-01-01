@@ -24,7 +24,7 @@ const ENTRIES: u32 = if cfg!(test) { 200 } else { 262_144 };
 const HEIGHT: u32 = ENTRIES.ilog2() - 3;
 
 /// Whether a core of this kind can be asked for a cache line.
-const CAN_FETCH: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+pub(super) const CAN_FETCH: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
 
 /// Asks for a cache line that is read soon, and does not wait for it.
 #[inline(always)]

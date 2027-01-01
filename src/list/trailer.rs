@@ -11,10 +11,14 @@ pub trait Trailer: Copy {
   /// What the trailer needs to decide whether an entry is valid: a clock reading, or `()`.
   type Now: Copy;
 
-  /// Returns the current reading used by lookups and walks.
+  /// Returns the current reading.
+  ///
+  /// Lookups and walks use it unless `valid_at` gives them another one. The three writes with a
+  /// trailer (`insert_with_trailer`, `get_or_insert_with_trailer` and `remove_with_trailer`) use
+  /// it to tell whether the entry that stands there is valid, and they take no other reading.
   ///
   /// Because this method takes no receiver, a custom clock in a `no_std` environment uses static
-  /// state, or callers pass an explicit reading through `valid_at`.
+  /// state.
   fn now() -> Self::Now;
 
   /// Returns whether a reader at `now` sees the entry.

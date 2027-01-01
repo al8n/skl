@@ -4,7 +4,9 @@ use core::array;
 use std::{collections::BTreeSet, vec::Vec};
 
 use crate::{
-  list::{Ascend, Descend, Entry, Existing, Key, List, Local, Memory, Order, Shared},
+  list::{
+    many::CAN_FETCH, Ascend, Descend, Entry, Existing, Key, List, Local, Memory, Order, Shared,
+  },
   splitmix64,
 };
 
@@ -108,12 +110,13 @@ fn many_lookups_stay_in_the_list() {
   }
 }
 
-/// The turns are for a list with many entries, and so many cannot be low.
+/// The turns are for a list with many entries, and so many cannot be low. They are for nothing where
+/// a search has to wait for its memory in any case.
 #[test]
 fn a_list_is_large_from_some_size_on() {
   let list: List<_, Local, false> = list(1 << 16, Ascend);
   for i in 0..400_u64 {
-    assert_eq!(list.is_large(), i >= 200, "{i} entries");
+    assert_eq!(list.is_large(), CAN_FETCH && i >= 200, "{i} entries");
     let key = i.to_be_bytes();
     let put = list.put(
       list.height(),

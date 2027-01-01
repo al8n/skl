@@ -13,12 +13,14 @@ use core::{
   sync::atomic::Ordering::{Acquire, Relaxed, Release},
 };
 
-use rarena_allocator::segment::{AnySegment, Error as ArenaError};
+use rarena_allocator::segment::{AnySegment, Error as ArenaError, Freelist};
 
 #[doc(hidden)]
 pub mod bench;
 
 mod check;
+mod finger;
+mod many;
 mod memory;
 mod node;
 mod order;
@@ -26,6 +28,7 @@ mod search;
 mod trailer;
 mod walk;
 mod write;
+mod writer;
 
 pub(crate) use node::Direction;
 pub(crate) use order::{Ascend, Descend, Order};
@@ -35,9 +38,12 @@ pub(crate) use memory::{Local, Memory, Shared, Space};
 pub(crate) use node::{Code, MAX_HEIGHT, MAX_KEY};
 pub(crate) use order::{Key, Policy, Probe};
 pub(crate) use search::Stand;
+#[cfg(test)]
+pub(crate) use tests::{at, AtHeight, Moment};
 pub use trailer::Trailer;
 pub(crate) use walk::{Edge, Walk};
-pub(crate) use write::{Existing, Fill, Put, PutError, Source, Write};
+pub(crate) use write::{Existing, Fill, Known, Put, PutError, Source, Write};
+pub(crate) use writer::{Borrowed, Owned, Way};
 
 use memory::{Header, Word, BLOCK, BLOCK_ALIGN, HEAD, TAIL};
 use node::{key_at, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION};
@@ -52,6 +58,9 @@ pub(crate) struct List<O, M: Memory, const VERSIONS: bool, T: Trailer = ()> {
   base: NonNull<u8>,
   /// Where the first block of the list begins.
   start: u32,
+  /// As soon as the arena ends behind this byte, an entry can get bytes that were given back before.
+  /// No arena ends behind `u32::MAX`, so that stands for never.
+  reuses_from: u32,
   seed: u64,
   order: O,
   // All handles must agree on the size of a trailer, even across subtype coercions.
@@ -77,6 +86,7 @@ impl<O: Clone, M: Memory, const VERSIONS: bool, T: Trailer> Clone for List<O, M,
       arena: self.arena.clone(),
       base: self.base,
       start: self.start,
+      reuses_from: self.reuses_from,
       seed: self.seed,
       order: self.order.clone(),
       trailer: PhantomData,
@@ -99,6 +109,7 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
       arena,
       base,
       start,
+      reuses_from: u32::MAX,
       seed,
       order,
       trailer: PhantomData,
@@ -119,6 +130,21 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
     Ok(list)
   }
 
+  /// Says what the arena does with bytes that are given back. Without this, it keeps none of them.
+  ///
+  /// An arena that keeps them still takes the bytes for an entry from its end, as long as the entry
+  /// fits there. If one does not fit although a sixteenth of the arena is left, it is larger than
+  /// that, and the arena has room for no more than sixteen of its kind. So it is enough to expect
+  /// entries in such bytes when the last sixteenth has begun.
+  pub(crate) fn with_freelist(mut self, freelist: Freelist) -> Self {
+    let capacity = self.arena.capacity();
+    self.reuses_from = match freelist {
+      Freelist::None | Freelist::Discard => u32::MAX,
+      _ => (capacity - capacity / 16) as u32,
+    };
+    self
+  }
+
   #[inline]
   pub(crate) const fn arena(&self) -> &M::Arena {
     &self.arena
@@ -131,15 +157,47 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
 
   /// The height of the next entry: each one half as often as the one below it.
   ///
-  /// It follows from the seed and from how much memory is taken. So the same inserts give the same
-  /// list, and nobody who does not know the seed can say how high an entry will be.
+  /// It follows from the seed and from the inserts before. So the same inserts give the same list, and
+  /// nobody who does not know the seed can say how high an entry will be.
   #[inline]
   pub(crate) fn height(&self) -> usize {
-    let taken = self.arena().allocated() as u64;
-    (crate::splitmix64(self.seed ^ taken.wrapping_mul(0x9e37_79b9_7f4a_7c15)).trailing_zeros()
-      as usize
-      + 1)
-      .min(MAX_HEIGHT)
+    self.height_in(&self.arena())
+  }
+
+  /// The height of the next entry that gets its bytes from `space`.
+  ///
+  /// It is made from a number that has to be another one for each entry. If the number stood still,
+  /// all entries would have the same height, and a search would go from one to the next. Which number
+  /// moves depends on where the bytes come from:
+  ///
+  /// - From the end of the arena: that moves.
+  /// - From the chunk of a writer: then the arena ends where it did, but the place in the chunk moves.
+  /// - From bytes that were given back before: then neither moves, but there is one entry more. Every
+  ///   insert writes that count, so the threads would wait for each other if all of them read it here
+  ///   too. An insert does so only when such bytes can be next.
+  #[inline]
+  pub(crate) fn height_in(&self, space: &impl Space<M::Arena>) -> usize {
+    let end = self.arena().allocated() as u64;
+    let mut taken = end | (space.cursor() as u64) << 32;
+    if end > u64::from(self.reuses_from) {
+      taken = taken.wrapping_add((self.len() as u64) << 32);
+    }
+    height_from(self.number(taken))
+  }
+
+  /// The heights of the entries of a batch. They do not depend on where each of them will lie: how
+  /// much memory an entry needs depends on its height, and that is asked first.
+  ///
+  /// The batch is one piece from the end of the arena, so the next one begins with another number.
+  #[inline]
+  pub(crate) fn heights(&self) -> Heights {
+    Heights(self.number(self.arena().allocated() as u64))
+  }
+
+  /// A number that follows from `from`, if one knows the seed.
+  #[inline(always)]
+  fn number(&self, from: u64) -> u64 {
+    crate::splitmix64(self.seed ^ from.wrapping_mul(STEP))
   }
 
   /// Returns the number of entries, the removed ones too.
@@ -282,6 +340,33 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
       node,
       value,
     }
+  }
+}
+
+/// An odd number without a pattern in its bits, so that its multiples have none either.
+const STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Every height is half as often as the one below it: so are the zeros at the end of a number.
+#[inline(always)]
+const fn height_from(number: u64) -> usize {
+  let height = number.trailing_zeros() as usize + 1;
+  if height < MAX_HEIGHT {
+    height
+  } else {
+    MAX_HEIGHT
+  }
+}
+
+/// The heights of the entries of a batch, one after the other.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Heights(u64);
+
+impl Heights {
+  /// Returns the height of the entry with this index, always the same.
+  #[inline]
+  pub(crate) const fn at(self, index: usize) -> usize {
+    let number = self.0.wrapping_add((index as u64).wrapping_mul(STEP));
+    height_from(crate::splitmix64(number))
   }
 }
 

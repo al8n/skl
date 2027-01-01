@@ -21,59 +21,59 @@ path = "benches/icount.rs"
 name = "icount"
 harness = false
 
+[[bench]]
+path = "benches/memtable.rs"
+name = "memtable"
+harness = false
+
 [[example]]
 name = "heap"
 path = "examples/heap.rs"
+required-features = ["std"]
 
 [[example]]
 name = "generic"
 path = "examples/generic.rs"
+required-features = ["std"]
 
 [[example]]
 name = "multiple-version"
 path = "examples/multiple_version.rs"
+required-features = ["std"]
 
 [[example]]
-name = "mmap"
-path = "examples/mmap.rs"
-required-features = ["memmap"]
-
-[[example]]
-name = "mmap-anon"
-path = "examples/mmap_anon.rs"
-required-features = ["memmap"]
-
-[[example]]
-name = "multiple_maps"
-path = "examples/multiple_maps.rs"
-required-features = ["memmap"]
+name = "options"
+path = "examples/options.rs"
+required-features = ["std"]
 
 [features]
 default = ["std"]
-alloc = ["rarena-allocator/alloc", "dbutils/alloc"]
+alloc = ["rarena-allocator/alloc", "keyway/alloc"]
 memmap = ["rarena-allocator/memmap", "std"]
-std = ["either/default", "dbutils/default", "rarena-allocator/std", "among/default", "tracing?/std"]
-tracing = ["dep:tracing", "rarena-allocator/tracing"]
+std = ["rarena-allocator/std", "keyway/std"]
+tracing = ["rarena-allocator/tracing"]
 
 [dependencies]
-among = { version = "0.1", default-features = false, features = ["either"] }
-arbitrary-int = { version = "1", default-features = false }
-bitflags = "2"
-dbutils = { version = "0.14", default-features = false }
-
-either = { version = "1", default-features = false }
-
-rarena-allocator = { git = "https://github.com/al8n/rarena.git", rev = "193425037f7cda0dd29e811ee20d5db24dd91090", default-features = false, features = ["offset"] }
-viewit = "0.1.5"
-paste = "1"
-
-tracing = { version = "0.1", default-features = false, optional = true }
+keyway = { git = "https://github.com/al8n/keyway.git", rev = "73f697e3b3f1820b4327f0d14246d0fd75580637", default-features = false }
+rarena-allocator = { version = "0.7", default-features = false, features = ["segment"] }
 
 [dev-dependencies]
+arenaskiplist = "0.2"
 criterion = "0.5"
 crossbeam-skiplist = "0.1"
-tempfile = "3"
 parking_lot = "0.12"
+
+# Other maps in `benches/memtable.rs` built only on 64-bit x86 and ARM targets.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
+arc-swap = "1"
+artmap = "0.8.0"
+concurrent-map = "5.0"
+crossbeam-epoch = "0.9"
+ferntree = "0.7.0"
+iradix = "0.5.0"
+masstree = { version = "1.0.1", default-features = false }
+scc = "3.9"
+vart = "0.11.0"
 
 [profile.bench]
 opt-level = 3
@@ -98,24 +98,4 @@ single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(all_skl_tests)',
   'cfg(skl_msan_neg)',
-  'cfg(test_generic_unsync_versioned)',
-  'cfg(test_generic_unsync_map)',
-  'cfg(test_generic_sync_versioned)',
-  'cfg(test_generic_sync_map)',
-  'cfg(test_generic_sync_multiple_version_concurrent)',
-  'cfg(test_generic_sync_map_concurrent)',
-  'cfg(test_generic_sync_multiple_version_concurrent_with_optimistic_freelist)',
-  'cfg(test_generic_sync_map_concurrent_with_optimistic_freelist)',
-  'cfg(test_generic_sync_multiple_version_concurrent_with_pessimistic_freelist)',
-  'cfg(test_generic_sync_map_concurrent_with_pessimistic_freelist)', 
-  'cfg(test_dynamic_unsync_versioned)',
-  'cfg(test_dynamic_unsync_map)',
-  'cfg(test_dynamic_sync_versioned)',
-  'cfg(test_dynamic_sync_map)',
-  'cfg(test_dynamic_sync_multiple_version_concurrent)',
-  'cfg(test_dynamic_sync_map_concurrent)',
-  'cfg(test_dynamic_sync_multiple_version_concurrent_with_optimistic_freelist)',
-  'cfg(test_dynamic_sync_map_concurrent_with_optimistic_freelist)',
-  'cfg(test_dynamic_sync_multiple_version_concurrent_with_pessimistic_freelist)',
-  'cfg(test_dynamic_sync_map_concurrent_with_pessimistic_freelist)', 
 ] }

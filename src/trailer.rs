@@ -22,12 +22,20 @@ impl Expires {
     Self(seconds)
   }
 
-  /// Creates an expiration `duration` after the current Unix epoch second, saturating at
-  /// `u64::MAX`.
+  /// Creates an expiration at `now + duration`, rounded up to a whole second so an entry is
+  /// visible for at least `duration` and for less than a second more, saturating at `u64::MAX`.
   #[inline]
   #[must_use]
   pub fn after(duration: Duration) -> Self {
-    Self(Self::now().saturating_add(duration.as_secs()))
+    let end = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .unwrap_or_default()
+      .saturating_add(duration);
+    Self(
+      end
+        .as_secs()
+        .saturating_add(u64::from(end.subsec_nanos() != 0)),
+    )
   }
 
   /// Creates an expiration that does not expire (`u64::MAX`).

@@ -9,6 +9,7 @@
 - Drop the `among`, `arbitrary-int`, `bitflags`, `dbutils`, `either`, `paste`, and `viewit` dependencies.
 - Derive skip list node heights deterministically from a per-list seed (`Options::with_seed`) and the arena allocation offset, dropping the `rand`/`getrandom` dependencies.
 - Add portable deterministic cross-arch ABBA and Valgrind Callgrind (`Ir`/`D1mr`/`DLmr`) benchmark suite and CI workflow.
+- **Breaking**: Mark `Error` as `#[non_exhaustive]` so feature-gated and future variants do not break external `match` expressions.
 - **Breaking**: Move to `rarena-allocator` 0.7 (`segment`).
 
 ## 0.22

@@ -1071,6 +1071,19 @@ macro_rules! unversioned_suite {
         #[cfg(not(miri))]
         {
           use core::time::Duration;
+          use std::time::{SystemTime, UNIX_EPOCH};
+
+          let start = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+          let half = Expires::after(Duration::from_millis(500));
+          assert!(
+            half.seconds() > start,
+            "expected half-second expiration {} to be above start second {start}",
+            half.seconds()
+          );
+          assert_eq!(Expires::after(Duration::MAX).seconds(), u64::MAX);
 
           let exp = Expires::after(Duration::from_secs(3600));
           map.insert_with_trailer("live", 3, exp).unwrap();

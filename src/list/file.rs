@@ -38,8 +38,8 @@ const NAME: usize = 80;
 
 /// What kind of list this is. A file is opened as the same kind, or not at all.
 ///
-/// Like all numbers of a list, these have their bytes in the order of the machine. So a machine with
-/// the other order reads another `number` here, and refuses the file.
+/// Like all numbers of a list, these have their bytes in the order of the machine. A machine with the
+/// other order does not come this far, since the arena refuses the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub(super) struct Format {

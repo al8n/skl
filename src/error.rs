@@ -8,8 +8,8 @@ pub use crate::list::Damage;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Mismatch {
-  /// The file has no map that this version can read. It is from another version of this crate, or
-  /// from a machine that has the bytes of its numbers in the other order, or no map at all.
+  /// The file has no map that this version can read. It is from another version of this crate, or it
+  /// has something else in it.
   Format,
   /// The map has another [magic version](crate::Options::with_magic_version). This is the one in the
   /// file.

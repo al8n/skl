@@ -441,8 +441,8 @@ impl<C> Builder<C> {
   /// - [`Error::Damaged`] if the walk comes to something that cannot be. It looks at the places of the
   ///   entries and not at what is in them, which [`check`](crate::SkipMap::check) does.
   /// - [`Error::ArenaTooSmall`] if the capacity is too small for a map.
-  /// - [`Error::IO`] if the system refuses the file, if it is none of this crate, or if only the file or
-  ///   only this builder has a free list.
+  /// - [`Error::IO`] if the system refuses the file, if it is none of this crate or from a machine with
+  ///   the other order of bytes, or if only the file or only this builder has a free list.
   ///
   /// # Safety
   ///

@@ -220,7 +220,7 @@ fn a_list_that_was_not_finished_is_made_anew() {
   let random = Random::new(1);
   for round in 0..20 {
     let mut file = whole.clone();
-    for word in file[start..].chunks_exact_mut(8) {
+    for word in file[start..].as_chunks_mut::<8>().0 {
       if round == 0 || random.one_in(2) {
         word.fill(0);
       }

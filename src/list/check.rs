@@ -168,17 +168,19 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
         }
         // Each step on this level is one or more on the level below. That one has come to its end, so
         // this one does too.
-        while level > 0 {
-          // SAFETY: The level below has been looked at, and `below` is on it.
-          below = unsafe { self.next(below, level - 1) }.to();
-          if below == node {
-            break;
-          }
-          if below == tail {
-            return Err(Damage::Below {
-              level: here,
-              node: at,
-            });
+        if level > 0 {
+          loop {
+            // SAFETY: The level below has been looked at, and `below` is on it.
+            below = unsafe { self.next(below, level - 1) }.to();
+            if below == node {
+              break;
+            }
+            if below == tail {
+              return Err(Damage::Below {
+                level: here,
+                node: at,
+              });
+            }
           }
         }
         let (side, shared) = match before {

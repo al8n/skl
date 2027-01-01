@@ -4,6 +4,8 @@
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
 #![allow(unexpected_cfgs, clippy::type_complexity, rustdoc::bare_urls)]
+// Without files, the documentation still names what is only there for them.
+#![cfg_attr(not(feature = "memmap"), allow(rustdoc::broken_intra_doc_links))]
 
 #[cfg(not(feature = "std"))]
 extern crate alloc as std;

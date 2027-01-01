@@ -285,7 +285,7 @@ fn a_map_can_get_more_room() {
     let (map, found) = Plain::write(Options::new(capacity), &path).unwrap();
     assert_eq!(found, Found::Unflushed);
     assert_eq!(map.remaining(), left + len - 4096);
-    assert_eq!(map.rows(), [row.clone()]);
+    assert_eq!(map.rows(), std::slice::from_ref(&row));
     drop(map);
     assert_eq!(fs::metadata(&path).unwrap().len(), len as u64);
   }

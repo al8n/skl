@@ -13,7 +13,10 @@ use core::ops::Bound;
 use std::collections::BTreeMap;
 
 use libfuzzer_sys::fuzz_target;
-use skl::{Ascend, Descend, Error, Expires};
+use skl::{
+  keyway::{Ascend, Descend},
+  Error, Expires,
+};
 
 const EXP_BASE: u64 = 4_000_000_000_000;
 const MAX_OPS: usize = 256;
@@ -55,10 +58,11 @@ fn in_order_range(k: u64, start: Bound<u64>, end: Bound<u64>, descending: bool) 
 }
 
 macro_rules! run_unversioned {
-  ($fn_name:ident, $map:path, $cmp_ty:ty, $cmp_val:expr, $descending:expr) => {
+  ($fn_name:ident, $($map:ident)::+, $cmp_ty:ty, $cmp_val:expr, $descending:expr) => {
     fn $fn_name(capacity: u32, ops: &[u8]) {
       let map =
-        <$map<u64, u64, $cmp_ty, Expires>>::with_comparator(capacity, $cmp_val).expect("map init");
+        <$($map)::+<u64, u64, $cmp_ty, Expires>>::with_comparator(capacity, $cmp_val)
+          .expect("map init");
       let mut model = BTreeMap::<u64, (Option<u64>, u64)>::new();
       let mut next_val = 1u64;
 

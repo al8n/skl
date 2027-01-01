@@ -14,7 +14,10 @@ use core::{cmp::Reverse, ops::Bound};
 use std::collections::BTreeMap;
 
 use libfuzzer_sys::fuzz_target;
-use skl::{Ascend, Descend, Error, Expires};
+use skl::{
+  keyway::{Ascend, Descend},
+  Error, Expires,
+};
 
 /// Base timestamp far in the future so `Expires::now()` never falsely expires live entries
 /// during writes, while `valid_at(EXP_BASE + now)` deterministically tests live and expired states.
@@ -107,10 +110,11 @@ fn in_order_range(k: u64, start: Bound<u64>, end: Bound<u64>, descending: bool) 
 }
 
 macro_rules! run_versioned {
-  ($fn_name:ident, $map:path, $cmp_ty:ty, $cmp_val:expr, $descending:expr) => {
+  ($fn_name:ident, $($map:ident)::+, $cmp_ty:ty, $cmp_val:expr, $descending:expr) => {
     fn $fn_name(capacity: u32, ops: &[u8]) {
       let map =
-        <$map<u64, u64, $cmp_ty, Expires>>::with_comparator(capacity, $cmp_val).expect("map init");
+        <$($map)::+<u64, u64, $cmp_ty, Expires>>::with_comparator(capacity, $cmp_val)
+          .expect("map init");
       let mut model = BTreeMap::<(u64, Reverse<u64>), (Option<u64>, u64)>::new();
       let mut next_val = 1u64;
 

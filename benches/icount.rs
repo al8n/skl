@@ -24,8 +24,8 @@ mod driver {
   use skl::{__list::Bytes, versioned::SkipMap as VersionedSkipMap, SkipMap};
 
   use super::common::{
-    build_mvcc_fixture, build_skl_fixture, run_skl_batch_insert, run_skl_get_hit, run_skl_get_many,
-    run_skl_get_miss, run_skl_insert, run_skl_mvcc_get_hit, run_skl_mvcc_insert,
+    build_mvcc_fixture, build_skl_fixture, run_skl_batch_insert, run_skl_check, run_skl_get_hit,
+    run_skl_get_many, run_skl_get_miss, run_skl_insert, run_skl_mvcc_get_hit, run_skl_mvcc_insert,
     run_skl_range_scan, run_skl_writer_insert, splitmix64, SplitMix64, WorkloadData,
   };
 
@@ -183,11 +183,25 @@ mod driver {
     BatchInsert,
     GetMany,
     GetManyLarge,
+    Check,
+    #[cfg(all(feature = "memmap", target_pointer_width = "64"))]
+    Open(Opening),
     List {
       shape: ListShape,
       versions: bool,
       work: ListWork,
     },
+  }
+
+  /// How a file is opened.
+  #[cfg(all(feature = "memmap", target_pointer_width = "64"))]
+  #[derive(Clone, Copy)]
+  enum Opening {
+    ForReading,
+    /// It was flushed, so the map is taken as it is.
+    ForWriting,
+    /// It was not, so somebody goes through the whole map once.
+    AfterAKill,
   }
 
   #[derive(Clone, Copy)]
@@ -302,6 +316,29 @@ mod driver {
       name: "get_many_hit_large",
       kind: CaseKind::GetManyLarge,
       expect_zero_alloc: true,
+    },
+    Case {
+      name: "check",
+      kind: CaseKind::Check,
+      expect_zero_alloc: true,
+    },
+    #[cfg(all(feature = "memmap", target_pointer_width = "64"))]
+    Case {
+      name: "file_open_for_reading",
+      kind: CaseKind::Open(Opening::ForReading),
+      expect_zero_alloc: false,
+    },
+    #[cfg(all(feature = "memmap", target_pointer_width = "64"))]
+    Case {
+      name: "file_open_for_writing",
+      kind: CaseKind::Open(Opening::ForWriting),
+      expect_zero_alloc: false,
+    },
+    #[cfg(all(feature = "memmap", target_pointer_width = "64"))]
+    Case {
+      name: "file_open_after_a_kill",
+      kind: CaseKind::Open(Opening::AfterAKill),
+      expect_zero_alloc: false,
     },
     list_case!(
       "list_random16_plain_insert_random",
@@ -671,6 +708,8 @@ mod driver {
       data: WorkloadData,
       map: VersionedSkipMap,
     },
+    #[cfg(all(feature = "memmap", target_pointer_width = "64"))]
+    File(super::common::MapFile),
     ListInsert(ListData),
     ListRead {
       data: ListData,
@@ -697,7 +736,8 @@ mod driver {
         | CaseKind::GetMiss
         | CaseKind::RangeScan
         | CaseKind::GetMany
-        | CaseKind::GetManyLarge => {
+        | CaseKind::GetManyLarge
+        | CaseKind::Check => {
           let entries = match kind {
             CaseKind::GetManyLarge => LARGE_MAP_N,
             _ => READ_MAP_N,
@@ -710,6 +750,12 @@ mod driver {
           let data = WorkloadData::generate(READ_MAP_N, READ_QUERY_N, RANGE_WINDOWS_N, RANGE_WIDTH);
           let map = build_mvcc_fixture(&data);
           Self::MvccRead { data, map }
+        }
+        #[cfg(all(feature = "memmap", target_pointer_width = "64"))]
+        CaseKind::Open(how) => {
+          let data = WorkloadData::generate(READ_MAP_N, 1, 1, 1);
+          let flushed = !matches!(how, Opening::AfterAKill);
+          Self::File(super::common::MapFile::new(&data, flushed))
         }
         CaseKind::List {
           shape,
@@ -789,6 +835,12 @@ mod driver {
       (CaseKind::GetMany | CaseKind::GetManyLarge, Fixture::Read { data, map }) => {
         run_skl_get_many(black_box(map), black_box(data))
       }
+      (CaseKind::Check, Fixture::Read { map, .. }) => run_skl_check(black_box(map)),
+      #[cfg(all(feature = "memmap", target_pointer_width = "64"))]
+      (CaseKind::Open(how), Fixture::File(file)) => match how {
+        Opening::ForReading => file.read(),
+        Opening::ForWriting | Opening::AfterAKill => file.write(),
+      },
       (CaseKind::List { versions, work, .. }, Fixture::ListInsert(data)) => {
         if versions {
           list_insert::<true>(black_box(data), work)

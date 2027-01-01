@@ -393,7 +393,7 @@ fn a_conditional_insert_rechecks_the_winning_word() {
     let current = list.get(&Key::new(b"k", list.order()), 0).unwrap();
     let live = value.is_some() && until > 4;
     let old = match result {
-      Put::Kept(entry) if live => entry,
+      Put::Kept(entry, _) if live => entry,
       Put::Replaced(entry) if !live => entry,
       _ => panic!("wrong winner"),
     };
@@ -461,7 +461,7 @@ fn a_removal_needs_only_its_trailer() {
       Existing::Replace,
     )
   };
-  assert!(matches!(result, Err(PutError::List(Error::Arena(_)))));
+  assert!(matches!(result, Err(PutError::List(Error::Full { .. }))));
   let kept = list.get_visible(&Key::new(b"k", list.order()), 0).unwrap();
   assert_eq!(
     (kept.trailer(), kept.value()),

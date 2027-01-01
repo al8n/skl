@@ -29,6 +29,7 @@ macro_rules! byte_order {
 mod build;
 mod check;
 mod codes;
+mod many;
 mod memory;
 mod model;
 mod search;
@@ -36,6 +37,9 @@ mod threads;
 mod trailer;
 mod walk;
 mod write;
+mod writer;
+
+pub(crate) use writer::AtHeight;
 
 fn arena<M: Memory>(capacity: u32) -> M::Arena {
   SegmentOptions::new()
@@ -50,9 +54,11 @@ fn list<O, M: Memory, const VERSIONS: bool>(capacity: u32, order: O) -> List<O, 
   List::new_in(arena::<M>(capacity), order, 0).unwrap()
 }
 
-/// A moment in an insert at which it matters what others do.
+/// A moment at which it matters what others do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Moment {
+pub(crate) enum Moment {
+  /// The arena has room for a batch, and the batch does not have it yet.
+  Room,
   /// There is such an entry, its value was read, and the new one is not there yet.
   Found,
   /// The place is found, and the entry is written.
@@ -69,9 +75,9 @@ std::thread_local! {
   static NEXT: RefCell<Option<(Moment, Action)>> = const { RefCell::new(None) };
 }
 
-/// Does something the next time that an insert of this thread comes to `moment`: what another thread
-/// could do then.
-fn at(moment: Moment, action: impl FnOnce() + 'static) {
+/// Does something the next time that this thread comes to `moment`: what another thread could do
+/// then.
+pub(crate) fn at(moment: Moment, action: impl FnOnce() + 'static) {
   NEXT.with_borrow_mut(|next| *next = Some((moment, Box::new(action))));
 }
 
@@ -80,7 +86,7 @@ fn forget() {
   NEXT.set(None);
 }
 
-/// Is called by every insert, at every moment.
+/// Is called at every such moment.
 pub(super) fn meanwhile(moment: Moment) {
   let action = NEXT.with_borrow_mut(|next| next.take_if(|(when, _)| *when == moment));
   if let Some((_, action)) = action {

@@ -243,7 +243,7 @@ fn a_value_that_changes_meanwhile_is_not_lost() {
     let done = match put(&list, 1, b"k", new, existing) {
       Put::New(_) => Answer::New,
       Put::Replaced(entry) => Answer::Replaced(value(entry.value())),
-      Put::Kept(entry) => Answer::Kept(value(entry.value())),
+      Put::Kept(entry, _) => Answer::Kept(value(entry.value())),
     };
     super::forget();
     assert_eq!(done, answer, "{there:?} {new:?} {existing:?} {others:?}");
@@ -309,9 +309,9 @@ fn gives_back<M: Memory + 'static>() {
     // The key is there, and that is known only after it was written.
     let (key, value) = (Given::Later(b"there"), Some(Given::Later(b"other")));
     let kept = list.insert(arena, 4, 0, key, value, Existing::Keep);
-    assert!(matches!(kept, Ok(Put::Kept(entry)) if has(entry, b"value")));
+    assert!(matches!(kept, Ok(Put::Kept(entry, _)) if has(entry, b"value")));
     let kept = list.insert(&mut chunk, 4, 0, key, value, Existing::Keep);
-    assert!(matches!(kept, Ok(Put::Kept(_))));
+    assert!(matches!(kept, Ok(Put::Kept(..))));
     let kept = list.insert(
       &mut chunk,
       4,
@@ -320,7 +320,7 @@ fn gives_back<M: Memory + 'static>() {
       NOTHING,
       Existing::Replace,
     );
-    assert!(matches!(kept, Ok(Put::Kept(entry)) if entry.value().is_none()));
+    assert!(matches!(kept, Ok(Put::Kept(entry, _)) if entry.value().is_none()));
     assert_eq!((left(&list), chunk.remaining()), free);
 
     // The function that writes the key or the value fails, or it panics.
@@ -382,7 +382,7 @@ fn gives_back<M: Memory + 'static>() {
       ));
     }
     let failed = list.insert(arena, 2, 0, &b"k"[..], Some(fails(1 << 20)), Existing::Keep);
-    assert!(matches!(failed, Err(PutError::List(Error::Arena(_)))));
+    assert!(matches!(failed, Err(PutError::List(Error::Full { .. }))));
     let failed = list.insert(
       arena,
       2,
@@ -391,7 +391,7 @@ fn gives_back<M: Memory + 'static>() {
       Some(fails(1 << 20)),
       Existing::Replace,
     );
-    assert!(matches!(failed, Err(PutError::List(Error::Arena(_)))));
+    assert!(matches!(failed, Err(PutError::List(Error::Full { .. }))));
   }
   assert_eq!((left(&list), chunk.remaining()), free);
   assert_eq!(list.len(), 2);
@@ -475,7 +475,7 @@ fn a_full_arena_keeps_what_it_has() {
       Ok(_) => {
         model.run(&operation);
       }
-      Err(PutError::List(Error::Arena(_))) => full += 1,
+      Err(PutError::List(Error::Full { .. })) => full += 1,
       Err(error) => panic!("{error:?}"),
     }
     model.check(&list);
@@ -484,7 +484,7 @@ fn a_full_arena_keeps_what_it_has() {
 
 /// Orders bytes, until it has done so often enough.
 #[derive(Debug, Clone)]
-struct Fuse(Rc<core::cell::Cell<usize>>);
+pub(super) struct Fuse(pub(super) Rc<core::cell::Cell<usize>>);
 
 byte_order!(Fuse);
 

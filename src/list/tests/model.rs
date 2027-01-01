@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, vec::Vec};
 use rarena_allocator::segment::AnySegment;
 
 use crate::{
-  list::{memory::Word, node::Node, Existing, Fill, List, Memory, Order, Put, Source, Space},
+  list::{memory::Word, node::Node, Existing, Fill, List, Memory, Order, Put, Source, Space, Way},
   splitmix64,
 };
 
@@ -124,6 +124,23 @@ impl Operation {
     list: &List<O, M, VERSIONS>,
     space: &mut impl Space<M::Arena>,
   ) -> Answer {
+    let (key, value) = self.given();
+    // SAFETY: The callers take the arena of the list or a part of it.
+    let put = unsafe { list.insert(space, self.height, self.version, key, value, self.existing) };
+    self.answer(&put.unwrap())
+  }
+
+  /// Does the same through a writer.
+  pub(super) fn run_through<'a, O: Order + 'a, M: Memory + 'a, const VERSIONS: bool>(
+    &self,
+    mut way: impl Way<'a, O, M, VERSIONS, ()>,
+  ) -> Answer {
+    let (key, value) = self.given();
+    let put = way.put(self.height, self.version, key, ((), value), self.existing);
+    self.answer(&put.unwrap())
+  }
+
+  fn given(&self) -> (Given<'_>, Option<Given<'_>>) {
     let given = |bytes, later| {
       if later {
         Given::Later(bytes)
@@ -131,15 +148,18 @@ impl Operation {
         Given::Now(bytes)
       }
     };
-    let key = given(self.key.as_slice(), self.later.0);
-    let value = self
-      .value
-      .as_deref()
-      .map(|value| given(value, self.later.1));
-    // SAFETY: The callers take the arena of the list or a part of it.
-    let put =
-      unsafe { list.insert(space, self.height, self.version, key, value, self.existing) }.unwrap();
-    let (Put::New(entry) | Put::Replaced(entry) | Put::Kept(entry)) = put;
+    let value = self.value.as_deref();
+    (
+      given(self.key.as_slice(), self.later.0),
+      value.map(|value| given(value, self.later.1)),
+    )
+  }
+
+  fn answer<O: Order, M: Memory, const VERSIONS: bool>(
+    &self,
+    put: &Put<'_, O, M, VERSIONS>,
+  ) -> Answer {
+    let (Put::New(entry) | Put::Replaced(entry) | Put::Kept(entry, _)) = put;
     assert_eq!(entry.key(), self.key);
     assert_eq!(entry.version(), self.version);
     let value = entry.value().map(<[u8]>::to_vec);
@@ -149,7 +169,7 @@ impl Operation {
         Answer::New
       }
       Put::Replaced(_) => Answer::Replaced(value),
-      Put::Kept(_) => Answer::Kept(value),
+      Put::Kept(..) => Answer::Kept(value),
     }
   }
 }

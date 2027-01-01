@@ -97,5 +97,5 @@ assert_eq!(all.iter().count(), 2);
 
 - **File-backed mmap constructors (`map`, `map_mut`, `flush`)** are temporarily removed in `0.23.0` while the unified list stabilizes; in-memory heap arenas via `SkipMap::new`, `with_comparator`, and `Builder::alloc` remain available.
 - **Dropped dependencies:** `among`, `arbitrary-int`, `bitflags`, `dbutils`, `either`, `paste`, `viewit`, `rand`, and `getrandom`.
-- **Backing allocator:** upgraded to `rarena-allocator 0.7` (`offset` surface).
+- **Backing allocator:** upgraded to `rarena-allocator 0.7` (`segment` surface).
 - See the four updated runnable examples in [`examples/`](examples/) (`heap`, `generic`, `multiple-version`, `options`).

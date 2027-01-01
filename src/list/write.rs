@@ -8,7 +8,7 @@ use core::{
 };
 
 use keyway::{fill, Invalid, Out};
-use rarena_allocator::offset::{Allocator, VacantBuffer};
+use rarena_allocator::segment::{AnySegment, VacantBuffer};
 
 use crate::error::Error;
 

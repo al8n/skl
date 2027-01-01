@@ -3,7 +3,7 @@
 use core::{cell::Cell, sync::atomic::Ordering::Acquire};
 use std::{collections::BTreeMap, vec::Vec};
 
-use rarena_allocator::offset::Allocator;
+use rarena_allocator::segment::AnySegment;
 
 use crate::{
   list::{memory::Word, node::Node, Existing, Fill, List, Memory, Order, Put, Source, Space},

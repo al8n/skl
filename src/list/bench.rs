@@ -2,7 +2,7 @@
 
 use core::{num::NonZeroU32, ops::Bound};
 
-use rarena_allocator::offset::{Allocator, Freelist, Options};
+use rarena_allocator::segment::{AnySegment, Freelist, SegmentOptions};
 
 use super::{Ascend, Edge, Existing, Key, List, Shared, Walk, MAX_HEIGHT};
 
@@ -17,7 +17,7 @@ impl<const VERSIONS: bool> Bytes<VERSIONS> {
 
   /// Makes an empty list with an arena of its own and an explicit height seed.
   pub fn with_seed(capacity: u32, seed: u64) -> Self {
-    let arena = Options::new()
+    let arena = SegmentOptions::new()
       .with_capacity(capacity)
       .with_maximum_alignment(128)
       .with_freelist(Freelist::None)

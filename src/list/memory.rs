@@ -6,8 +6,8 @@ use core::{
   sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-use rarena_allocator::offset::{
-  sync, unsync, Allocator, Error as ArenaError, SubBump, SubBumpOwned, VacantBuffer,
+use rarena_allocator::segment::{
+  AnySegment, Error as ArenaError, LocalSegment, Segment, SubBump, SubBumpOwned, VacantBuffer,
 };
 
 use super::node::{LINK, MAX_HEIGHT, VERSION};
@@ -19,7 +19,7 @@ use super::node::{LINK, MAX_HEIGHT, VERSION};
 ///   bytes are one of them.
 /// - If threads can share the arena, they can share these words.
 pub(crate) unsafe trait Memory {
-  type Arena: Allocator;
+  type Arena: AnySegment;
   type U32: Word<u32>;
   type U64: Word<u64>;
 }
@@ -29,7 +29,7 @@ pub(crate) struct Shared;
 
 // SAFETY: Atomic numbers have the size of their numbers and are aligned to it.
 unsafe impl Memory for Shared {
-  type Arena = sync::Arena;
+  type Arena = Segment<'static>;
   type U32 = AtomicU32;
   type U64 = AtomicU64;
 }
@@ -43,7 +43,7 @@ pub(crate) struct Local;
 // SAFETY: A `Cell` has the size and the alignment of what is in it, and threads cannot share this
 // arena.
 unsafe impl Memory for Local {
-  type Arena = unsync::Arena;
+  type Arena = LocalSegment<'static>;
   type U32 = Cell<u32>;
   type U64 = Cell<u64>;
 }
@@ -184,27 +184,27 @@ macro_rules! words {
 words!(u32: AtomicU32, u64: AtomicU64);
 
 /// Where a new entry gets its bytes: the arena, or a chunk of it that a writer has for itself.
-pub(crate) trait Space<A: Allocator> {
+pub(crate) trait Space<A: AnySegment> {
   /// Reserves `size` bytes at an address that is a multiple of `align`. They go back when the
   /// reservation is dropped, unless it was committed.
   fn reserve(&mut self, size: u32, align: u32) -> Result<VacantBuffer<'_, A>, ArenaError>;
 }
 
-impl<A: Allocator> Space<A> for &A {
+impl<A: AnySegment> Space<A> for &A {
   #[inline(always)]
   fn reserve(&mut self, size: u32, align: u32) -> Result<VacantBuffer<'_, A>, ArenaError> {
     self.alloc_uninit_aligned(size, align)
   }
 }
 
-impl<A: Allocator> Space<A> for SubBump<'_, A> {
+impl<A: AnySegment> Space<A> for SubBump<'_, A> {
   #[inline(always)]
   fn reserve(&mut self, size: u32, align: u32) -> Result<VacantBuffer<'_, A>, ArenaError> {
     self.alloc_uninit_aligned(size, align)
   }
 }
 
-impl<A: Allocator> Space<A> for SubBumpOwned<A> {
+impl<A: AnySegment> Space<A> for SubBumpOwned<A> {
   #[inline(always)]
   fn reserve(&mut self, size: u32, align: u32) -> Result<VacantBuffer<'_, A>, ArenaError> {
     self.alloc_uninit_aligned(size, align)

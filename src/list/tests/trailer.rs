@@ -8,7 +8,7 @@ use std::{
 };
 
 use keyway::{Equivalentor, Order};
-use rarena_allocator::offset::Allocator;
+use rarena_allocator::segment::AnySegment;
 
 use crate::{
   error::Error,

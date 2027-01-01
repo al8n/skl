@@ -1,6 +1,6 @@
 //! From entry to entry, in both directions.
 
-use core::{ops::Bound, sync::atomic::Ordering::Acquire};
+use core::{mem, ops::Bound, sync::atomic::Ordering::Acquire};
 
 use super::{
   node::{Code, Link, Node, MOST},
@@ -66,6 +66,9 @@ impl<P: Probe> Edge<P> {
 /// It does not have the edges. Whoever has them gives the same ones to every call.
 ///
 /// An entry that another thread inserts meanwhile is on the way, or it is not. None comes twice.
+///
+/// A step or a seek asks the order and the trailers, and they can panic. The walk is then where it
+/// was, and it can be used again.
 pub(crate) struct Walk<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer = ()> {
   list: &'a List<O, M, VERSIONS, T>,
   version: u64,
@@ -92,6 +95,31 @@ impl<O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer> Clone
 impl<O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer> Copy
   for Walk<'_, O, M, VERSIONS, ALL, T>
 {
+}
+
+/// A step that is not finished.
+///
+/// The walk looks at one entry after the other, and notes at once what it learns about its edges.
+/// Then it asks the order and the trailer whether the entry is the next one. If one of them panics,
+/// the notes belong to an entry that the walk has not come to, and with them it would end too early.
+/// So this takes them back.
+///
+/// It costs nothing where nothing can panic. Notes in locals, stored when the step is finished, would
+/// be simpler, but then a walk back needs up to 5 % more instructions.
+struct Step<'w, 'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer> {
+  walk: &'w mut Walk<'a, O, M, VERSIONS, ALL, T>,
+  limit: Code,
+  shared: u32,
+}
+
+impl<O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer> Drop
+  for Step<'_, '_, O, M, VERSIONS, ALL, T>
+{
+  #[inline]
+  fn drop(&mut self) {
+    self.walk.limit = self.limit;
+    self.walk.shared = self.shared;
+  }
 }
 
 impl<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer>
@@ -138,6 +166,20 @@ impl<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer>
   fn finish(&mut self) {
     self.reset();
     self.finished = true;
+  }
+
+  /// Looks for the next entry. If that panics, the walk is what it was.
+  #[inline(always)]
+  fn step<R>(&mut self, look: impl FnOnce(&mut Self) -> R) -> R {
+    let step = Step {
+      limit: self.limit,
+      shared: self.shared,
+      walk: self,
+    };
+    let found = look(step.walk);
+    // It is finished, so nothing is taken back.
+    mem::forget(step);
+    found
   }
 }
 
@@ -214,7 +256,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
       Some(_) => None,
       None => Some(self.list.last(end)),
     };
-    let next = self.backward(first, start);
+    let next = self.step(|walk| walk.backward(first, start));
     if next.is_some() {
       self.back = next;
     } else {
@@ -231,19 +273,23 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     start: Option<&Edge<P>>,
     end: Option<&Edge<P>>,
   ) -> Option<Entry<'a, O, M, VERSIONS, T>> {
-    self.reset();
     let list = self.list;
-    let Some(edge) = edge else {
-      return self.next(start, end);
-    };
-    let mut first = list.first(edge, self.version);
-    if let Some(start) = start {
-      // SAFETY: Neither end of the list, so an entry.
-      if first != list.tail() && start.is_behind(unsafe { list.key(first) }, 0).0 {
-        first = list.first(start, self.version);
+    // This walk stays as it is until the new one has found its first entry.
+    let mut walk = Self::at(list, self.version, self.now);
+    let next = if let Some(edge) = edge {
+      let mut first = list.first(edge, self.version);
+      if let Some(start) = start {
+        // SAFETY: Neither end of the list, so an entry.
+        if first != list.tail() && start.is_behind(unsafe { list.key(first) }, 0).0 {
+          first = list.first(start, self.version);
+        }
       }
-    }
-    self.forward(Some(first), end)
+      walk.forward(Some(first), end)
+    } else {
+      walk.next(start, end)
+    };
+    *self = walk;
+    next
   }
 
   /// Starts again with the last entry before `edge` that is between the two others. The front goes on
@@ -254,7 +300,6 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     start: Option<&Edge<P>>,
     end: Option<&Edge<P>>,
   ) -> Option<Entry<'a, O, M, VERSIONS, T>> {
-    self.reset();
     let list = self.list;
     let mut last = list.last(edge);
     if let Some(end) = end {
@@ -263,17 +308,11 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
         last = list.last(Some(end));
       }
     }
-    let found = self.backward(Some(last), start);
-    self.shared = 0;
-    match (&found, end) {
-      (Some(entry), Some(end)) => {
-        let (_, shared) = end.is_behind(entry.key(), 0);
-        self.limit = end.probe.code(shared);
-      }
-      (Some(_), None) => {}
-      (None, _) => self.finish(),
+    let found = Self::at(list, self.version, self.now).backward(Some(last), start);
+    match found {
+      Some(entry) => *self = Self::behind(entry, self.version, self.now, end),
+      None => self.finish(),
     }
-    self.front = found;
     found
   }
 
@@ -285,7 +324,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     first: Option<Node>,
     end: Option<&Edge<P>>,
   ) -> Option<Entry<'a, O, M, VERSIONS, T>> {
-    let next = self.find_forward(first, end);
+    let next = self.step(|walk| walk.find_forward(first, end));
     if next.is_some() {
       self.front = next;
     } else {

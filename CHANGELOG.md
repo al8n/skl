@@ -3,11 +3,14 @@
 ## UNRELEASED
 
 - **Breaking (`Ascend`)**: `Ascend` orders keys by their encoded bytes. Numeric types in `keyway` are encoded in order-preserving big-endian form (`Stored::ORDERED == true`) so they work directly with `Ascend`; any key type whose encoded bytes are not in its logical order (`Stored::ORDERED == false`) is rejected at compile time under `Ascend` / `Descend` and uses `By(Natural)` (or a custom comparator) instead.
-- **Breaking**: Replace the separate `generic` and `dynamic` map hierarchies, `Map` / `Arena` traits, and legacy writers with a single arena-backed skip list core serving `skl::SkipMap`, `skl::versioned::SkipMap`, and their single-threaded counterparts under `skl::unsync` (`With` for custom reader equivalence, `By` for decoded-key comparators, `*_by` queries of another type, `Trailer` and `Expires` for value trailers / expiration, `at(version)` / `all()` / `valid_at(now)` views).
+- **Breaking**: Replace the separate `generic` and `dynamic` map hierarchies and the `Map` / `Arena` traits with a single arena-backed skip list core serving `skl::SkipMap`, `skl::versioned::SkipMap`, and their single-threaded counterparts under `skl::unsync` (`With` for custom reader equivalence, `By` for decoded-key comparators, `*_by` queries of another type, `Trailer` and `Expires` for value trailers / expiration, `at(version)` / `all()` / `valid_at(now)` views).
 - **Breaking**: Require an explicit byte capacity in `SkipMap::new(capacity)` / `with_comparator` (no default capacity, no `Default`); full maps return `Error::Full { needs, left }` and leave the map unchanged. Unversioned `remove` retries on concurrent replacement and returns `Option<Entry>` without leaving a tombstone for absent keys.
 - **Breaking**: Temporarily remove file-backed mmap APIs (`map`, `map_mut`, `flush`) pending their reintroduction over the unified list; keep `Options` and `Builder` with explicit byte capacity and `with_seed`.
+- Add writers (`writer`, `writer_owned`): a thread that inserts many entries gets memory of its own and begins each search where its last entry went.
+- Add batches (`reserve`, `reserve_with_trailer`): the memory for all entries is taken in one piece and each of them is checked, and inserting them afterwards cannot fail.
+- Add `get_many`, which looks several keys up at a time.
 - Drop the `among`, `arbitrary-int`, `bitflags`, `dbutils`, `either`, `paste`, and `viewit` dependencies.
-- Derive skip list node heights deterministically from a per-list seed (`Options::with_seed`) and the arena allocation offset, dropping the `rand`/`getrandom` dependencies.
+- Derive skip list node heights deterministically from a per-list seed (`Options::with_seed`) and from where an entry gets its memory, dropping the `rand`/`getrandom` dependencies.
 - Add portable deterministic cross-arch ABBA and Valgrind Callgrind (`Ir`/`D1mr`/`DLmr`) benchmark suite and CI workflow.
 - **Breaking**: Mark `Error` as `#[non_exhaustive]` so feature-gated and future variants do not break external `match` expressions.
 - **Breaking**: Move to `rarena-allocator` 0.7 (`segment`).

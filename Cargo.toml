@@ -46,6 +46,11 @@ name = "options"
 path = "examples/options.rs"
 required-features = ["std"]
 
+[[example]]
+name = "writer"
+path = "examples/writer.rs"
+required-features = ["std"]
+
 [features]
 default = ["std"]
 alloc = ["rarena-allocator/alloc", "keyway/alloc"]

@@ -59,7 +59,7 @@ rarena-allocator = { version = "0.7", default-features = false, features = ["seg
 
 [dev-dependencies]
 arenaskiplist = "0.2"
-criterion = "0.5"
+criterion = "0.8"
 crossbeam-skiplist = "0.1"
 parking_lot = "0.12"
 

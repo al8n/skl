@@ -7,12 +7,15 @@ name: Benchmarks
 #                    and `icount --list / --check / --alloc --check`
 #   icount           dual-arch Linux (x86_64 + aarch64): single-CGU shared-lock Valgrind Callgrind
 #                    (`Ir, Dr, Dw, D1mr, DLmr, Bc, Bcm`) via two-point k1/k2 differencing plus
-#                    exact zero-noise allocation counts across all 9 `skl` workloads
+#                    exact zero-noise allocation counts across all `skl` workloads
 #   ab               dual-arch Linux (x86_64 + aarch64): same-runner alternating ABBA Criterion
-#                    comparison across `skl_bench`, optional A/A noise control (`control=true`) and
-#                    binary SHA-256 + `llvm-nm`/`llvm-objdump` capture (`disasm=true`)
+#                    comparison across `skl_bench` and `memtable` (its map sizes: `entries`,
+#                    map subset: `maps`), memtable `skl` vs best-other table, optional A/A noise
+#                    control (`control=true`), and binary SHA-256 + `llvm-nm`/`llvm-objdump`
+#                    capture (`disasm=true`)
 #   matrix-dispatch  5 platforms (Linux/macOS/Windows, x86_64 + aarch64) when `matrix=true`
-#   matrix-summary   cross-platform overview table, combined CSV, and JSON for `matrix-dispatch`
+#   matrix-summary   cross-platform overview table, memtable `skl` vs best-other table, combined
+#                    CSV, and JSON for `matrix-dispatch`
 
 on:
   push:
@@ -42,6 +45,16 @@ on:
         type: string
       filter:
         description: 'Optional Criterion benchmark regex filter (empty = all benchmarks)'
+        required: false
+        default: ''
+        type: string
+      entries:
+        description: "Map sizes for the memtable benchmark (empty = '2048 65536'; '1048576' takes about an hour)"
+        required: false
+        default: ''
+        type: string
+      maps:
+        description: "Space-separated memtable map names for SKL_BENCH_MAPS (empty = all maps)"
         required: false
         default: ''
         type: string
@@ -128,9 +141,11 @@ jobs:
           PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" "$py" -B -m py_compile \
             ci/bench/ab_compare.py \
             ci/bench/icount_run.py \
+            ci/bench/memtable_table.py \
             ci/bench/summarize_matrix.py
           "$py" -B ci/bench/ab_compare.py --selftest
           "$py" -B ci/bench/icount_run.py --selftest
+          "$py" -B ci/bench/memtable_table.py --selftest
           "$py" -B ci/bench/summarize_matrix.py --selftest
 
       - name: Cache cargo build and registry
@@ -166,13 +181,16 @@ jobs:
           set -euo pipefail
           source ci/bench/cargo_artifacts.sh
           skl_bench_bin="$(cargo_json "$RUNNER_TEMP/bench-build.jsonl" exe skl_bench | tail -n 1)"
-          if [ -z "$skl_bench_bin" ]; then
-            echo "::error::could not locate built skl_bench executable"
+          memtable_bin="$(cargo_json "$RUNNER_TEMP/bench-build.jsonl" exe memtable | tail -n 1)"
+          if [ -z "$skl_bench_bin" ] || [ -z "$memtable_bin" ]; then
+            echo "::error::could not locate the built skl_bench and memtable executables"
             exit 1
           fi
           skl_bench_bin="$(normalize_exe_path "$skl_bench_bin")"
+          memtable_bin="$(normalize_exe_path "$memtable_bin")"
           "$skl_bench_bin" --verify
           "$skl_bench_bin" --bench --test
+          "$memtable_bin" --bench --test
 
       - name: Verify icount harness (--list, --check, --alloc --check)
         run: |
@@ -311,7 +329,7 @@ jobs:
           - os: ubuntu-24.04-arm
             label: ubuntu-aarch64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
         with:
@@ -323,8 +341,11 @@ jobs:
           set -euo pipefail
           bash -n ci/bench/resolve_base_rev.sh ci/bench/cargo_artifacts.sh ci/bench/ab_bench.sh
           bash ci/bench/cargo_artifacts.sh --selftest
-          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -B -m py_compile ci/bench/ab_compare.py
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -B -m py_compile \
+            ci/bench/ab_compare.py \
+            ci/bench/memtable_table.py
           python3 -B ci/bench/ab_compare.py --selftest
+          python3 -B ci/bench/memtable_table.py --selftest
 
       - name: Resolve base revision and runner metadata
         env:
@@ -396,6 +417,9 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable && rustc --version
 
       - name: Run same-runner Criterion A/B
+        env:
+          SKL_BENCH_ENTRIES: ${{ inputs.entries || '' }}
+          SKL_BENCH_MAPS: ${{ inputs.maps || '' }}
         run: |
           set -euo pipefail
           args=(--rounds "$AB_ROUNDS")
@@ -414,6 +438,7 @@ jobs:
       - name: Compare timings and publish summary
         env:
           LABEL: ${{ matrix.label }}
+          SKL_BENCH_MAPS: ${{ inputs.maps || '' }}
         run: |
           set -euo pipefail
           summary_md="$RUNNER_TEMP/ab/ab-summary.md"
@@ -433,6 +458,29 @@ jobs:
           fi
           cat "$summary_md" >> "$GITHUB_STEP_SUMMARY"
 
+          memtable_md="$RUNNER_TEMP/ab/memtable-table.md"
+          memtable_csv="$RUNNER_TEMP/ab/memtable-table.csv"
+          memtable_json="$RUNNER_TEMP/ab/memtable-table.json"
+          python3 -B ci/bench/memtable_table.py \
+            --criterion-home "$RUNNER_TEMP/ab/criterion" \
+            --meta "$RUNNER_TEMP/ab/ab-meta.json" \
+            --host "$AB_HOST" \
+            --label "$LABEL" \
+            --csv "$memtable_csv" \
+            --json-out "$memtable_json" \
+            | tee "$memtable_md"
+          if [ ! -s "$memtable_md" ]; then
+            echo "::error::ci/bench/memtable_table.py produced empty output"
+            exit 1
+          fi
+          memtable_ran="$(python3 -B -c 'import json, sys; m = json.load(open(sys.argv[1], encoding="utf-8")); ran = "memtable" in (m.get("common") or []) or (m.get("mode") == "head-only" and "memtable" in (m.get("only_head") or [])); print("true" if ran else "false")' "$RUNNER_TEMP/ab/ab-meta.json")"
+          if [ "$memtable_ran" = "true" ] && [ -z "$AB_FILTER" ] && [ -z "$SKL_BENCH_MAPS" ] && ! grep -q '^|' "$memtable_md"; then
+            echo "::error::ci/bench/memtable_table.py produced no Markdown table"
+            exit 1
+          fi
+          printf '\n' >> "$GITHUB_STEP_SUMMARY"
+          cat "$memtable_md" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload A/B artifacts
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -443,6 +491,9 @@ jobs:
             ${{ runner.temp }}/ab/ab-results.csv
             ${{ runner.temp }}/ab/ab-results.json
             ${{ runner.temp }}/ab/ab-meta.json
+            ${{ runner.temp }}/ab/memtable-table.md
+            ${{ runner.temp }}/ab/memtable-table.csv
+            ${{ runner.temp }}/ab/memtable-table.json
             ${{ runner.temp }}/ab/criterion/**/estimates.json
             ${{ runner.temp }}/ab/criterion/**/benchmark.json
           if-no-files-found: warn
@@ -588,6 +639,9 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Run Criterion A/B on ${{ matrix.label }}
+        env:
+          SKL_BENCH_ENTRIES: ${{ inputs.entries || '' }}
+          SKL_BENCH_MAPS: ${{ inputs.maps || '' }}
         run: |
           set -euo pipefail
           args=(--rounds "$AB_ROUNDS")
@@ -645,11 +699,20 @@ jobs:
           merge-multiple: false
 
       - name: Selftest matrix summarizer
-        run: python3 -B ci/bench/summarize_matrix.py --selftest
+        run: |
+          set -euo pipefail
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -B -m py_compile \
+            ci/bench/ab_compare.py \
+            ci/bench/memtable_table.py \
+            ci/bench/summarize_matrix.py
+          python3 -B ci/bench/summarize_matrix.py --selftest
+          python3 -B ci/bench/memtable_table.py --selftest
 
       - name: Render cross-platform summary
         env:
           MATRIX_RESULT: ${{ needs.matrix-dispatch.result }}
+          FILTER_INPUT: ${{ inputs.filter || '' }}
+          MAPS_INPUT: ${{ inputs.maps || '' }}
         run: |
           set -euo pipefail
           args=(
@@ -668,6 +731,28 @@ jobs:
           fi
           cat matrix-summary.md >> "$GITHUB_STEP_SUMMARY"
 
+          table_args=(
+            --artifacts-dir matrix-artifacts
+            --expect ubuntu-x86_64 ubuntu-aarch64 macos-aarch64 windows-x86_64 windows-aarch64
+            --csv memtable-matrix-table.csv
+            --json-out memtable-matrix-table.json
+          )
+          if [ "$MATRIX_RESULT" != "success" ]; then
+            table_args+=(--allow-partial)
+          fi
+          python3 -B ci/bench/memtable_table.py "${table_args[@]}" | tee memtable-matrix-table.md
+          if [ ! -s memtable-matrix-table.md ]; then
+            echo "::error::ci/bench/memtable_table.py produced empty output"
+            exit 1
+          fi
+          memtable_ran="$(python3 -B -c 'import glob, json, os, sys; metas = [json.load(open(p, encoding="utf-8")) for p in glob.glob(sys.argv[1]) if os.path.isdir(os.path.join(os.path.dirname(p), "criterion"))]; ran = any("memtable" in (m.get("common") or []) or (m.get("mode") == "head-only" and "memtable" in (m.get("only_head") or [])) for m in metas); print("true" if ran else "false")' 'matrix-artifacts/*/ab-meta.json')"
+          if [ "$memtable_ran" = "true" ] && [ -z "$FILTER_INPUT" ] && [ -z "$MAPS_INPUT" ] && ! grep -q '^|' memtable-matrix-table.md; then
+            echo "::error::ci/bench/memtable_table.py produced no Markdown table"
+            exit 1
+          fi
+          printf '\n' >> "$GITHUB_STEP_SUMMARY"
+          cat memtable-matrix-table.md >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload combined matrix summary
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -677,6 +762,9 @@ jobs:
             matrix-summary.md
             matrix-summary.csv
             matrix-summary.json
+            memtable-matrix-table.md
+            memtable-matrix-table.csv
+            memtable-matrix-table.json
           if-no-files-found: warn
           retention-days: 30
 

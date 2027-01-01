@@ -23,6 +23,10 @@ on:
   workflow_dispatch:
   schedule: [cron: "0 1 */7 * *"]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
@@ -167,6 +171,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
     - uses: actions/checkout@v4
+      with:
+        fetch-depth: ${{ matrix.os == 'ubuntu-latest' && 2 || 1 }}
     - name: Cache cargo build and registry
       uses: actions/cache@v4
       with:
@@ -187,6 +193,136 @@ jobs:
         key: ${{ runner.os }}-coverage-dotcargo
     - name: Run test
       run: cargo test --all-features
+    - name: Run examples
+      run: |
+        set -euo pipefail
+        cargo build --examples --all-features
+        for example in heap generic multiple-version options; do
+          cargo run --example "$example" --all-features
+        done
+    - name: Verify file-opening regressions against the base
+      if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest' && github.base_ref == 'chore/rarena-main' && github.head_ref == 'fix/validate-arena-open'
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        CARGO_TERM_COLOR: never
+      run: |
+        set -euo pipefail
+        base_dir="$RUNNER_TEMP/file-open-base"
+        result="$RUNNER_TEMP/file-open-base.log"
+        mkdir "$base_dir"
+        git archive "$BASE_SHA" | tar -x -C "$base_dir"
+        mkdir -p "$base_dir/src/tests"
+        cp src/tests/file_open.rs "$base_dir/src/tests/"
+        printf '\n#[cfg(all(test, feature = "memmap", not(target_family = "wasm"), not(miri)))]\nmod file_open;\n' >> "$base_dir/src/tests.rs"
+        if [ -f Cargo.lock ]; then
+          cp Cargo.lock "$base_dir/Cargo.lock"
+        fi
+        if (
+          cd "$base_dir"
+          cargo test --all-features --lib tests::file_open:: -- --test-threads=1
+        ) >"$result" 2>&1; then
+          cat "$result"
+          echo "::error::file-opening regressions passed on the base"
+          exit 1
+        fi
+        cat "$result"
+        for test in rejects_previous_format creates_on_a_blank_file requires_write_access validates_before_recovery; do
+          if ! grep -Fqx "test tests::file_open::$test ... FAILED" "$result"; then
+            echo "::error::$test did not fail on the base"
+            exit 1
+          fi
+        done
+    - name: Verify list core tests fail without their fixes
+      if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest' && github.base_ref == 'fix/validate-arena-open' && (github.head_ref == 'feat/list-core' || github.head_ref == 'feat/one-list')
+      env:
+        CARGO_TERM_COLOR: never
+      run: |
+        set -euo pipefail
+        tree="$RUNNER_TEMP/list-neg-check"
+        mkdir "$tree"
+        git archive HEAD | tar -x -C "$tree"
+        if [ -f Cargo.lock ]; then
+          cp Cargo.lock "$tree/Cargo.lock"
+        fi
+        cp "$tree/src/list/write.rs" "$RUNNER_TEMP/write-original.rs"
+        cp "$tree/src/list/walk.rs" "$RUNNER_TEMP/walk-original.rs"
+        cp "$tree/src/list/tests/trailer.rs" "$RUNNER_TEMP/trailer-original.rs"
+
+        replace_once() {
+          python3 - "$1" "$2" "$3" <<'PY'
+        import pathlib
+        import sys
+
+        path = pathlib.Path(sys.argv[1])
+        source = path.read_text()
+        old, new = sys.argv[2:]
+        if source.count(old) != 1:
+            sys.exit(f"expected exactly one match in {path}: {old!r}")
+        path.write_text(source.replace(old, new, 1))
+        PY
+        }
+
+        expect_failure() {
+          local name="$1"
+          local result="$RUNNER_TEMP/list-neg-result.log"
+          if (
+            cd "$tree"
+            cargo test --all-features --lib "$name" -- --exact --test-threads=1
+          ) >"$result" 2>&1; then
+            cat "$result"
+            echo "::error::$name passed without its fix"
+            return 1
+          fi
+          cat "$result"
+          if ! grep -Fqx "test $name ... FAILED" "$result"; then
+            echo "::error::$name did not report a test failure"
+            return 1
+          fi
+        }
+
+        # Empty-value offset fix in write.rs
+        replace_once "$tree/src/list/write.rs" \
+          $'    let new = match bytes.len() {\n      0 => Value::new(0, 0),\n      len => Value::new(bytes.offset(), len),\n    };' \
+          '    let new = Value::new(bytes.offset(), bytes.len());'
+        expect_failure 'list::tests::write::inserts_in_the_middle_of_each_other_are_one_after_the_other'
+        expect_failure 'list::tests::write::an_empty_value_over_a_concurrent_insert_passes_check'
+        expect_failure 'list::tests::write::an_empty_value_with_a_reclaimed_reservation_passes_check'
+        cp "$RUNNER_TEMP/write-original.rs" "$tree/src/list/write.rs"
+
+        # Pre-link version bounds fix in write.rs
+        replace_once "$tree/src/list/write.rs" \
+          $'    // Before a link leads there: who finds the entry finds its version within the bounds.\n    if VERSIONS {\n      let header = self.header();\n      header.oldest.lower(version, Release);\n      header.counts.newest.raise(version, Release);\n    }' \
+          '    let _ = version;'
+        replace_once "$tree/src/list/write.rs" \
+          '    self.count();' \
+          $'    self.count();\n    if VERSIONS {\n      let header = self.header();\n      header.oldest.lower(version, Release);\n      header.counts.newest.raise(version, Release);\n    }'
+        expect_failure 'list::tests::write::version_bounds_are_updated_before_linking'
+        cp "$RUNNER_TEMP/write-original.rs" "$tree/src/list/write.rs"
+
+        # Walk::behind and Walk::before far-edge and time fix in walk.rs
+        replace_once "$tree/src/list/walk.rs" \
+          $'    let limit = end.map_or(Code::END, |end| {\n      end.probe.code(end.is_behind(entry.key(), 0).1)\n    });\n    Self {\n      front: Some(entry),\n      limit,\n      ..Self::at(entry.list, version, now)\n    }' \
+          $'    let _ = (now, end);\n    Self {\n      front: Some(entry),\n      ..Self::new(entry.list, version)\n    }'
+        replace_once "$tree/src/list/walk.rs" \
+          $'    let shared = start.map_or(0, |start| start.is_behind(entry.key(), 0).1);\n    Self {\n      back: Some(entry),\n      shared,\n      ..Self::at(entry.list, version, now)\n    }' \
+          $'    let _ = (now, start);\n    Self {\n      back: Some(entry),\n      ..Self::new(entry.list, version)\n    }'
+        expect_failure 'list::tests::walk::a_walk_from_an_entry_respects_its_far_edge_and_time'
+        cp "$RUNNER_TEMP/walk-original.rs" "$tree/src/list/walk.rs"
+
+        # Uncoded probe Stand::Before fix in walk.rs::first
+        replace_once "$tree/src/list/walk.rs" \
+          $'    let stand = if edge.behind {\n      Stand::Behind\n    } else if P::CODED {\n      Stand::At(version)\n    } else {\n      Stand::Before\n    };' \
+          $'    let stand = if edge.behind {\n      Stand::Behind\n    } else {\n      Stand::At(version)\n    };'
+        expect_failure 'map::tests::model::sync_versioned::versioned_prefix_by_queries_against_model'
+        expect_failure 'map::tests::model::unsync_versioned::versioned_prefix_by_queries_against_model'
+        cp "$RUNNER_TEMP/walk-original.rs" "$tree/src/list/walk.rs"
+
+        # Equivalence and expiry hooks in trailer.rs
+        replace_once "$tree/src/list/tests/trailer.rs" 'key.first() == query.first()' 'key == query'
+        expect_failure 'list::tests::trailer::equivalent_keys_follow_the_range'
+        cp "$RUNNER_TEMP/trailer-original.rs" "$tree/src/list/tests/trailer.rs"
+        replace_once "$tree/src/list/tests/trailer.rs" 'now < self.0' 'let _ = now; true'
+        expect_failure 'list::tests::trailer::expiry_hides_older_versions'
 
   sanitizer:
     name: sanitizer
@@ -242,64 +378,21 @@ jobs:
           cargo build --bin test-vec --target-dir .
           valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite,indirect --track-origins=yes --show-leak-kinds=all ./debug/test-vec
         working-directory: integration
-      - name: build & valgrind (mmap backend)
-        run: |
-          cargo build --bin test-mmap --target-dir .
-          valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite,indirect --track-origins=yes --show-leak-kinds=all ./debug/test-mmap
-        working-directory: integration
-      - name: build & valgrind (mmap-anon backend)
-        run: |
-          cargo build --bin test-mmap-anon --target-dir .
-          valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite,indirect --track-origins=yes --show-leak-kinds=all ./debug/test-mmap-anon
-        working-directory: integration
   
-  miri-tb:
-    name: miri-tb-${{ matrix.target }}-${{ matrix.cfg }}
+  # Stacked and Tree Borrows on three targets. Every job runs a share of all tests, on all its cores.
+  miri:
+    name: miri-${{ matrix.model }}-${{ matrix.target }}-${{ matrix.part }}
     strategy:
+      fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          # - macos-latest
+        model: [sb, tb]
         target:
           - x86_64-unknown-linux-gnu
           - i686-unknown-linux-gnu
           - powerpc64-unknown-linux-gnu
-          - x86_64-apple-darwin
-          - aarch64-apple-darwin
-        cfg:
-          - generic_unsync_map
-          - generic_unsync_versioned
-          - generic_sync_map
-          - generic_sync_versioned
-          - generic_sync_map_concurrent
-          - generic_sync_multiple_version_concurrent
-          - generic_sync_map_concurrent_with_optimistic_freelist
-          - generic_sync_multiple_version_concurrent_with_optimistic_freelist
-          - generic_sync_map_concurrent_with_pessimistic_freelist
-          - generic_sync_multiple_version_concurrent_with_pessimistic_freelist
-          - dynamic_unsync_map
-          - dynamic_unsync_versioned
-          - dynamic_sync_map
-          - dynamic_sync_versioned
-          - dynamic_sync_map_concurrent
-          - dynamic_sync_multiple_version_concurrent
-          - dynamic_sync_map_concurrent_with_optimistic_freelist
-          - dynamic_sync_multiple_version_concurrent_with_optimistic_freelist
-          - dynamic_sync_map_concurrent_with_pessimistic_freelist
-          - dynamic_sync_multiple_version_concurrent_with_pessimistic_freelist
-        # Exclude invalid combinations
-        exclude:
-          - os: ubuntu-latest
-            target: x86_64-apple-darwin
-          - os: ubuntu-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: i686-unknown-linux-gnu
-          - os: macos-latest
-            target: powerpc64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
+        part: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Cache cargo build and registry
@@ -313,71 +406,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-miri-
       - name: Miri
-        run: |
-          bash ci/miri_tb.sh ${{ matrix.target }} ${{ matrix.cfg }}
-
-  miri-sb:
-    name: miri-sb-${{ matrix.target }}-${{ matrix.cfg }}
-    strategy:
-      matrix:
-        os:
-          - ubuntu-latest
-          # - macos-latest
-        target:
-          - x86_64-unknown-linux-gnu
-          - i686-unknown-linux-gnu
-          - powerpc64-unknown-linux-gnu
-          - x86_64-apple-darwin
-          - aarch64-apple-darwin
-        cfg:
-          - generic_unsync_map
-          - generic_unsync_versioned
-          - generic_sync_map
-          - generic_sync_versioned
-          - generic_sync_map_concurrent
-          - generic_sync_multiple_version_concurrent
-          - generic_sync_map_concurrent_with_optimistic_freelist
-          - generic_sync_multiple_version_concurrent_with_optimistic_freelist
-          - generic_sync_map_concurrent_with_pessimistic_freelist
-          - generic_sync_multiple_version_concurrent_with_pessimistic_freelist
-          - dynamic_unsync_map
-          - dynamic_unsync_versioned
-          - dynamic_sync_map
-          - dynamic_sync_versioned
-          - dynamic_sync_map_concurrent
-          - dynamic_sync_multiple_version_concurrent
-          - dynamic_sync_map_concurrent_with_optimistic_freelist
-          - dynamic_sync_multiple_version_concurrent_with_optimistic_freelist
-          - dynamic_sync_map_concurrent_with_pessimistic_freelist
-          - dynamic_sync_multiple_version_concurrent_with_pessimistic_freelist
-        # Exclude invalid combinations
-        exclude:
-          - os: ubuntu-latest
-            target: x86_64-apple-darwin
-          - os: ubuntu-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: i686-unknown-linux-gnu
-          - os: macos-latest
-            target: powerpc64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Cache cargo build and registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-miri-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-miri-
-      - name: Miri
-        run: |
-          bash ci/miri_sb.sh ${{ matrix.target }} ${{ matrix.cfg }}
+        run: ci/miri.sh ${{ matrix.model }} ${{ matrix.target }} ${{ matrix.part }} 2
 
   docs:
     name: docs

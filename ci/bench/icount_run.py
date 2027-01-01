@@ -250,6 +250,7 @@ def evaluate_results(
     max_ir_regression_pct: float,
     max_alloc_count_delta: int,
     enforce_gate: bool,
+    exact_ir: bool = False,
 ) -> dict[str, Any]:
     """Compare base vs head metrics and apply regression or `--self` zero-drift gates."""
     rows: list[dict[str, Any]] = []
@@ -283,7 +284,9 @@ def evaluate_results(
                     f"{d_alloc_bytes:+d} B, {d_peak_bytes:+d} peak B)"
                 )
         else:
-            if ir_delta_pct > max_ir_regression_pct:
+            if exact_ir and ir_delta != 0:
+                reasons.append(f"Ir delta {ir_delta:+.3f} != 0")
+            elif not exact_ir and ir_delta_pct > max_ir_regression_pct:
                 reasons.append(
                     f"Ir {ir_delta_pct:+.3f}% > +{max_ir_regression_pct:.2f}% limit"
                 )
@@ -375,6 +378,11 @@ def render_markdown(doc: dict[str, Any]) -> str:
             f"- gate (`--self`): require exact `+0.000% Ir` and `0` alloc delta "
             f"(enforced=`{str(gate['enforce_gate']).lower()}`) -> **{eval_res['overall']}**"
         )
+    elif gate.get("exact_ir", False):
+        lines.append(
+            f"- gate: exact `Ir` equality, `dAllocs <= +{gate['max_alloc_count_delta']}` "
+            f"-> **{eval_res['overall']}**"
+        )
     else:
         lines.append(
             f"- gate: `Ir <= +{gate['max_ir_regression_pct']:.2f}%`, "
@@ -386,9 +394,10 @@ def render_markdown(doc: dict[str, Any]) -> str:
         f"`{eval_res['summary']['geomean_ir_ratio']:.4f}`"
     )
     if meta.get("only_base"):
-        lines.append("- only base declared: " + ", ".join(f"`{c}`" for c in meta["only_base"]))
-    if meta.get("only_head"):
-        lines.append("- only head declared: " + ", ".join(f"`{c}`" for c in meta["only_head"]))
+        lines.append(
+            "- only base declared (not measured on head): "
+            + ", ".join(f"`{c}`" for c in meta["only_base"])
+        )
 
     lines += [
         "",
@@ -428,6 +437,23 @@ def render_markdown(doc: dict[str, Any]) -> str:
             f"{b['Bcm']:,.1f} | {h['Bcm']:,.1f} |"
         )
     lines += ["", "</details>", ""]
+
+    head_only = doc.get("head_only", [])
+    if head_only:
+        lines += [
+            "### Cases that only head has (not measured on base, no gate)",
+            "",
+            "| case | Ir | Dr | Dw | D1mr | DLmr | Bc | Bcm | allocs | bytes | peak |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for row in head_only:
+            h, a = row["callgrind"], row["alloc"]
+            lines.append(
+                f"| `{md_escape(row['case'])}` | {h['Ir']:,.1f} | {h['Dr']:,.1f} | {h['Dw']:,.1f} | "
+                f"{h['D1mr']:,.1f} | {h['DLmr']:,.1f} | {h['Bc']:,.1f} | {h['Bcm']:,.1f} | "
+                f"{a['alloc_count']:,} | {a['alloc_bytes']:,} | {a['peak_bytes']:,} |"
+            )
+        lines.append("")
 
     lines += [
         "### Zero-noise Allocation Counts (counting global allocator)",
@@ -812,6 +838,22 @@ def run_check_and_list(binary: str, side: str) -> list[str]:
     return rows
 
 
+def partition_cases(
+    base_cases: list[str], head_cases: list[str]
+) -> tuple[list[str], list[str], list[str]]:
+    """Split benchmark-listed case names into common, base-only, and head-only lists."""
+    base_set = set(base_cases)
+    head_set = set(head_cases)
+    if len(base_set) != len(base_cases):
+        die(f"`base` `--list` returned duplicate case names: {base_cases}")
+    if len(head_set) != len(head_cases):
+        die(f"`head` `--list` returned duplicate case names: {head_cases}")
+    common = [c for c in head_cases if c in base_set]
+    only_base = [c for c in base_cases if c not in head_set]
+    only_head = [c for c in head_cases if c not in base_set]
+    return common, only_base, only_head
+
+
 def run_alloc_deterministic(binary: str, side: str) -> dict[str, dict[str, int]]:
     """Run `icount --alloc` twice and verify exact zero-noise reproducibility."""
     readings: list[dict[str, dict[str, int]]] = []
@@ -921,6 +963,8 @@ def run_icount(args: argparse.Namespace) -> int:
     self_mode = explicit_self or (base_rev == head_rev)
     mode = "self" if self_mode else "ab"
     fallback_reason = ""
+    if args.require_exact_ir and (self_mode or args.filter or not args.enforce_gate):
+        die("exact Ir comparison requires distinct revisions, no filter, and an enforced gate")
 
     base_tree = os.path.join(work_dir, "base")
     head_tree = os.path.join(work_dir, "head")
@@ -966,6 +1010,8 @@ def run_icount(args: argparse.Namespace) -> int:
         add_wt(base_tree, base_rev)
         base_pkg = find_icount_package(base_tree, args.package or None)
         if not base_pkg:
+            if args.overlay_head_icount or args.require_exact_ir:
+                die("base does not declare the icount benchmark")
             fallback_reason = (
                 f"base `{base_rev[:12]}` predates bench target `icount`; "
                 "running `--self` determinism check on head"
@@ -981,6 +1027,15 @@ def run_icount(args: argparse.Namespace) -> int:
         host_triple = detect_host_triple()
         host_facts = collect_host_facts()
         resolve_shared_lock(head_tree, base_tree, repo_root, host_triple)
+
+        if args.overlay_head_icount:
+            if self_mode:
+                die("benchmark overlay requires distinct base and head revisions")
+            # Only the benchmark input changes; the base library remains untouched.
+            shutil.copyfile(
+                os.path.join(head_tree, "benches", "icount.rs"),
+                os.path.join(base_tree, "benches", "icount.rs"),
+            )
 
         base_built = build_icount_binary(
             "base",
@@ -1019,6 +1074,8 @@ def run_icount(args: argparse.Namespace) -> int:
             except IcountError as err:
                 die(str(err))
             if incompat is not None:
+                if args.overlay_head_icount or args.require_exact_ir:
+                    die(f"base icount protocol is incompatible: {incompat}")
                 fallback_reason = (
                     f"base `{base_rev[:12]}` uses a pre-scaffold `icount` CLI ({incompat}); "
                     "running `--self` determinism check on head"
@@ -1047,10 +1104,7 @@ def run_icount(args: argparse.Namespace) -> int:
         base_cases = run_check_and_list(base_bin, "base")
         head_cases = run_check_and_list(head_bin, "head")
         base_set = set(base_cases)
-        head_set = set(head_cases)
-        common = [c for c in head_cases if c in base_set]
-        only_base = [c for c in base_cases if c not in head_set]
-        only_head = [c for c in head_cases if c not in base_set]
+        common, only_base, only_head = partition_cases(base_cases, head_cases)
         if not common:
             die(f"base and head share no common icount cases ({base_cases} vs {head_cases})")
 
@@ -1060,13 +1114,14 @@ def run_icount(args: argparse.Namespace) -> int:
             except re.error as err:
                 die(f"invalid `--filter` regex `{args.filter}`: {err}")
             common = [c for c in common if rx.search(c)]
-            if not common:
+            only_head = [c for c in only_head if rx.search(c)]
+            if not common and not only_head:
                 die(f"`--filter {args.filter}` matched zero icount cases")
 
         alloc_base = run_alloc_deterministic(base_bin, "base")
         alloc_head = run_alloc_deterministic(head_bin, "head")
-        for case in common:
-            if case not in alloc_base or case not in alloc_head:
+        for case in common + only_head:
+            if case not in alloc_head or (case in base_set and case not in alloc_base):
                 die(f"case `{case}` missing from `--alloc` output")
 
         cg_base: dict[str, dict[str, float]] = {}
@@ -1078,6 +1133,16 @@ def run_icount(args: argparse.Namespace) -> int:
             cg_head[case] = run_callgrind_case(
                 "head", head_bin, case, idx, args.k1, args.k2, cg_dir, args.timeout
             )
+        head_only = [
+            {
+                "case": case,
+                "callgrind": run_callgrind_case(
+                    "head", head_bin, case, idx, args.k1, args.k2, cg_dir, args.timeout
+                ),
+                "alloc": alloc_head[case],
+            }
+            for idx, case in enumerate(only_head, start=len(common))
+        ]
 
         evaluation = evaluate_results(
             common,
@@ -1089,6 +1154,7 @@ def run_icount(args: argparse.Namespace) -> int:
             max_ir_regression_pct=args.max_ir_regression_pct,
             max_alloc_count_delta=args.max_alloc_count_delta,
             enforce_gate=args.enforce_gate,
+            exact_ir=args.require_exact_ir,
         )
 
         doc: dict[str, Any] = {
@@ -1104,14 +1170,15 @@ def run_icount(args: argparse.Namespace) -> int:
                 "host_triple": host_triple,
                 "host": host_facts,
                 "only_base": only_base,
-                "only_head": only_head,
                 "gate": {
                     "max_ir_regression_pct": args.max_ir_regression_pct,
                     "max_alloc_count_delta": args.max_alloc_count_delta,
                     "enforce_gate": args.enforce_gate,
+                    "exact_ir": args.require_exact_ir,
                 },
             },
             "evaluation": evaluation,
+            "head_only": head_only,
         }
 
         if args.json_out:
@@ -1155,6 +1222,17 @@ def selftest() -> int:
 
     root = tempfile.mkdtemp(prefix="icount-run-selftest-")
     try:
+        common, only_base, only_head = partition_cases(
+            ["shared_a", "old_only", "shared_b"],
+            ["shared_b", "new_only", "shared_a"],
+        )
+        expect(
+            "partition_cases separates common, base-only, and head-only cases",
+            common == ["shared_b", "shared_a"]
+            and only_base == ["old_only"]
+            and only_head == ["new_only"],
+            f"{common=} {only_base=} {only_head=}",
+        )
         ev = "Ir Dr Dw I1mr D1mr D1mw ILmr DLmr DLmw Bc Bcm Bi Bim"
         startup = (50_000, 12_000, 8_000, 20, 400, 100, 5, 80, 10, 5_000, 100, 20, 2)
         per_iter = (1_000, 250, 120, 0, 10, 2, 0, 4, 1, 150, 5, 0, 0)
@@ -1343,6 +1421,25 @@ def selftest() -> int:
         )
         expect("A/B +1.5% Ir & 0 alloc passes 2.0% gate", res_ab_ok["passed"])
 
+        exact_args = dict(
+            self_mode=False,
+            max_ir_regression_pct=2.0,
+            max_alloc_count_delta=0,
+            enforce_gate=True,
+            exact_ir=True,
+        )
+        exact_equal = evaluate_results(
+            ["version_scan", "name_alloc"], cg_a, cg_a, al_a, al_a, **exact_args
+        )
+        exact_changed = evaluate_results(
+            ["version_scan", "name_alloc"], cg_a, cg_ab_ok, al_a, al_a, **exact_args
+        )
+        expect("exact A/B accepts equal instructions", exact_equal["passed"])
+        expect(
+            "exact A/B rejects both increases and decreases",
+            not exact_changed["passed"] and all(row["status"] == "FAIL" for row in exact_changed["rows"]),
+        )
+
         cg_ab_bad = {"version_scan": dict(diff, Ir=1025.0), "name_alloc": dict(diff, Ir=2000.0)}
         res_ab_bad = evaluate_results(
             ["version_scan", "name_alloc"],
@@ -1454,7 +1551,6 @@ def selftest() -> int:
                 "host_triple": "x86_64-unknown-linux-gnu",
                 "host": {"cpu": "EPYC", "arch": "x86_64", "os": "Ubuntu", "valgrind": "valgrind-3.22"},
                 "only_base": [],
-                "only_head": [],
                 "gate": {
                     "max_ir_regression_pct": 2.0,
                     "max_alloc_count_delta": 0,
@@ -1462,6 +1558,13 @@ def selftest() -> int:
                 },
             },
             "evaluation": res_self_ok,
+            "head_only": [
+                {
+                    "case": "new|case",
+                    "callgrind": {ev: 1234.5 for ev in CALLGRIND_METRICS},
+                    "alloc": {key: 7 for key in ALLOC_METRICS},
+                }
+            ],
         }
         md = render_markdown(doc)
         csv_p = os.path.join(root, "icount.csv")
@@ -1473,6 +1576,7 @@ def selftest() -> int:
             "+0.000%" in md and "Zero-noise Allocation Counts" in md and "version_scan" in md,
             md,
         )
+        expect("Markdown renders a case that only head has", "| `new\\|case` | 1,234.5 |" in md, md)
         expect("CSV and JSON files written", os.path.isfile(csv_p) and os.path.isfile(json_p))
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -1494,6 +1598,14 @@ def main() -> int:
     )
     parser.add_argument("--label", default="")
     parser.add_argument("--filter", default="")
+    parser.add_argument(
+        "--overlay-head-icount", action="store_true",
+        help="Use the head icount benchmark input with the base library",
+    )
+    parser.add_argument(
+        "--require-exact-ir", action="store_true",
+        help="Require every compared case to have exactly equal base and head instructions",
+    )
     parser.add_argument(
         "--k1",
         type=int,

@@ -4,16 +4,17 @@
 
 use core::{fmt, marker::PhantomData};
 
-use keyway::{Comparator, Invalid, Out, Stored};
+use keyway::{Invalid, Out, Stored};
 use rarena_allocator::segment::{AnySegment, Error as ArenaError};
 
 use crate::{
   entries::{define_entries, CoreEntry, Snap},
   error::Error,
-  list::{self, Existing, Key, List, Memory, Shared, Trailer},
+  list::{self, Existing, Key, List, Memory, Shared, Trailer, Way},
   options::Options,
   typed::{checked_write, map_put_bytes_error, map_put_value_error, Adapter, KeyOrder},
   views::{define_view, CoreView},
+  writer::define_writer,
 };
 
 /// Shared implementation backing `SkipMap`, `versioned::SkipMap`, and their `unsync` counterparts.
@@ -50,7 +51,7 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
 {
   /// The single entry point that constructs any map over an arena, checking that byte-ordered
   /// comparators are only paired with ordered key encodings.
-  fn new_in(arena: M::Arena, comparator: C, seed: u64) -> Result<Self, Error>
+  fn new_in(arena: M::Arena, comparator: C, options: &Options) -> Result<Self, Error>
   where
     K: Stored,
     V: Stored,
@@ -62,12 +63,13 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
         "Ascend and Descend compare encoded bytes; use By(Natural) or a comparator of your own for keys whose encoding is not ordered",
       );
     }
-    let list = List::new_in(arena, Adapter::new(comparator), seed).map_err(|err| match err {
+    let order = Adapter::new(comparator);
+    let list = List::new_in(arena, order, options.resolve_seed()).map_err(|err| match err {
       ArenaError::InsufficientSpace { .. } => Error::ArenaTooSmall,
       other => Error::Arena(other),
     })?;
     Ok(Self {
-      list,
+      list: list.with_freelist(options.freelist()),
       _value: PhantomData,
     })
   }
@@ -89,9 +91,7 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
     V: Stored,
     C: KeyOrder<K>,
   {
-    let seed = options.resolve_seed();
-    let arena = options.alloc_arena::<M::Arena>()?;
-    Self::new_in(arena, comparator, seed)
+    Self::new_in(options.alloc_arena::<M::Arena>()?, comparator, &options)
   }
 
   /// Maximum bytes an entry of `key_len` and `value_len` can take, assuming the tallest tower
@@ -124,6 +124,11 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
   #[cfg(test)]
   pub(crate) fn next_height(&self) -> usize {
     self.list.height()
+  }
+
+  #[inline(always)]
+  pub(crate) const fn list(&self) -> &List<Adapter<K, C>, M, VERSIONS, T> {
+    &self.list
   }
 
   #[inline(always)]
@@ -174,54 +179,38 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
           .is_valid(now)
           .then(|| CoreEntry::new(old, snapshot, now))
       }
-      (Existing::Keep, list::Put::Kept(entry)) => {
+      // The entry is there because the clock has said so once. If it were asked again, it could say
+      // something else.
+      (Existing::Keep, list::Put::Kept(entry, Some(now))) => {
         entry.value()?;
-        let now = T::now();
         Some(CoreEntry::new(entry, snapshot, now))
       }
       _ => None,
     }
   }
 
+  /// Puts a value in, through the list itself or through a writer.
   #[inline]
-  pub(crate) fn put_value<S: Snap>(
-    &self,
+  pub(crate) fn put_value<'a, S: Snap>(
+    mut way: impl Way<'a, Adapter<K, C>, M, VERSIONS, T>,
     snapshot: S,
     key: K::View<'_>,
     value: V::View<'_>,
     trailer: T,
     existing: Existing,
-  ) -> Result<Option<CoreEntry<'_, K, V, C, T, M, S, VERSIONS, false>>, Error>
+  ) -> Result<Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, false>>, Error>
   where
     K: Stored,
     V: Stored,
     C: KeyOrder<K>,
   {
-    self.put_value_at_height(self.list.height(), snapshot, key, value, trailer, existing)
-  }
-
-  #[inline]
-  pub(crate) fn put_value_at_height<S: Snap>(
-    &self,
-    height: usize,
-    snapshot: S,
-    key: K::View<'_>,
-    value: V::View<'_>,
-    trailer: T,
-    existing: Existing,
-  ) -> Result<Option<CoreEntry<'_, K, V, C, T, M, S, VERSIONS, false>>, Error>
-  where
-    K: Stored,
-    V: Stored,
-    C: KeyOrder<K>,
-  {
+    let height = way.height();
     keyway::with_bytes::<K, _>(&key, |key_bytes| -> Result<_, Error> {
       K::decode(key_bytes)?;
       let version = snapshot.get();
       let put = if let Some(value_bytes) = V::as_bytes(&value) {
         V::decode(value_bytes)?;
-        self
-          .list
+        way
           .put(
             height,
             version,
@@ -232,8 +221,7 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
           .map_err(map_put_bytes_error)?
       } else {
         let source = checked_write::<V, _>(V::size(&value), |out| V::encode(&value, out));
-        self
-          .list
+        way
           .put(
             height,
             version,
@@ -249,15 +237,14 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
   }
 
   #[inline]
-  pub(crate) fn put_with<S: Snap>(
-    &self,
+  pub(crate) fn put_with<'a, S: Snap>(
+    mut way: impl Way<'a, Adapter<K, C>, M, VERSIONS, T>,
     snapshot: S,
     key: K::View<'_>,
-    size: usize,
-    write: impl FnOnce(Out<'_>) -> Result<(), Invalid>,
+    (size, write): (usize, impl FnOnce(Out<'_>) -> Result<(), Invalid>),
     trailer: T,
     existing: Existing,
-  ) -> Result<Option<CoreEntry<'_, K, V, C, T, M, S, VERSIONS, false>>, Error>
+  ) -> Result<Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, false>>, Error>
   where
     K: Stored,
     V: Stored,
@@ -265,10 +252,9 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
   {
     keyway::with_bytes::<K, _>(&key, |key_bytes| -> Result<_, Error> {
       K::decode(key_bytes)?;
-      let height = self.list.height();
+      let height = way.height();
       let source = checked_write::<V, _>(size, write);
-      let put = self
-        .list
+      let put = way
         .put(
           height,
           snapshot.get(),
@@ -285,30 +271,24 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
 
 impl<K: ?Sized, V: ?Sized, C, M: Memory> RawMap<K, V, C, (), M, false> {
   #[inline]
-  pub(crate) fn remove_unversioned(
-    &self,
+  pub(crate) fn remove_unversioned<'a>(
+    mut way: impl Way<'a, Adapter<K, C>, M, false, ()>,
     key: K::View<'_>,
-  ) -> Option<CoreEntry<'_, K, V, C, (), M, (), false, false>>
+  ) -> Option<CoreEntry<'a, K, V, C, (), M, (), false, false>>
   where
     K: Stored,
     C: KeyOrder<K>,
   {
     keyway::with_bytes::<K, _>(&key, |key_bytes| {
-      let probe = Key::new(key_bytes, self.list.order());
-      let found = self.list.get(&probe, 0)?;
-      if !self.list.order().compare(found.key(), key_bytes).is_eq() {
-        return None;
-      }
-      found.value()?;
+      let list = way.list();
+      let probe = Key::new(key_bytes, list.order());
+      list.get_exact(&probe, 0)?.value()?;
       loop {
-        match self
-          .list
-          .put(1, 0, key_bytes, ((), None::<&[u8]>), Existing::Replace)
-        {
+        match way.put(1, 0, key_bytes, ((), None::<&[u8]>), Existing::Replace) {
           Ok(list::Put::Replaced(old)) => {
             return old.value().map(|_| CoreEntry::new(old, (), ()));
           }
-          Ok(list::Put::Kept(cur)) => {
+          Ok(list::Put::Kept(cur, _)) => {
             cur.value()?;
           }
           Ok(list::Put::New(_)) | Err(_) => return None,
@@ -322,29 +302,24 @@ impl<K: ?Sized, V: ?Sized, C, M: Memory> RawMap<K, V, C, (), M, false> {
 
 impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory> RawMap<K, V, C, T, M, false> {
   #[inline]
-  pub(crate) fn remove_unversioned_with_trailer(
-    &self,
+  pub(crate) fn remove_unversioned_with_trailer<'a>(
+    mut way: impl Way<'a, Adapter<K, C>, M, false, T>,
     key: K::View<'_>,
     trailer: T,
-  ) -> Result<Option<CoreEntry<'_, K, V, C, T, M, (), false, false>>, Error>
+  ) -> Result<Option<CoreEntry<'a, K, V, C, T, M, (), false, false>>, Error>
   where
     K: Stored,
     C: KeyOrder<K>,
   {
     keyway::with_bytes::<K, _>(&key, |key_bytes| -> Result<_, Error> {
-      let probe = Key::new(key_bytes, self.list.order());
-      let Some(found) = self.list.get(&probe, 0) else {
-        return Ok(None);
-      };
-      if !self.list.order().compare(found.key(), key_bytes).is_eq() {
-        return Ok(None);
-      }
-      if found.value().is_none() {
+      let list = way.list();
+      let probe = Key::new(key_bytes, list.order());
+      let found = list.get_exact(&probe, 0);
+      if found.and_then(|entry| entry.value()).is_none() {
         return Ok(None);
       }
       loop {
-        match self
-          .list
+        match way
           .put(1, 0, key_bytes, (trailer, None::<&[u8]>), Existing::Replace)
           .map_err(map_put_bytes_error)?
         {
@@ -355,7 +330,7 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory> RawMap<K, V, C, T, M, false
             let now = T::now();
             return Ok(old.is_valid(now).then(|| CoreEntry::new(old, (), now)));
           }
-          list::Put::Kept(cur) => {
+          list::Put::Kept(cur, _) => {
             if cur.value().is_none() {
               return Ok(None);
             }
@@ -370,12 +345,12 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory> RawMap<K, V, C, T, M, false
 
 impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory> RawMap<K, V, C, T, M, true> {
   #[inline]
-  pub(crate) fn remove_versioned(
-    &self,
+  pub(crate) fn remove_versioned<'a>(
+    mut way: impl Way<'a, Adapter<K, C>, M, true, T>,
     version: u64,
     key: K::View<'_>,
     trailer: T,
-  ) -> Result<Option<CoreEntry<'_, K, V, C, T, M, u64, true, false>>, Error>
+  ) -> Result<Option<CoreEntry<'a, K, V, C, T, M, u64, true, false>>, Error>
   where
     K: Stored,
     C: KeyOrder<K>,
@@ -383,9 +358,8 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory> RawMap<K, V, C, T, M, true>
     keyway::with_bytes::<K, _>(&key, |key_bytes| -> Result<_, Error> {
       K::decode(key_bytes)?;
       loop {
-        let height = self.list.height();
-        match self
-          .list
+        let height = way.height();
+        match way
           .put(
             height,
             version,
@@ -403,7 +377,7 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory> RawMap<K, V, C, T, M, true>
             let now = T::now();
             return Ok(old.is_valid(now).then(|| CoreEntry::new(old, version, now)));
           }
-          list::Put::Kept(cur) => {
+          list::Put::Kept(cur, _) => {
             if cur.value().is_none() {
               return Ok(None);
             }
@@ -417,20 +391,19 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory> RawMap<K, V, C, T, M, true>
 
 impl<K: ?Sized, V: ?Sized, C, M: Memory> RawMap<K, V, C, (), M, true> {
   #[inline]
-  pub(crate) fn get_or_remove_versioned(
-    &self,
+  pub(crate) fn get_or_remove_versioned<'a>(
+    mut way: impl Way<'a, Adapter<K, C>, M, true, ()>,
     version: u64,
     key: K::View<'_>,
-  ) -> Result<Option<CoreEntry<'_, K, V, C, (), M, u64, true, false>>, Error>
+  ) -> Result<Option<CoreEntry<'a, K, V, C, (), M, u64, true, false>>, Error>
   where
     K: Stored,
     C: KeyOrder<K>,
   {
     keyway::with_bytes::<K, _>(&key, |key_bytes| -> Result<_, Error> {
       K::decode(key_bytes)?;
-      let height = self.list.height();
-      let put = self
-        .list
+      let height = way.height();
+      let put = way
         .put(
           height,
           version,
@@ -440,7 +413,7 @@ impl<K: ?Sized, V: ?Sized, C, M: Memory> RawMap<K, V, C, (), M, true> {
         )
         .map_err(map_put_bytes_error)?;
       match put {
-        list::Put::Kept(entry) => Ok(entry.value().map(|_| CoreEntry::new(entry, version, ()))),
+        list::Put::Kept(entry, _) => Ok(entry.value().map(|_| CoreEntry::new(entry, version, ()))),
         list::Put::New(_) | list::Put::Replaced(_) => Ok(None),
       }
     })
@@ -458,6 +431,7 @@ macro_rules! define_unversioned_map {
       debug_all = crate::entries::debug_all_entry
     );
     define_view!(memory = $mem, snap = (), versions = false);
+    define_writer!(memory = $mem, path = $path, versions = false);
 
     #[doc = $doc]
     ///
@@ -605,8 +579,12 @@ macro_rules! define_unversioned_map {
 
       /// Returns the number of free bytes left in the arena.
       ///
-      /// For a single writer, `map.remaining() >= SkipMap::<K, V, C, T>::most(key_len, value_len)`
-      /// guarantees the next insert fits.
+      /// While nobody else inserts, `map.remaining() >= SkipMap::<K, V, C, T>::most(key_len, value_len)`
+      /// guarantees that the next insert through the map fits.
+      ///
+      /// A [`Writer`] takes a whole chunk when it needs its first byte, and [`reserve`](Self::reserve)
+      /// the memory of a whole batch. So this falls by as much at once, and what they have not used
+      /// yet is not counted here.
       #[inline]
       #[must_use]
       pub fn remaining(&self) -> usize {
@@ -644,6 +622,39 @@ macro_rules! define_unversioned_map {
         C: crate::KeyOrder<K>,
       {
         self.view().get(key)
+      }
+
+      /// Returns the visible entry for each of several keys, if any: the first one for the first
+      /// key, and so on.
+      ///
+      /// Each of them is what [`get`](Self::get) returns. In a map that is much larger than the
+      /// caches of the processor this is faster than one `get` after the other: a lookup waits for
+      /// memory most of the time, and here up to eight take turns, so that the others go on while
+      /// one waits. In a smaller map they are looked up one after the other.
+      ///
+      /// ```
+      #[doc = concat!(" use ", $path, ";")]
+      ///
+      /// let map = SkipMap::<str, u64>::new(4096).unwrap();
+      /// map.insert("ada", 36).unwrap();
+      /// map.insert("grace", 85).unwrap();
+      ///
+      /// let [ada, linus, grace] = map.get_many(["ada", "linus", "grace"]);
+      /// assert_eq!(ada.unwrap().value(), 36);
+      /// assert!(linus.is_none());
+      /// assert_eq!(grace.unwrap().value(), 85);
+      /// ```
+      #[inline]
+      #[must_use]
+      pub fn get_many<const N: usize>(
+        &self,
+        keys: [K::View<'_>; N],
+      ) -> [Option<Entry<'_, K, V, C, T, false>>; N]
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        self.view().get_many(keys)
       }
 
       /// Returns `true` if a visible entry for `key` exists.
@@ -844,9 +855,8 @@ macro_rules! define_unversioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_value((), key, value, trailer, crate::list::Existing::Replace)
+        let existing = crate::list::Existing::Replace;
+        crate::map::RawMap::put_value(self.0.list(), (), key, value, trailer, existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -867,9 +877,8 @@ macro_rules! define_unversioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_value((), key, value, trailer, crate::list::Existing::Keep)
+        let existing = crate::list::Existing::Keep;
+        crate::map::RawMap::put_value(self.0.list(), (), key, value, trailer, existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -890,9 +899,7 @@ macro_rules! define_unversioned_map {
         K: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .remove_unversioned_with_trailer(key, trailer)
+        crate::map::RawMap::remove_unversioned_with_trailer(self.0.list(), key, trailer)
           .map(|opt| opt.map(Entry))
       }
 
@@ -931,16 +938,9 @@ macro_rules! define_unversioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_value_at_height(
-            height,
-            (),
-            key,
-            value,
-            trailer,
-            crate::list::Existing::Replace,
-          )
+        let way = crate::list::AtHeight(self.0.list(), height);
+        let existing = crate::list::Existing::Replace;
+        crate::map::RawMap::put_value(way, (), key, value, trailer, existing)
           .map(|opt| opt.map(Entry))
       }
     }
@@ -962,9 +962,8 @@ macro_rules! define_unversioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_value((), key, value, (), crate::list::Existing::Replace)
+        let existing = crate::list::Existing::Replace;
+        crate::map::RawMap::put_value(self.0.list(), (), key, value, (), existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -985,9 +984,8 @@ macro_rules! define_unversioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_with((), key, size, write, (), crate::list::Existing::Replace)
+        let existing = crate::list::Existing::Replace;
+        crate::map::RawMap::put_with(self.0.list(), (), key, (size, write), (), existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -1007,9 +1005,8 @@ macro_rules! define_unversioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_value((), key, value, (), crate::list::Existing::Keep)
+        let existing = crate::list::Existing::Keep;
+        crate::map::RawMap::put_value(self.0.list(), (), key, value, (), existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -1031,9 +1028,8 @@ macro_rules! define_unversioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_with((), key, size, write, (), crate::list::Existing::Keep)
+        let existing = crate::list::Existing::Keep;
+        crate::map::RawMap::put_with(self.0.list(), (), key, (size, write), (), existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -1047,7 +1043,7 @@ macro_rules! define_unversioned_map {
         K: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self.0.remove_unversioned(key).map(Entry)
+        crate::map::RawMap::remove_unversioned(self.0.list(), key).map(Entry)
       }
     }
   };
@@ -1061,7 +1057,7 @@ define_unversioned_map!(
 
 /// Single-threaded unversioned skip map types, re-exported under `crate::unsync`.
 pub(crate) mod unsync {
-  use crate::{entries::define_entries, list::Local, views::define_view};
+  use crate::{entries::define_entries, list::Local, views::define_view, writer::define_writer};
 
   define_unversioned_map!(
     memory = Local,

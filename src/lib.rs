@@ -37,14 +37,19 @@ mod typed;
 /// Versioned (MVCC) concurrent skip maps.
 pub mod versioned;
 mod views;
+mod writer;
 
 /// Single-threaded skip maps.
 pub mod unsync {
-  pub use crate::map::unsync::{Entry, Iter, Range, RangeBy, SkipMap, View};
+  pub use crate::map::unsync::{
+    Entry, Iter, Range, RangeBy, Reserved, SkipMap, View, Writer, WriterOwned,
+  };
 
   /// Single-threaded versioned (MVCC) skip maps.
   pub mod versioned {
-    pub use crate::versioned::unsync::{Entry, Iter, Range, RangeBy, SkipMap, View};
+    pub use crate::versioned::unsync::{
+      Entry, Iter, Range, RangeBy, Reserved, SkipMap, View, Writer, WriterOwned,
+    };
   }
 }
 
@@ -54,7 +59,7 @@ pub use keyway::{
   self, Ascend, Comparable, Comparator, Direction, Equivalent, Equivalentor, Invalid, Natural,
   Order, Out, Stored,
 };
-pub use map::{Entry, Iter, Range, RangeBy, SkipMap, View};
+pub use map::{Entry, Iter, Range, RangeBy, Reserved, SkipMap, View, Writer, WriterOwned};
 pub use options::{Freelist, Options};
 pub use typed::{By, KeyOrder, With};
 

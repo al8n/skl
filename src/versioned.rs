@@ -2,7 +2,7 @@
 
 //! Versioned (MVCC) skip maps.
 
-use crate::{entries::define_entries, list::Shared, views::define_view};
+use crate::{entries::define_entries, list::Shared, views::define_view, writer::define_writer};
 
 macro_rules! define_versioned_map {
   (memory = $mem:ty, path = $path:literal, concurrency_doc = $doc:literal) => {
@@ -15,6 +15,7 @@ macro_rules! define_versioned_map {
       version_method = version
     );
     define_view!(memory = $mem, snap = u64, versions = true, at_method = at);
+    define_writer!(memory = $mem, path = $path, versions = true, version = version: u64);
 
     #[doc = $doc]
     ///
@@ -134,6 +135,10 @@ macro_rules! define_versioned_map {
       }
 
       /// Returns the number of free bytes left in the arena.
+      ///
+      /// A [`Writer`] takes a whole chunk when it needs its first byte, and [`reserve`](Self::reserve)
+      /// the memory of a whole batch. So this falls by as much at once, and what they have not used
+      /// yet is not counted here.
       #[inline]
       #[must_use]
       pub fn remaining(&self) -> usize {
@@ -180,9 +185,8 @@ macro_rules! define_versioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_value(version, key, value, trailer, crate::list::Existing::Replace)
+        let existing = crate::list::Existing::Replace;
+        crate::map::RawMap::put_value(self.0.list(), version, key, value, trailer, existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -204,9 +208,8 @@ macro_rules! define_versioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_value(version, key, value, trailer, crate::list::Existing::Keep)
+        let existing = crate::list::Existing::Keep;
+        crate::map::RawMap::put_value(self.0.list(), version, key, value, trailer, existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -228,9 +231,7 @@ macro_rules! define_versioned_map {
         K: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .remove_versioned(version, key, trailer)
+        crate::map::RawMap::remove_versioned(self.0.list(), version, key, trailer)
           .map(|opt| opt.map(Entry))
       }
 
@@ -270,16 +271,9 @@ macro_rules! define_versioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_value_at_height(
-            height,
-            version,
-            key,
-            value,
-            trailer,
-            crate::list::Existing::Replace,
-          )
+        let way = crate::list::AtHeight(self.0.list(), height);
+        let existing = crate::list::Existing::Replace;
+        crate::map::RawMap::put_value(way, version, key, value, trailer, existing)
           .map(|opt| opt.map(Entry))
       }
     }
@@ -299,9 +293,8 @@ macro_rules! define_versioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_value(version, key, value, (), crate::list::Existing::Replace)
+        let existing = crate::list::Existing::Replace;
+        crate::map::RawMap::put_value(self.0.list(), version, key, value, (), existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -323,16 +316,8 @@ macro_rules! define_versioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_with(
-            version,
-            key,
-            size,
-            write,
-            (),
-            crate::list::Existing::Replace,
-          )
+        let existing = crate::list::Existing::Replace;
+        crate::map::RawMap::put_with(self.0.list(), version, key, (size, write), (), existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -353,9 +338,8 @@ macro_rules! define_versioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_value(version, key, value, (), crate::list::Existing::Keep)
+        let existing = crate::list::Existing::Keep;
+        crate::map::RawMap::put_value(self.0.list(), version, key, value, (), existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -379,9 +363,8 @@ macro_rules! define_versioned_map {
         V: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .put_with(version, key, size, write, (), crate::list::Existing::Keep)
+        let existing = crate::list::Existing::Keep;
+        crate::map::RawMap::put_with(self.0.list(), version, key, (size, write), (), existing)
           .map(|opt| opt.map(Entry))
       }
 
@@ -400,9 +383,7 @@ macro_rules! define_versioned_map {
         K: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .remove_versioned(version, key, ())
+        crate::map::RawMap::remove_versioned(self.0.list(), version, key, ())
           .map(|opt| opt.map(Entry))
       }
 
@@ -418,9 +399,7 @@ macro_rules! define_versioned_map {
         K: keyway::Stored,
         C: crate::KeyOrder<K>,
       {
-        self
-          .0
-          .get_or_remove_versioned(version, key)
+        crate::map::RawMap::get_or_remove_versioned(self.0.list(), version, key)
           .map(|opt| opt.map(Entry))
       }
     }
@@ -435,7 +414,7 @@ define_versioned_map!(
 
 /// Single-threaded versioned skip map types, re-exported under `crate::unsync::versioned`.
 pub(crate) mod unsync {
-  use crate::{entries::define_entries, list::Local, views::define_view};
+  use crate::{entries::define_entries, list::Local, views::define_view, writer::define_writer};
 
   define_versioned_map!(
     memory = Local,

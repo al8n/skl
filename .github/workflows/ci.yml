@@ -96,7 +96,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Cache cargo build and registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -127,7 +127,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - name: Cache cargo build and registry
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -142,7 +142,7 @@ jobs:
     - name: Install cargo-hack
       run: cargo install cargo-hack
     - name: Cache ~/.cargo
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/.cargo
         key: ${{ runner.os }}-coverage-dotcargo
@@ -174,7 +174,7 @@ jobs:
       with:
         fetch-depth: ${{ matrix.os == 'ubuntu-latest' && 2 || 1 }}
     - name: Cache cargo build and registry
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -187,7 +187,7 @@ jobs:
       # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
       run: rustup update stable --no-self-update && rustup default stable
     - name: Cache ~/.cargo
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/.cargo
         key: ${{ runner.os }}-coverage-dotcargo
@@ -336,7 +336,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Cache cargo build and registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -396,7 +396,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Cache cargo build and registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -414,7 +414,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Cache cargo build and registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry

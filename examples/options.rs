@@ -38,7 +38,6 @@ fn main() -> Result<(), skl::Error> {
   // Configure arena options explicitly via `Options` and `Builder`.
   let opts = Options::new(64 * 1024)
     .with_maximum_alignment(4096)
-    .with_reserved(16)
     .with_freelist(Freelist::Pessimistic)
     .with_magic_version(1);
 

@@ -51,6 +51,11 @@ name = "writer"
 path = "examples/writer.rs"
 required-features = ["std"]
 
+[[example]]
+name = "file"
+path = "examples/file.rs"
+required-features = ["memmap"]
+
 [features]
 default = ["std"]
 alloc = ["rarena-allocator/alloc", "keyway/alloc"]

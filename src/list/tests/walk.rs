@@ -1,19 +1,26 @@
 //! Walks in both directions, between edges of every kind.
 
-use core::{cell::Cell, cmp::Ordering, ops::Bound};
-use std::vec::Vec;
+use core::{cell::Cell, cmp::Ordering, iter, ops::Bound};
+use std::{
+  boxed::Box,
+  panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
+  vec::Vec,
+};
+
+use keyway::Equivalentor;
 
 use crate::{
   list::{
+    order::{Grouped, Policy},
     Ascend, Code, Descend, Edge, Entry, Existing, Key, List, Local, Memory, Order, Probe, Shared,
-    Walk,
+    Trailer, Walk,
   },
   splitmix64,
 };
 
 use super::{
   arena, at,
-  build::{build, sort, Row},
+  build::{build, height, sort, Row},
   list,
   model::Random,
   search::{some_strange_keys, FirstByte, Lies, Plain},
@@ -252,19 +259,20 @@ fn an_entry_leads_to_its_neighbours() {
   assert!(is(walk.next_back(edge, edge), b"a", 1));
 }
 
+// Keys sharing 0, 3, 4 and 7 octets across column boundaries.
+const KEYS: &[&[u8]] = &[
+  b"000",
+  b"aaa",
+  b"aaab",
+  b"aaab000",
+  b"aaab000a",
+  b"aaab000b",
+  b"aaab111",
+  b"aaac000",
+  b"zzz",
+];
+
 fn check_from_entry<O: Order, M: Memory, const VERSIONS: bool, const ALL: bool>(order: O) {
-  // Keys sharing 0, 3, 4 and 7 octets across column boundaries.
-  const KEYS: &[&[u8]] = &[
-    b"000",
-    b"aaa",
-    b"aaab",
-    b"aaab000",
-    b"aaab000a",
-    b"aaab000b",
-    b"aaab111",
-    b"aaac000",
-    b"zzz",
-  ];
   let mut rows = Vec::new();
   for (i, &key) in KEYS.iter().enumerate() {
     let versions: &[u64] = if VERSIONS { &[1, 3] } else { &[0] };
@@ -594,6 +602,169 @@ fn no_order_leads_a_walk_out_of_the_list() {
       } else {
         walk.next_back(start, end);
       }
+    }
+  }
+}
+
+std::thread_local! {
+  /// How many more questions get an answer. The next one panics.
+  static ANSWERS: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+fn answer() {
+  match ANSWERS.get() {
+    // A panic that prints nothing, for there are many of them.
+    0 => resume_unwind(Box::new("on purpose")),
+    left => ANSWERS.set(left - 1),
+  }
+}
+
+/// An equivalence and a trailer that panic when it is time.
+#[derive(Clone, Copy)]
+struct Burning;
+
+impl Equivalentor<&[u8]> for Burning {
+  fn equivalent(&self, key: &[u8], query: &[u8]) -> bool {
+    answer();
+    key.iter().take(4).eq(query.iter().take(4))
+  }
+}
+
+impl Trailer for Burning {
+  const SIZE: usize = 0;
+  type Now = ();
+
+  fn now() {}
+
+  fn is_valid(&self, (): ()) -> bool {
+    answer();
+    true
+  }
+
+  fn encode(&self, _: &mut [u8]) {}
+
+  fn decode(_: &[u8]) -> Self {
+    Self
+  }
+}
+
+fn burning<O: Policy, const V: bool, T: Trailer>(order: O, trailer: T) -> List<O, Local, V, T> {
+  let list: List<O, Local, V, T> = List::new_in(arena::<Local>(1 << 13), order, 0).unwrap();
+  for (i, &key) in KEYS.iter().enumerate() {
+    for version in 0..=u64::from(V) {
+      let payload = (trailer, Some(key));
+      let put = list.put(height(i), version, key, payload, Existing::Keep);
+      assert!(put.is_ok());
+    }
+  }
+  list
+}
+
+fn some_bounds() -> impl Iterator<Item = Bound<&'static [u8]>> {
+  let keys = KEYS.iter().step_by(if cfg!(miri) { 3 } else { 1 });
+  let bounds = keys.flat_map(|&key| [Bound::Included(key), Bound::Excluded(key)]);
+  bounds.chain([Bound::Unbounded])
+}
+
+/// Takes a step again and again, and each time one question later panics, until none does. Returns
+/// the key that the step has found.
+///
+/// A walk whose step has panicked is where it was: used again, it gives every entry that it owed.
+/// `on` goes on from there.
+fn interrupt<'a, O: Policy, const V: bool, T: Trailer>(
+  walk: &mut Walk<'a, O, Local, V, false, T>,
+  step: impl Fn(&mut Walk<'a, O, Local, V, false, T>) -> Option<Vec<u8>>,
+  on: impl Fn(&mut Walk<'a, O, Local, V, false, T>) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+  let rest = |mut walk: Walk<'a, O, Local, V, false, T>| -> Vec<Vec<u8>> {
+    iter::from_fn(|| on(&mut walk)).collect()
+  };
+  let owed = rest(*walk);
+  let mut answers = 0;
+  loop {
+    let mut same = *walk;
+    ANSWERS.set(answers);
+    let found = catch_unwind(AssertUnwindSafe(|| step(&mut same)));
+    ANSWERS.set(usize::MAX);
+    if let Ok(found) = found {
+      *walk = same;
+      return found;
+    }
+    assert_eq!(rest(same), owed, "after {answers} answers");
+    answers += 1;
+  }
+}
+
+/// What a walk knows about an edge belongs to the entry that came last. If it knew it for the next
+/// one before all questions are answered, it would end too early after a panic.
+fn steps_can_panic<O: Policy, const V: bool, T: Trailer>(order: O, trailer: T, backward: bool) {
+  let list = burning::<O, V, T>(order, trailer);
+  for start in some_bounds() {
+    for end in some_bounds() {
+      let start = Edge::start(probe(start, list.order()));
+      let end = Edge::end(probe(end, list.order()));
+      let step = |walk: &mut Walk<'_, O, Local, V, false, T>| {
+        let found = if backward {
+          walk.next_back(start.as_ref(), end.as_ref())
+        } else {
+          walk.next(start.as_ref(), end.as_ref())
+        };
+        found.map(|entry| entry.key().to_vec())
+      };
+      let mut walk = Walk::new(&list, 0);
+      while interrupt(&mut walk, step, step).is_some() {}
+    }
+  }
+}
+
+#[test]
+fn an_order_can_panic_on_the_way_forward() {
+  steps_can_panic::<_, false, _>(Grouped(Ascend, Burning), (), false);
+  steps_can_panic::<_, true, _>(Grouped(Descend, Burning), (), false);
+}
+
+#[test]
+fn an_order_can_panic_on_the_way_back() {
+  steps_can_panic::<_, false, _>(Grouped(Ascend, Burning), (), true);
+  steps_can_panic::<_, true, _>(Grouped(Descend, Burning), (), true);
+}
+
+#[test]
+fn a_trailer_can_panic_on_the_way_forward() {
+  steps_can_panic::<_, false, _>(Ascend, Burning, false);
+  steps_can_panic::<_, true, _>(Descend, Burning, false);
+}
+
+#[test]
+fn a_trailer_can_panic_on_the_way_back() {
+  steps_can_panic::<_, false, _>(Ascend, Burning, true);
+  steps_can_panic::<_, true, _>(Descend, Burning, true);
+}
+
+/// A seek leaves the place where the walk is when it has found another one, and not before.
+#[test]
+fn a_seek_can_panic() {
+  let list = burning::<_, true, _>(Grouped(Ascend, Burning), Burning);
+  let none: Option<&Edge<Key<'_, Ascend>>> = None;
+  for bound in some_bounds() {
+    for backward in [false, true] {
+      let mut walk = Walk::<_, _, true, false, Burning>::new(&list, 0);
+      walk.next(none, none);
+      walk.next_back(none, none);
+      interrupt(
+        &mut walk,
+        |walk| {
+          let found = if backward {
+            let edge = Edge::end(probe(bound, list.order()));
+            walk.seek_backward(edge.as_ref(), none, none)
+          } else {
+            let edge = Edge::start(probe(bound, list.order()));
+            walk.seek_forward(edge.as_ref(), none, none)
+          };
+          found.map(|entry| entry.key().to_vec())
+        },
+        |walk| walk.next(none, none).map(|entry| entry.key().to_vec()),
+      );
     }
   }
 }

@@ -38,7 +38,8 @@ impl Expires {
     )
   }
 
-  /// Creates an expiration that does not expire (`u64::MAX`).
+  /// Creates the latest expiration there is, at `u64::MAX` seconds: an entry with it is valid at
+  /// every reading below `u64::MAX`.
   #[inline]
   #[must_use]
   pub const fn never() -> Self {

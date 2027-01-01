@@ -503,7 +503,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     stand: Stand,
     places: &Places,
   ) -> usize {
-    for (level, place) in places.iter().enumerate().take(height).skip(1) {
+    for (level, place) in (1..height).zip(&places[1..]) {
       #[cfg(all(test, feature = "std"))]
       super::tests::meanwhile(super::tests::Moment::Below(level));
 

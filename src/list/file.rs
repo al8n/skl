@@ -302,6 +302,9 @@ impl<O, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
     mark.store(number, Relaxed);
     // The system writes the pages in any order. So the mark goes to the disk when everything else is
     // there.
+    //
+    // The arena's own `flush` is not enough: after it, a drive can still have the bytes in a memory
+    // that needs power, as on macOS. `close` waits for the disk, and it wants a handle to let go of.
     self.arena.clone().close()?;
     #[cfg(test)]
     super::tests::meanwhile(super::tests::Moment::Written);

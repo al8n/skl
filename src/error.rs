@@ -209,7 +209,8 @@ impl Error {
     }
   }
 
-  /// Returns a read-only error.
+  /// Returns the error of every change to a map that was opened for reading only:
+  /// `Error::Arena(ArenaError::ReadOnly)`.
   #[inline]
   pub const fn read_only() -> Self {
     Self::Arena(ArenaError::ReadOnly)

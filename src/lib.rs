@@ -59,8 +59,8 @@ pub mod unsync {
 pub use builder::{Build, Builder};
 pub use error::{Damage, Error, Mismatch};
 pub use keyway::{
-  self, Ascend, Comparable, Comparator, Direction, Equivalent, Equivalentor, Invalid, Natural,
-  Order, Out, Stored,
+  self, Ascend, Comparable, Comparator, Descend, Direction, Equivalent, Equivalentor, Invalid,
+  Natural, Order, Out, Stored,
 };
 pub use map::{Entry, Iter, Range, RangeBy, Reserved, SkipMap, View, Writer, WriterOwned};
 pub use options::{Freelist, Options};

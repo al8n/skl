@@ -792,7 +792,8 @@ macro_rules! define_unversioned_map {
       /// Returns a double-ended iterator over visible entries within `range`.
       ///
       /// A bound longer than 64 bytes is copied to the heap, once for each end, when the range is
-      /// created; nothing else in the maps allocates from the global allocator.
+      /// created. Any call that takes a key without a byte slice of its own encodes it on the
+      /// stack, or on the heap if it is longer than 256 bytes.
       ///
       /// # Panics
       ///

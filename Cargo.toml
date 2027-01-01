@@ -55,7 +55,7 @@ tracing = ["dep:tracing", "rarena-allocator/tracing"]
 
 [dependencies]
 keyway = { git = "https://github.com/al8n/keyway.git", rev = "73f697e3b3f1820b4327f0d14246d0fd75580637", default-features = false }
-rarena-allocator = { git = "https://github.com/al8n/rarena.git", rev = "a4ec79f4e06a9be8cdb5c2712479504faf22f205", default-features = false, features = ["segment"] }
+rarena-allocator = { git = "https://github.com/al8n/rarena.git", rev = "025c273b0640e941c3590bb836446c4ce2033147", default-features = false, features = ["segment"] }
 tracing = { version = "0.1", default-features = false, optional = true }
 
 [dev-dependencies]

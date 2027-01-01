@@ -425,7 +425,7 @@ mod tests {
   use std::vec::Vec;
 
   use keyway::{Ascend, Descend, Equivalentor, Invalid, Natural, Out, Stored};
-  use rarena_allocator::offset::{Allocator as _, Error as ArenaError, LayoutError};
+  use rarena_allocator::segment::{AnySegment as _, Error as ArenaError, LayoutError};
 
   use super::{Builder, Freelist, Options};
   use crate::{error::Error, unsync, versioned, By, SkipMap, Trailer, With};

@@ -8,7 +8,7 @@ use std::{
   vec::Vec,
 };
 
-use rarena_allocator::offset::{Allocator, SubBump};
+use rarena_allocator::segment::{AnySegment, SubBump};
 
 use crate::{
   error::Error,

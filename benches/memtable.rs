@@ -123,6 +123,12 @@ fn shared24(i: u64) -> Vec<u8> {
     .collect()
 }
 
+/// 17 bytes: `user:` followed by twelve even decimal digits so flipping the low bit yields an
+/// adjacent missing key.
+fn user(i: u64) -> Vec<u8> {
+  format!("user:{:012}", 2 * i).into_bytes()
+}
+
 struct Data {
   /// The name of this kind of keys.
   name: &'static str,
@@ -982,6 +988,7 @@ fn main() {
     for (name, make) in [
       ("random16", random16 as MakeKey),
       ("shared24", shared24 as MakeKey),
+      ("user", user as MakeKey),
     ] {
       let data = Data::new(name, make, entries);
       let mut bench = Bench {

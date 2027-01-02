@@ -45,7 +45,7 @@ WORK_ORDER = (
     "write_4_threads",
     "write_1_read_3_threads",
 )
-KEYS_ORDER = ("random16", "shared24")
+KEYS_ORDER = ("random16", "shared24", "user")
 SKL_ORDER = (
     "skl",
     "skl_mvcc",

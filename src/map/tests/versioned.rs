@@ -40,7 +40,72 @@ macro_rules! versioned_suite {
         assert!(l.is_empty());
         assert_eq!(l.len(), 0);
         assert!(l.remaining() > 0);
+        assert_eq!(l.minimum_version(), None);
+        assert_eq!(l.maximum_version(), None);
         l.check().unwrap();
+      }
+
+      #[test]
+      fn version_bounds() {
+        let zero = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
+        assert_eq!((zero.minimum_version(), zero.maximum_version()), (None, None));
+        zero.insert(0, b"k", b"v").unwrap();
+        assert_eq!(
+          (zero.minimum_version(), zero.maximum_version()),
+          (Some(0), Some(0))
+        );
+
+        let top = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
+        top.insert(u64::MAX, b"k", b"v").unwrap();
+        assert_eq!(
+          (top.minimum_version(), top.maximum_version()),
+          (Some(u64::MAX), Some(u64::MAX))
+        );
+
+        let map = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
+        assert_eq!((map.minimum_version(), map.maximum_version()), (None, None));
+        map.insert(50, b"b", b"1").unwrap();
+        assert_eq!(
+          (map.minimum_version(), map.maximum_version()),
+          (Some(50), Some(50))
+        );
+
+        let mut writer = map.writer();
+        writer.insert(20, b"a", b"2").unwrap();
+        assert_eq!(
+          (map.minimum_version(), map.maximum_version()),
+          (Some(20), Some(50))
+        );
+        writer.remove(90, b"b").unwrap();
+        assert_eq!(
+          (map.minimum_version(), map.maximum_version()),
+          (Some(20), Some(90))
+        );
+        drop(writer);
+
+        let mut owned = map.writer_owned();
+        owned.insert(10, b"c", b"3").unwrap();
+        assert_eq!(
+          (map.minimum_version(), map.maximum_version()),
+          (Some(10), Some(90))
+        );
+        drop(owned);
+
+        let batch = [
+          (5_u64, &b"d"[..], Some(&b"4"[..])),
+          (120_u64, &b"e"[..], None),
+        ];
+        let reserved = map.reserve(batch).unwrap();
+        assert_eq!(
+          (map.minimum_version(), map.maximum_version()),
+          (Some(10), Some(90))
+        );
+        reserved.insert();
+        assert_eq!(
+          (map.minimum_version(), map.maximum_version()),
+          (Some(5), Some(120))
+        );
+        map.check().unwrap();
       }
 
       #[test]
@@ -783,6 +848,34 @@ mod concurrent {
         map.at(i as u64).get(&key(i)).unwrap().value(),
         big_value(i).as_slice()
       );
+    }
+    map.check().unwrap();
+  }
+
+  #[test]
+  fn concurrent_version_bounds() {
+    let map = versioned::SkipMap::<[u8], [u8]>::new(1 << 20).unwrap();
+    let ranges: [(u64, u64); 4] = [(10, 40), (100, 140), (0, 10), (500, 540)];
+    thread::scope(|s| {
+      for (t, (lo, hi)) in ranges.into_iter().enumerate() {
+        let map = map.clone();
+        s.spawn(move || {
+          let mut writer = map.writer();
+          for v in lo..hi {
+            let k = std::format!("t{t}-{v:04}");
+            writer.insert(v, k.as_bytes(), b"v").unwrap();
+          }
+          if t == 3 {
+            writer.insert(u64::MAX, b"max", b"top").unwrap();
+          }
+        });
+      }
+    });
+    let min = map.minimum_version().unwrap();
+    let max = map.maximum_version().unwrap();
+    assert_eq!((min, max), (0, u64::MAX));
+    for entry in map.all().iter() {
+      assert!(min <= entry.version() && entry.version() <= max);
     }
     map.check().unwrap();
   }

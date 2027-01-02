@@ -137,6 +137,8 @@ impl<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer>
     *self = Self::at(self.list, self.version, self.now);
   }
 
+  #[cold]
+  #[inline(never)]
   fn finish(&mut self) {
     self.reset();
     self.finished = true;
@@ -182,7 +184,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
   }
 
   /// Returns the next entry from the front.
-  #[inline(always)]
+  #[inline]
   pub(crate) fn next<P: Probe>(
     &mut self,
     start: Option<&Edge<P>>,
@@ -199,7 +201,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
   }
 
   /// Returns the next entry from the back.
-  #[inline(always)]
+  #[inline]
   pub(crate) fn next_back<P: Probe>(
     &mut self,
     start: Option<&Edge<P>>,
@@ -366,12 +368,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
         }
         if let (true, Some(back)) = (VERSIONS || O::COARSER, &self.back) {
           // Another entry of the group that came last from the back.
-          let same = if O::COARSER {
-            list.order.equivalent(entry.key(), back.key())
-          } else {
-            list.order.compare(entry.key(), back.key()).is_eq()
-          };
-          if same {
+          if list.same_entry_key(entry.key(), back.key()) {
             break None;
           }
         }
@@ -512,7 +509,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
 
   /// Returns the first entry behind an edge, or the tail. Newer versions than `version` of the key of
   /// the edge can be left out.
-  #[inline]
+  #[inline(never)]
   fn first<P: Probe>(&self, edge: &Edge<P>, version: u64) -> Node {
     let stand = if edge.behind {
       Stand::Behind
@@ -528,7 +525,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
   }
 
   /// Returns the last entry before an edge, or before the end of the list. It can be the head.
-  #[inline]
+  #[inline(never)]
   fn last<P: Probe>(&self, edge: Option<&Edge<P>>) -> Node {
     let Some(edge) = edge else {
       // SAFETY: The tail has a way back.
@@ -558,6 +555,19 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
       }
       // An entry came between, and the way back does not lead to it yet.
       prev = link.to();
+    }
+  }
+
+  /// Returns whether two entry keys belong to the same group when the two ends of a walk meet.
+  #[cold]
+  #[inline(never)]
+  fn same_entry_key(&self, a: &[u8], b: &[u8]) -> bool {
+    if O::COARSER {
+      self.order.equivalent(a, b)
+    } else if O::DIRECTION.is_some() {
+      a == b
+    } else {
+      self.order.compare(a, b).is_eq()
     }
   }
 

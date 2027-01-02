@@ -77,6 +77,8 @@ pub(crate) struct Walk<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, 
   back: Option<Entry<'a, O, M, VERSIONS, T>>,
   /// The code of `front`'s key when skipping older versions of the same key.
   front_code: Code,
+  /// A node directly before `back` already proven to have a different key.
+  back_prev: Node,
   finished: bool,
 }
 
@@ -112,6 +114,7 @@ impl<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer>
       front: None,
       back: None,
       front_code: Code::END,
+      back_prev: Node(0),
       finished: false,
     }
   }
@@ -179,7 +182,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
   }
 
   /// Returns the next entry from the front.
-  #[inline]
+  #[inline(always)]
   pub(crate) fn next<P: Probe>(
     &mut self,
     start: Option<&Edge<P>>,
@@ -196,7 +199,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
   }
 
   /// Returns the next entry from the back.
-  #[inline]
+  #[inline(always)]
   pub(crate) fn next_back<P: Probe>(
     &mut self,
     start: Option<&Edge<P>>,
@@ -396,6 +399,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     };
     let mut at = self.back.as_ref().map_or(list.tail(), |back| back.node);
     let mut settled = self.back.is_some();
+    let mut back_prev = self.back_prev;
     let start_code = start.map_or(Code::END, |start| start.probe.code());
 
     'walk: loop {
@@ -414,16 +418,20 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
           break None;
         }
       }
+      let from_first = first.is_some();
       first = None;
 
       let behind = core::mem::replace(&mut at, node);
+      let mut next_prev = Node(0);
       if VERSIONS || O::COARSER {
         if settled && !ALL {
-          if unsafe { list.same_key(node, behind) } {
+          let distinct = VERSIONS && !O::COARSER && !from_first && node == back_prev;
+          if !distinct && unsafe { list.same_key(node, behind) } {
             continue;
           }
           settled = false;
         }
+        back_prev = Node(0);
         if VERSIONS && unsafe { list.version(node) } > self.version {
           continue;
         }
@@ -440,7 +448,13 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
               }
               break;
             }
-            if newer == list.head() || !unsafe { list.same_key(newer, at) } {
+            if newer == list.head() {
+              break;
+            }
+            if !unsafe { list.same_key(newer, at) } {
+              if VERSIONS && !O::COARSER && at == candidate {
+                next_prev = newer;
+              }
               break;
             }
             if O::COARSER {
@@ -466,8 +480,12 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
       if !ALL {
         settled = true;
         if !entry.is_there(self.now) {
+          back_prev = next_prev;
           continue;
         }
+      }
+      if VERSIONS && !ALL && !O::COARSER {
+        self.back_prev = next_prev;
       }
       break Some(entry);
     }
@@ -577,19 +595,8 @@ fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
   eq_bytes_rest(a, b)
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn eq_bytes_rest(a: &[u8], b: &[u8]) -> bool {
-  let (ax, ar) = a.as_chunks::<8>();
-  let (bx, br) = b.as_chunks::<8>();
-  for (x, y) in ax.iter().zip(bx) {
-    if u64::from_ne_bytes(*x) != u64::from_ne_bytes(*y) {
-      return false;
-    }
-  }
-  for (&x, &y) in ar.iter().zip(br) {
-    if x != y {
-      return false;
-    }
-  }
-  true
+  a == b
 }

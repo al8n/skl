@@ -199,6 +199,23 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
     }
   }
 
+  #[inline]
+  pub(crate) fn minimum_version(&self) -> Option<u64> {
+    // Load `newest` before `oldest`: an insert lowers `oldest` before raising `newest`, both with
+    // `Release`, so observing `oldest <= newest` guarantees at least one insert has updated the
+    // bounds.
+    let newest = self.list.newest();
+    let oldest = self.list.oldest();
+    (oldest <= newest).then_some(oldest)
+  }
+
+  #[inline]
+  pub(crate) fn maximum_version(&self) -> Option<u64> {
+    let newest = self.list.newest();
+    let oldest = self.list.oldest();
+    (oldest <= newest).then_some(newest)
+  }
+
   #[cfg(test)]
   #[allow(dead_code)]
   pub(crate) fn oldest(&self) -> u64 {

@@ -897,27 +897,28 @@ fn version_bounds_hold_across_process_ends_with_writers_and_batches() {
     Moment::Below(2),
     Moment::Changed,
   ];
+  let mut rng = Random(7);
   let mut came = [0usize; 6];
   let mut writer = map.writer();
 
-  for step in 0..90_u64 {
-    let which = (step as usize) % moments.len();
-    let (from, to) = (path.clone(), copy.clone());
-    at(moments[which], move || {
-      if !to.exists() {
-        fs::write(&to, fs::read(&from).unwrap()).unwrap();
-      }
-    });
-
-    let key = format!("k-{step:03}");
+  for step in 0..180_u64 {
+    let which = rng.below(moments.len());
+    let key = format!("k-{:02}", rng.below(12));
     let version = match step {
       0 => 50,
       1 => 0,
-      89 => u64::MAX,
-      _ => 10 + (step.wrapping_mul(37) % 500),
+      179 => u64::MAX,
+      _ => [10, 20, 30, 50, 120, 250][rng.below(6)],
     };
+
     match step % 3 {
       0 => {
+        let (from, to) = (path.clone(), copy.clone());
+        at(moments[which], move || {
+          if !to.exists() {
+            fs::write(&to, fs::read(&from).unwrap()).unwrap();
+          }
+        });
         if step % 6 == 0 {
           map
             .insert_with_trailer(version, key.as_bytes(), b"map", Ttl(9))
@@ -929,6 +930,12 @@ fn version_bounds_hold_across_process_ends_with_writers_and_batches() {
         }
       }
       1 => {
+        let (from, to) = (path.clone(), copy.clone());
+        at(moments[which], move || {
+          if !to.exists() {
+            fs::write(&to, fs::read(&from).unwrap()).unwrap();
+          }
+        });
         if step % 2 == 1 {
           writer
             .insert_with_trailer(version, key.as_bytes(), b"writer", Ttl(9))
@@ -940,8 +947,8 @@ fn version_bounds_hold_across_process_ends_with_writers_and_batches() {
         }
       }
       _ => {
-        let k1 = format!("b1-{step:03}");
-        let k2 = format!("b2-{step:03}");
+        let k1 = format!("b-{:02}", rng.below(12));
+        let k2 = format!("b-{:02}", rng.below(12));
         let v2 = version.saturating_add(5);
         let batch = [
           (version, k1.as_bytes(), Some(&b"batch"[..]), Ttl(9)),
@@ -952,6 +959,13 @@ fn version_bounds_hold_across_process_ends_with_writers_and_batches() {
         fs::write(&copy, fs::read(&path).unwrap()).unwrap();
         check_snapshot(options, &copy);
         fs::remove_file(&copy).unwrap();
+
+        let (from, to) = (path.clone(), copy.clone());
+        at(moments[which], move || {
+          if !to.exists() {
+            fs::write(&to, fs::read(&from).unwrap()).unwrap();
+          }
+        });
         reserved.insert();
       }
     }

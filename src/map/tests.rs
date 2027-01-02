@@ -7,10 +7,38 @@ use keyway::{Comparable, Comparator, Equivalent, Equivalentor, Invalid, Out, Sto
 
 use crate::Trailer;
 
+/// What an entry has. The maps have types of their own for entries, so this is a macro.
+macro_rules! row {
+  ($entry:expr) => {
+    ($entry.key(), $entry.value(), $entry.trailer())
+  };
+  (versions $entry:expr) => {
+    (
+      $entry.key(),
+      $entry.version(),
+      $entry.value(),
+      $entry.trailer(),
+    )
+  };
+}
+
+/// Returns everything in a map, also what is removed, and looks at it from both ends.
+macro_rules! rows {
+  ($($versions:ident)? => $map:expr) => {{
+    let all = $map.all();
+    let rows: Vec<_> = all.iter().map(|entry| row!($($versions)? entry)).collect();
+    let mut back: Vec<_> = all.iter().rev().map(|entry| row!($($versions)? entry)).collect();
+    back.reverse();
+    assert_eq!(rows, back);
+    rows
+  }};
+}
+
 mod model;
 mod unit;
 mod versioned;
 mod walks;
+mod writer;
 
 pub(super) const ARENA_SIZE: u32 = 1 << 20;
 
@@ -211,6 +239,46 @@ impl Trailer for Ttl {
 
   fn now() -> u64 {
     0
+  }
+
+  fn is_valid(&self, now: u64) -> bool {
+    now < self.0
+  }
+
+  fn encode(&self, out: &mut [u8]) {
+    out.copy_from_slice(&self.0.to_le_bytes());
+  }
+
+  fn decode(bytes: &[u8]) -> Self {
+    Self(u64::from_le_bytes(bytes.try_into().unwrap()))
+  }
+}
+
+/// A trailer whose clock goes on by one each time that somebody looks at it. Each thread has its own.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Ticking(pub(super) u64);
+
+#[cfg(feature = "std")]
+std::thread_local! {
+  static TICKS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "std")]
+impl Ticking {
+  /// What the clock says next. Asking here does not move it.
+  pub(super) fn next() -> u64 {
+    TICKS.get()
+  }
+}
+
+#[cfg(feature = "std")]
+impl Trailer for Ticking {
+  const SIZE: usize = 8;
+  type Now = u64;
+
+  fn now() -> u64 {
+    TICKS.replace(TICKS.get() + 1)
   }
 
   fn is_valid(&self, now: u64) -> bool {

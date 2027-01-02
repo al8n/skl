@@ -96,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --examples --all-features
-          for example in heap generic multiple-version options; do
+          for example in heap generic multiple-version options writer; do
             cargo run --example "$example" --all-features
           done
 
@@ -230,3 +230,14 @@ jobs:
         env:
           RUSTFLAGS: --cfg docsrs
           RUSTDOCFLAGS: --cfg docsrs -Dwarnings
+
+  # `cargo publish --dry-run` builds the packaged copy, which is another tree than this one.
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: cargo publish --dry-run
+        run: cargo publish --dry-run

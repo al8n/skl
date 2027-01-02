@@ -4,11 +4,14 @@ use core::ops::Bound;
 use std::{string::String, vec::Vec};
 
 use keyway::{Invalid, Natural, Out};
+use rarena_allocator::segment::AnySegment as _;
 
 #[cfg(feature = "std")]
 use crate::SkipMap;
 use crate::{error::Error, By, With};
 
+#[cfg(feature = "std")]
+use super::Ticking;
 use super::{
   key, make_value, new_value, ByPersonId, FirstByte, LeU64, NoCase, Person, PersonStore,
   RejectingKey, RejectingVal, Ttl, ARENA_SIZE,
@@ -42,6 +45,16 @@ macro_rules! unversioned_suite {
         l.check().unwrap();
       }
 
+      /// A type that refuses its own bytes breaks its contract. An order that looks at decoded keys
+      /// cannot go on then, and the message says whose fault it is.
+      #[test]
+      #[should_panic(expected = "`Stored::decode` refused what `Stored::encode` gave")]
+      fn a_type_that_refuses_its_own_query() {
+        let map = Map::<RejectingKey, u64, _>::with_comparator(4096, By(Natural)).unwrap();
+        map.insert(b"key", 1).unwrap();
+        let _ = map.get(b"?key");
+      }
+
       #[test]
       fn too_small_capacity() {
         assert!(matches!(Map::<[u8], [u8]>::new(0), Err(Error::ArenaTooSmall)));
@@ -64,9 +77,7 @@ macro_rules! unversioned_suite {
               inserted += 1;
             }
             Err(Error::Full { needs, left }) => {
-              // Node reservations align up to `LINK` (8 bytes), so `requested` can be up to 7
-              // bytes below `available` when alignment padding pushes the allocation past capacity.
-              assert!(needs > 0 && needs + 7 > left);
+              assert!(needs > left);
               saw_full = true;
               break;
             }
@@ -608,6 +619,60 @@ macro_rules! unversioned_suite {
         );
         tight.check().unwrap();
         map.check().unwrap();
+      }
+
+      /// An entry begins at a multiple of eight. So a map can have as many bytes as it needs, and no
+      /// room for it. What the error says has to make sense then too.
+      #[test]
+      fn a_full_map_needs_more_than_it_has() {
+        // An entry on one level has 24 bytes beside its key and its value, and so this has 33.
+        let (key, value) = (b"key", b"values");
+        let mut at_the_wrong_place = 0;
+        for (rest, way) in (0..72).flat_map(|rest| [(rest, 0), (rest, 1), (rest, 2)]) {
+          let map = Map::<[u8], [u8]>::new(1024).unwrap();
+          let taken = map.remaining() - rest;
+          let mut bytes = map.arena().alloc_uninit(taken as u32).unwrap();
+          bytes.fill_zero(taken).unwrap();
+          bytes.commit();
+
+          let full = match way {
+            0 => map.insert(key, value).map(|_| ()),
+            1 => map.writer().insert(key, value).map(|_| ()),
+            _ => map.reserve([(&key[..], Some(&value[..]))]).map(|_| ()),
+          };
+          match full {
+            Ok(()) => assert!(rest >= 33),
+            Err(Error::Full { needs, left }) => {
+              assert!(needs > left && left == rest, "needs {needs}, {left} left");
+              at_the_wrong_place += usize::from(needs - 7 <= left);
+            }
+            Err(error) => panic!("{error}"),
+          }
+        }
+        assert!(at_the_wrong_place > 0);
+      }
+
+      /// If the clock were asked a second time, an entry could come back as the one that is there, and
+      /// say of itself that it is not.
+      #[cfg(feature = "std")]
+      #[test]
+      fn one_look_at_the_clock_decides() {
+        let map = Map::<str, u64, keyway::Ascend, Ticking>::new(4096).unwrap();
+        let mut writer = map.writer();
+        for (key, by_writer) in [("a", false), ("b", true)] {
+          // A new key, which needs no look at the clock. It is there for one look more.
+          let until = Ticking::next() + 1;
+          map.insert_with_trailer(key, 1, Ticking(until)).unwrap();
+          assert_eq!(Ticking::next() + 1, until);
+          let kept = if by_writer {
+            writer.get_or_insert_with_trailer(key, 2, Ticking(until))
+          } else {
+            map.get_or_insert_with_trailer(key, 2, Ticking(until))
+          };
+          let kept = kept.unwrap().unwrap();
+          assert_eq!((kept.value(), kept.is_valid()), (1, true));
+          assert_eq!(Ticking::next(), until);
+        }
       }
 
       #[test]

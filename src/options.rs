@@ -182,17 +182,20 @@ impl Options {
   ///
   /// The default is [`Freelist::None`], which is right for most memtables. A map never frees
   /// published entries because readers may still hold references to them; only uncommitted
-  /// reservations (such as a losing concurrent insert) can be recycled. Without a free list, the
-  /// arena still reclaims a reservation immediately if nothing was allocated after it.
+  /// reservations (such as a losing concurrent insert) and what a writer has left over can be
+  /// recycled. Without a free list, the arena still reclaims them immediately if nothing was
+  /// allocated after them.
   ///
   /// Use [`Freelist::Optimistic`] or [`Freelist::Pessimistic`] when many concurrent reservations
-  /// lose races behind newer allocations. With a free list, the shared arena takes a short lock
-  /// when memory is given back or reused.
+  /// lose races behind newer allocations, or when writers come and go and each of them leaves the
+  /// rest of its chunk. With a free list, the shared arena takes a short lock when memory is given
+  /// back or reused.
   ///
-  /// With and without a free list, an insert that gives its reservation back, because another
-  /// insert was faster or the writer of its value failed, takes a short lock of the shared arena
-  /// if something was allocated after that reservation. Reads take no lock, and without a free
-  /// list neither does an insert that keeps its reservation.
+  /// With and without a free list, an insert through the map that gives its reservation back,
+  /// because another insert was faster or the writer of its value failed, takes a short lock of the
+  /// shared arena if something was allocated after that reservation. So does a writer or a batch
+  /// that gives back what it has not needed. Reads take no lock, and without a free list neither
+  /// does any other insert.
   ///
   /// # Example
   ///

@@ -34,6 +34,13 @@ fn read(text: &str) -> Vec<u8> {
   key
 }
 
+/// The lines of the table, without what stands above it.
+fn lines() -> impl Iterator<Item = &'static str> {
+  include_str!("codes.txt")
+    .lines()
+    .filter(|line| !line.starts_with('#'))
+}
+
 fn table() -> Vec<Row> {
   let codes = |text: &str| {
     text
@@ -41,9 +48,7 @@ fn table() -> Vec<Row> {
       .map(|code| u32::from_str_radix(code, 16).unwrap())
       .collect()
   };
-  include_str!("codes.txt")
-    .lines()
-    .filter(|line| !line.starts_with('#'))
+  lines()
     .map(|line| {
       let mut parts = line.split('|');
       Row {
@@ -57,7 +62,10 @@ fn table() -> Vec<Row> {
 
 /// Keys that are hard to tell apart, the smallest first.
 pub(super) fn strange_keys() -> Vec<Vec<u8>> {
-  table().into_iter().map(|row| row.key).collect()
+  // Many tests ask for them, and Miri would take half a minute each time to read the codes as well.
+  lines()
+    .map(|line| read(line.split('|').next().unwrap()))
+    .collect()
 }
 
 /// The code of `key` relative to `base`, which stands before it.

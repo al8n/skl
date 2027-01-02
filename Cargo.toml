@@ -46,6 +46,11 @@ name = "options"
 path = "examples/options.rs"
 required-features = ["std"]
 
+[[example]]
+name = "writer"
+path = "examples/writer.rs"
+required-features = ["std"]
+
 [features]
 default = ["std"]
 alloc = ["rarena-allocator/alloc", "keyway/alloc"]
@@ -54,7 +59,7 @@ std = ["rarena-allocator/std", "keyway/std"]
 tracing = ["rarena-allocator/tracing"]
 
 [dependencies]
-keyway = { git = "https://github.com/al8n/keyway.git", rev = "73f697e3b3f1820b4327f0d14246d0fd75580637", default-features = false }
+keyway = { version = "0.1", default-features = false }
 rarena-allocator = { version = "0.7", default-features = false, features = ["segment"] }
 
 [dev-dependencies]

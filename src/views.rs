@@ -3,7 +3,9 @@
 //! Read views (`at`, `all`, `valid_at`) shared by the concurrent and single-threaded maps.
 
 use core::{
+  array,
   marker::PhantomData,
+  mem::MaybeUninit,
   ops::{Bound, RangeBounds},
 };
 
@@ -12,7 +14,7 @@ use keyway::{Comparator, Stored};
 use crate::{
   entries::{CoreEntry, CoreIter, CoreRange, CoreRangeBy, Snap},
   list::{self, Edge, Key, List, Memory, Trailer, Walk},
-  typed::{Adapter, Bytes, BytesProbe, KeyOrder, QueryProbe},
+  typed::{Adapter, Bytes, BytesProbe, KeyOrder, QueryProbe, INLINE_BYTES},
 };
 
 /// Internal read view over a list at a fixed snapshot version and optional fixed observation time.
@@ -132,6 +134,54 @@ impl<
     .ok()
     .flatten()?;
     self.finish_get(entry)
+  }
+
+  #[inline]
+  pub(crate) fn get_many<const N: usize>(
+    &self,
+    keys: [K::View<'_>; N],
+  ) -> [Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>>; N]
+  where
+    K: Stored,
+    C: KeyOrder<K>,
+  {
+    if N > 1 && self.list.is_large() {
+      if let Some(entries) = self.get_in_turns(&keys) {
+        return entries;
+      }
+    }
+    keys.map(|key| self.get(key))
+  }
+
+  /// Looks several keys up at the same time. All of them have to have their bytes somewhere until
+  /// the last one is found. Those that have none yet are written to the stack, and `None` says that
+  /// one of them is too long for it.
+  fn get_in_turns<const N: usize>(
+    &self,
+    keys: &[K::View<'_>; N],
+  ) -> Option<[Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>>; N]>
+  where
+    K: Stored,
+    C: KeyOrder<K>,
+  {
+    let mut buffers = [[MaybeUninit::<u8>::uninit(); INLINE_BYTES]; N];
+    let mut probes: [Option<Key<'_, Adapter<K, C>>>; N] = array::from_fn(|_| None);
+    for ((probe, key), buffer) in probes.iter_mut().zip(keys).zip(&mut buffers) {
+      let bytes = match K::as_bytes(key) {
+        Some(bytes) => bytes,
+        None => {
+          let buffer = buffer.get_mut(..K::size(key))?;
+          match keyway::fill(buffer, |out| K::encode(key, out)) {
+            Ok(bytes) => &*bytes,
+            // No entry has a key that cannot be written.
+            Err(_) => continue,
+          }
+        }
+      };
+      *probe = Some(Key::new(bytes, self.list.order()));
+    }
+    let entries = self.list.get_many(&probes, self.snapshot.get());
+    Some(entries.map(|entry| self.finish_get(entry?)))
   }
 
   #[inline]
@@ -384,6 +434,26 @@ macro_rules! define_view {
         C: crate::KeyOrder<K>,
       {
         self.0.get(key).map(Entry)
+      }
+
+      /// Returns the entry for each of several keys, if visible in this view: the first one for the
+      /// first key, and so on.
+      ///
+      /// Each of them is what [`get`](Self::get) returns. In a map that is much larger than the
+      /// caches of the processor this is faster than one `get` after the other: a lookup waits for
+      /// memory most of the time, and here up to eight take turns, so that the others go on while
+      /// one waits. In a smaller map they are looked up one after the other.
+      #[inline]
+      #[must_use]
+      pub fn get_many<const N: usize>(
+        &self,
+        keys: [K::View<'_>; N],
+      ) -> [Option<Entry<'a, K, V, C, T, ALL>>; N]
+      where
+        K: keyway::Stored,
+        C: crate::KeyOrder<K>,
+      {
+        self.0.get_many(keys).map(|entry| entry.map(Entry))
       }
 
       /// Returns `true` if a visible entry for `key` exists in this view.

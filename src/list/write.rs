@@ -13,6 +13,7 @@ use rarena_allocator::segment::{AnySegment, VacantBuffer};
 use crate::error::Error;
 
 use super::{
+  finger::{Begin, Places},
   node::{key_at, Link, Node, Shape, Value, BACK, LINK, SHAPE, VALUE, VERSION},
   order::{Key, Policy, Probe},
   search::{Place, Stand},
@@ -110,6 +111,40 @@ impl<F: FnOnce(Out<'_>) -> Result<(), Invalid>> Source for Write<F> {
   }
 }
 
+/// Bytes that are somewhere already, or that a function writes.
+pub(crate) enum Known<'a, F> {
+  Bytes(&'a [u8]),
+  Write(Write<F>),
+}
+
+impl<F: FnOnce(Out<'_>) -> Result<(), Invalid>> Source for Known<'_, F> {
+  type Error = Invalid;
+
+  #[inline(always)]
+  fn size(&self) -> usize {
+    match self {
+      Self::Bytes(bytes) => bytes.len(),
+      Self::Write(write) => write.size,
+    }
+  }
+
+  #[inline(always)]
+  fn bytes(&self) -> Option<&[u8]> {
+    match self {
+      Self::Bytes(bytes) => Some(bytes),
+      Self::Write(_) => None,
+    }
+  }
+
+  #[inline(always)]
+  unsafe fn write(self, to: *mut u8) -> Result<usize, Invalid> {
+    match self {
+      Self::Bytes(bytes) => bytes.write(to).map_err(|never| match never {}),
+      Self::Write(write) => write.write(to),
+    }
+  }
+}
+
 /// What an insert does if the list has an entry with the key and the version already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Existing {
@@ -133,8 +168,9 @@ pub(crate) enum Put<'a, O, M: Memory, const VERSIONS: bool, T: Trailer = ()> {
   New(Entry<'a, O, M, VERSIONS, T>),
   /// There was one. It had this value, and it has the new one now.
   Replaced(Entry<'a, O, M, VERSIONS, T>),
-  /// There is one, and it has this value. Nothing was changed.
-  Kept(Entry<'a, O, M, VERSIONS, T>),
+  /// There is one, and it has this value. Nothing was changed. If the clock has decided that, this is
+  /// what it said.
+  Kept(Entry<'a, O, M, VERSIONS, T>, Option<T::Now>),
 }
 
 /// The bytes covered by one value word.
@@ -228,9 +264,35 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
   ///
   /// # Safety
   /// `space` is the arena of this list or a part of it.
-  #[inline]
+  #[inline(always)]
   pub(crate) unsafe fn insert_with_trailer<K: Source, V: Source>(
     &self,
+    space: &mut impl Space<M::Arena>,
+    height: usize,
+    version: u64,
+    key: K,
+    payload: (T, Option<V>),
+    existing: Existing,
+  ) -> Result<Put<'_, O, M, VERSIONS, T>, PutError<K::Error, V::Error, Error>> {
+    self.insert_from((), space, height, version, key, payload, existing)
+  }
+
+  /// Does the same, and begins to look for the place where `begin` says.
+  ///
+  /// # Panics
+  /// If `height` is not from 1 to [`MAX_HEIGHT`].
+  ///
+  /// # Safety
+  /// - `space` is the arena of this list or a part of it.
+  /// - If `begin` is a finger, it is used with this list only.
+  #[inline]
+  #[allow(
+    clippy::too_many_arguments,
+    reason = "two of them say how, the others are the insert"
+  )]
+  pub(super) unsafe fn insert_from<B: Begin, K: Source, V: Source>(
+    &self,
+    mut begin: B,
     space: &mut impl Space<M::Arena>,
     height: usize,
     version: u64,
@@ -241,23 +303,22 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     let payload = Payload { trailer, value };
     assert!((1..=MAX_HEIGHT).contains(&height), "no such height");
     let stand = Stand::At(version);
-    let mut places = [MaybeUninit::<Place>::uninit(); MAX_HEIGHT];
-    let mut placed = false;
+    let mut places: Places = [MaybeUninit::uninit(); MAX_HEIGHT];
+    let mut found = None;
     if let Some(bytes) = key.bytes() {
       let probe = Key::new(bytes, &self.order);
-      if let Err(node) = self.places(&probe, stand, height, &mut places) {
-        return self.update(space, node, payload, existing);
+      match begin.find(self, &probe, stand, height, &mut places) {
+        Ok(place) => found = Some(place),
+        Err(node) => return self.update(space, node, payload, existing),
       }
-      placed = true;
     }
 
     // The memory of the entry. Until a link leads there, dropping it gives it back.
     let links = LINK * (height - 1);
-    let size =
-      node_size(links + key_at(VERSIONS), key.size(), payload.size()).map_err(PutError::List)?;
+    let size = Self::entry_size(height, key.size(), payload.size()).map_err(PutError::List)?;
     let mut memory = space
       .reserve(size, LINK as u32)
-      .map_err(|error| PutError::List(error.into()))?;
+      .map_err(|error| PutError::List(Error::from_arena(error, LINK)))?;
     let start = memory.offset() as usize;
     let node = Node((start + links) as u32);
     let base = self.base.as_ptr();
@@ -265,12 +326,16 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     let key_start = start + links + key_at(VERSIONS);
     let key_len = key.write(base.add(key_start)).map_err(PutError::Key)?;
     let probe = Key::new(self.bytes(key_start, key_len), &self.order);
-    if !placed {
-      if let Err(node) = self.places(&probe, stand, height, &mut places) {
-        drop(memory);
-        return self.update(space, node, payload, existing);
-      }
-    }
+    let found = match found {
+      Some(place) => place,
+      None => match begin.find(self, &probe, stand, height, &mut places) {
+        Ok(place) => place,
+        Err(node) => {
+          drop(memory);
+          return self.update(space, node, payload, existing);
+        }
+      },
+    };
 
     let value_start = key_start + key_len;
     let word = payload.write(base, value_start).map_err(PutError::Value)?;
@@ -316,6 +381,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     self.count();
 
     let height = self.link_upper(node, height, &probe, stand, &places);
+    begin.keep(found, node, height, &places);
     // `Relaxed`: whoever reads it only decides where to begin.
     self.header().height.raise(height as u32, Relaxed);
     Ok(Put::New(Entry {
@@ -325,28 +391,56 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     }))
   }
 
-  /// Finds the place of `probe` on every level that a node of this height has. Fails with the entry
-  /// that has its key and version.
+  /// The most bytes that a new entry takes: its links, its key, and what its value word covers.
   #[inline(always)]
-  fn places<P: Probe>(
+  pub(crate) fn entry_size(height: usize, key: usize, payload: usize) -> Result<u32, Error> {
+    node_size(LINK * (height - 1) + key_at(VERSIONS), key, payload)
+  }
+
+  /// Finds the place of `probe` on every level that a node of this height has, and on every other
+  /// one of the list. Returns on how many that is. Fails with the entry that has its key and
+  /// version.
+  #[inline(always)]
+  pub(super) fn places<P: Probe>(
     &self,
     probe: &P,
     stand: Stand,
     height: usize,
-    places: &mut [MaybeUninit<Place>; MAX_HEIGHT],
-  ) -> Result<(), Node> {
-    let mut searched = 0;
-    self.search(probe, stand, |level, place| {
-      places[level].write(*place);
-      searched = searched.max(level + 1);
-    })?;
-    if height > searched {
+    places: &mut Places,
+  ) -> Result<usize, Node> {
+    let levels = self.levels();
+    // SAFETY: The list has these levels.
+    unsafe { self.places_below(levels, probe, stand, places) }?;
+    if height > levels {
       // As far as the search knows, there is nothing up there.
       let start = self.start(probe);
-      for place in &mut places[searched..height] {
+      for place in &mut places[levels..height] {
         place.write(start);
       }
     }
+    Ok(levels.max(height))
+  }
+
+  /// Finds the place of `probe` on the lowest `levels` levels. Fails as [`places`](Self::places) does.
+  ///
+  /// This stays a call of its own. The search is a loop that needs nearly all registers, and here
+  /// nothing else wants one, whatever an insert has to remember meanwhile.
+  ///
+  /// # Safety
+  /// `levels` is no more than [`MAX_HEIGHT`].
+  #[inline(never)]
+  unsafe fn places_below<P: Probe>(
+    &self,
+    levels: usize,
+    probe: &P,
+    stand: Stand,
+    places: &mut Places,
+  ) -> Result<(), Node> {
+    debug_assert!(levels <= MAX_HEIGHT);
+    self.descend(self.start(probe), levels, probe, stand, |level, place| {
+      // `level` is below `levels`, and there is a place for each that a list can have.
+      places.get_unchecked_mut(level).write(*place);
+    })?;
     Ok(())
   }
 
@@ -407,9 +501,9 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     height: usize,
     probe: &P,
     stand: Stand,
-    places: &[MaybeUninit<Place>; MAX_HEIGHT],
+    places: &Places,
   ) -> usize {
-    for (level, place) in places.iter().enumerate().take(height).skip(1) {
+    for (level, place) in (1..height).zip(&places[1..]) {
       #[cfg(all(test, feature = "std"))]
       super::tests::meanwhile(super::tests::Moment::Below(level));
 
@@ -455,7 +549,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     let now = (existing == Existing::Keep).then(T::now);
     let removing = payload.value.is_none();
     if entry.keep(removing, now) {
-      return Ok(Put::Kept(entry));
+      return Ok(Put::Kept(entry, now));
     }
     if removing && T::SIZE == 0 {
       return Ok(self.remove(entry, None));
@@ -463,7 +557,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     let size = node_size(0, 0, payload.size()).map_err(PutError::List)?;
     let mut bytes = space
       .reserve(size, 1)
-      .map_err(|error| PutError::List(error.into()))?;
+      .map_err(|error| PutError::List(Error::from_arena(error, 1)))?;
     let word = payload
       .write(self.base.as_ptr(), bytes.offset() as usize)
       .map_err(PutError::Value)?;
@@ -488,7 +582,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     let entry = self.entry(node);
     let now = (existing == Existing::Keep).then(T::now);
     if entry.keep(word.is_removed(), now) {
-      return Put::Kept(entry);
+      return Put::Kept(entry, now);
     }
     if word.is_removed() && T::SIZE == 0 {
       return self.remove(entry, None);
@@ -537,7 +631,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
           Err(current) => {
             entry.value = Value(current);
             if entry.is_there(now) {
-              return Put::Kept(entry);
+              return Put::Kept(entry, Some(now));
             }
           }
         }
@@ -574,10 +668,10 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
         self.discard(entry.value);
         Put::Replaced(entry)
       }
-      Err(now) => Put::Kept(Entry {
-        value: Value(now),
-        ..entry
-      }),
+      Err(other) => {
+        let value = Value(other);
+        Put::Kept(Entry { value, ..entry }, None)
+      }
     }
   }
 

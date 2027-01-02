@@ -5,19 +5,24 @@
 use core::{cmp, convert::Infallible, marker::PhantomData};
 
 use keyway::{Comparator, Direction, Equivalentor, Invalid, Out, Stored};
-use rarena_allocator::segment::Error as ArenaError;
 
 use crate::{
   error::Error,
   list::{self, Code, Key, Policy, Probe, PutError},
 };
 
-/// Decodes bytes that were validated when they entered the map.
+/// Decodes bytes that `T` has encoded.
+///
+/// What comes into a map was decoded once already. But a [`By`] or [`With`] also gets the key that
+/// somebody looks for, and nobody has decoded that one before.
+///
+/// # Panics
+/// If `T` refuses its own bytes. Its contract does not allow that, and there is no answer for it here.
 #[inline]
 pub(crate) fn decode<T: Stored + ?Sized>(bytes: &[u8]) -> T::View<'_> {
   match T::decode(bytes) {
     Ok(view) => view,
-    Err(_) => unreachable!("bytes stored in the map were validated with Stored::decode"),
+    Err(_) => panic!("`Stored::decode` refused what `Stored::encode` gave"),
   }
 }
 
@@ -208,7 +213,8 @@ impl<K: ?Sized, C: KeyOrder<K>> Policy for Adapter<K, C> {
   }
 }
 
-const INLINE_BYTES: usize = 64;
+/// A key that is not longer than this is kept on the stack.
+pub(crate) const INLINE_BYTES: usize = 64;
 
 /// Encoded key bytes owned by a range iterator so the range does not borrow temporary bounds.
 #[derive(Clone)]
@@ -358,19 +364,25 @@ where
   }
 }
 
-/// Converts arena space exhaustion into [`Error::Full`].
+/// The bytes of a view, or how to write them. They are checked with `S::decode`, here or when they
+/// are written.
+///
+/// Nothing here asks for memory, unlike [`keyway::with_bytes`] with a long key.
 #[inline]
-pub(crate) fn map_error(err: Error) -> Error {
-  match err {
-    Error::Arena(ArenaError::InsufficientSpace {
-      requested,
-      available,
-    }) => Error::Full {
-      needs: requested as usize,
-      left: available as usize,
-    },
-    other => other,
-  }
+pub(crate) fn source<'s, 'v, S: Stored + ?Sized>(
+  view: &'s S::View<'v>,
+) -> Result<list::Known<'s, impl FnOnce(Out<'_>) -> Result<(), Invalid> + use<'s, 'v, S>>, Invalid>
+{
+  Ok(match S::as_bytes(view) {
+    Some(bytes) => {
+      S::decode(bytes)?;
+      list::Known::Bytes(bytes)
+    }
+    None => {
+      let write = move |out: Out<'_>| S::encode(view, out);
+      list::Known::Write(checked_write::<S, _>(S::size(view), write))
+    }
+  })
 }
 
 /// Converts a `List::put` error with infallible key source and a fallible value source.
@@ -379,7 +391,16 @@ pub(crate) fn map_put_value_error<VE: Into<Error>>(err: PutError<Infallible, VE,
   match err {
     PutError::Key(never) => match never {},
     PutError::Value(e) => e.into(),
-    PutError::List(e) => map_error(e),
+    PutError::List(e) => e,
+  }
+}
+
+/// Converts a `List::put` error whose key and value are both written by their types.
+#[inline]
+pub(crate) fn map_put_source_error(err: PutError<Invalid, Invalid, Error>) -> Error {
+  match err {
+    PutError::Key(e) | PutError::Value(e) => Error::Invalid(e),
+    PutError::List(e) => e,
   }
 }
 
@@ -388,6 +409,6 @@ pub(crate) fn map_put_value_error<VE: Into<Error>>(err: PutError<Infallible, VE,
 pub(crate) fn map_put_bytes_error(err: PutError<Infallible, Infallible, Error>) -> Error {
   match err {
     PutError::Key(never) | PutError::Value(never) => match never {},
-    PutError::List(e) => map_error(e),
+    PutError::List(e) => e,
   }
 }

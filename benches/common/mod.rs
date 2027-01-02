@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use std::{
+  array,
   hint::black_box,
   sync::{
     atomic::{AtomicU64, Ordering},
@@ -238,6 +239,49 @@ pub fn run_skl_insert(keys: &[[u8; KEY_LEN]], values: &[[u8; VAL_LEN]]) -> u64 {
   black_box(checksum)
 }
 
+/// Inserts the same entries through a writer.
+#[inline(never)]
+pub fn run_skl_writer_insert(keys: &[[u8; KEY_LEN]], values: &[[u8; VAL_LEN]]) -> u64 {
+  let map: SkipMap = Builder::new(arena_capacity_for(keys.len()))
+    .with_seed(SEED_DEFAULT)
+    .alloc()
+    .expect("allocate SkipMap");
+  let mut writer = map.writer();
+  for (k, v) in keys.iter().zip(values.iter()) {
+    writer
+      .insert(k.as_slice(), v.as_slice())
+      .expect("insert through a writer");
+  }
+  drop(writer);
+  checksum_ends(&map, keys)
+}
+
+/// Inserts the same entries in batches of `size`.
+#[inline(never)]
+pub fn run_skl_batch_insert(keys: &[[u8; KEY_LEN]], values: &[[u8; VAL_LEN]], size: usize) -> u64 {
+  let map: SkipMap = Builder::new(arena_capacity_for(keys.len()))
+    .with_seed(SEED_DEFAULT)
+    .alloc()
+    .expect("allocate SkipMap");
+  for (keys, values) in keys.chunks(size).zip(values.chunks(size)) {
+    let batch = keys.iter().zip(values);
+    map
+      .reserve(batch.map(|(k, v)| (k.as_slice(), Some(v.as_slice()))))
+      .expect("reserve a batch")
+      .insert();
+  }
+  checksum_ends(&map, keys)
+}
+
+/// What `run_skl_insert` returns.
+fn checksum_ends(map: &SkipMap, keys: &[[u8; KEY_LEN]]) -> u64 {
+  let [first, last] = [0, keys.len() - 1].map(|i| {
+    let entry = map.get(keys[i].as_slice()).expect("the key must exist");
+    fold_bytes(entry.value())
+  });
+  black_box((map.len() as u64) ^ first.rotate_left(11) ^ last.rotate_left(23))
+}
+
 pub fn run_skl_mvcc_insert(keys: &[[u8; KEY_LEN]], versions_per_key: u64) -> u64 {
   let total_entries = keys.len() * (versions_per_key as usize);
   let map: VersionedSkipMap = Builder::new(arena_capacity_for(total_entries))
@@ -269,6 +313,20 @@ pub fn run_skl_get_hit(map: &SkipMap, data: &WorkloadData) -> u64 {
       .get(data.rand_keys[idx].as_slice())
       .expect("hit query must find key");
     acc = acc.wrapping_add(fold_bytes(ent.value()));
+  }
+  black_box(acc)
+}
+
+/// Looks up the keys of `run_skl_get_hit`, eight at a time.
+#[inline(never)]
+pub fn run_skl_get_many(map: &SkipMap, data: &WorkloadData) -> u64 {
+  let mut acc = 0u64;
+  for queries in data.hit_queries.chunks_exact(8) {
+    let keys: [&[u8]; 8] = array::from_fn(|i| data.rand_keys[queries[i]].as_slice());
+    for ent in map.get_many(keys) {
+      let ent = ent.expect("hit query must find key");
+      acc = acc.wrapping_add(fold_bytes(ent.value()));
+    }
   }
   black_box(acc)
 }

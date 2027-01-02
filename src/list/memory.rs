@@ -188,6 +188,13 @@ pub(crate) trait Space<A: AnySegment> {
   /// Reserves `size` bytes at an address that is a multiple of `align`. They go back when the
   /// reservation is dropped, unless it was committed.
   fn reserve(&mut self, size: u32, align: u32) -> Result<VacantBuffer<'_, A>, ArenaError>;
+
+  /// Returns where in its chunk a writer is, and 0 if there is no chunk. Then the next bytes come
+  /// from where the arena ends.
+  #[inline(always)]
+  fn cursor(&self) -> u32 {
+    0
+  }
 }
 
 impl<A: AnySegment> Space<A> for &A {
@@ -202,12 +209,22 @@ impl<A: AnySegment> Space<A> for SubBump<'_, A> {
   fn reserve(&mut self, size: u32, align: u32) -> Result<VacantBuffer<'_, A>, ArenaError> {
     self.alloc_uninit_aligned(size, align)
   }
+
+  #[inline(always)]
+  fn cursor(&self) -> u32 {
+    self.stats().cursor()
+  }
 }
 
 impl<A: AnySegment> Space<A> for SubBumpOwned<A> {
   #[inline(always)]
   fn reserve(&mut self, size: u32, align: u32) -> Result<VacantBuffer<'_, A>, ArenaError> {
     self.alloc_uninit_aligned(size, align)
+  }
+
+  #[inline(always)]
+  fn cursor(&self) -> u32 {
+    self.stats().cursor()
   }
 }
 

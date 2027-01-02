@@ -67,6 +67,7 @@ fn main() -> Result<(), skl::Error> {
 - **Byte-ordered and custom comparators:** `Ascend` and `Descend` compare encoded bytes and reject unordered key encodings (`Stored::ORDERED == false`) at compile time. Use `By(Natural)` or `By(comparator)` for custom decoded orderings, `With(order, equivalence)` for coarser reader equivalence, and `get_by` / `range_by` / `lower_bound_by` / `upper_bound_by` for queries of another type.
 - **MVCC snapshots and views:** `versioned::SkipMap` tracks `u64` versions per entry and provides lightweight `at(version)`, `all()`, and `valid_at(now)` views with double-ended `iter()` and `range(...)` iterators.
 - **Value trailers and expiration:** Attach a fixed-size `Trailer` (such as `Expires` under `std`) in front of each value and removal, evaluated once per lookup or walk rather than at every search step.
+- **Writers, batches, and several lookups at a time:** `writer()` gives a thread memory of its own and remembers the place of its last entry, so threads hardly wait for each other and keys that come in order are hardly searched for. `reserve(batch)` takes the memory for many entries in one piece: a log can be written between it and `insert()`, which cannot fail any more. `get_many` looks several keys up together, which is faster in a large map.
 - **Explicit fixed-capacity arenas:** Capacities are specified in bytes via `SkipMap::new(capacity)` / `with_comparator(capacity, cmp)`, or configured with alignment, reserved bytes, free-list policy (`Freelist`), metadata locking, and magic version through `Options` and `Builder`. Maps never grow (returning `Error::Full { needs, left }` unchanged) and leave untouched pages unzeroed by default (`with_zeroed(false)`).
 - **`no_std` support:** Works without the standard library when the `alloc` feature is enabled. The target needs 64-bit atomics (`target_has_atomic = "64"`), for the single-threaded maps too.
 
@@ -78,6 +79,7 @@ See the [examples](https://github.com/al8n/skl/tree/main/examples) directory:
 - `generic`: concurrent typed `SkipMap<str, str>` writes, `insert_with`, and lookups.
 - `multiple-version`: concurrent MVCC `versioned::SkipMap` with `at(version)` snapshots, tombstones, and `all()`.
 - `options`: `Options`, `Builder`, custom `By` comparators, `With` reader equivalence, and `Expires` value trailers.
+- `writer`: a writer for each thread, a batch that is written to a log before it is inserted, and `get_many`.
 
 ## Related projects
 
@@ -99,6 +101,7 @@ See the [examples](https://github.com/al8n/skl/tree/main/examples) directory:
   cargo run --example generic --all-features
   cargo run --example multiple-version --all-features
   cargo run --example options --all-features
+  cargo run --example writer --all-features
   ```
 
 - Miri (Stacked Borrows):

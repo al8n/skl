@@ -107,7 +107,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
   /// # Safety
   /// `node` is an entry of this list.
   #[inline(always)]
-  unsafe fn side(&self, node: Node, stand: Stand) -> cmp::Ordering {
+  pub(super) unsafe fn side(&self, node: Node, stand: Stand) -> cmp::Ordering {
     match stand {
       Stand::Before => cmp::Ordering::Greater,
       Stand::Behind => cmp::Ordering::Less,
@@ -115,6 +115,15 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
       Stand::At(version) if VERSIONS => version.cmp(&self.version(node)),
       Stand::At(_) => cmp::Ordering::Equal,
     }
+  }
+
+  /// On how many levels a search goes through the list.
+  ///
+  /// `Relaxed`, because the head has a link on every level, and each of them is acquired by itself.
+  /// An outdated height makes a search longer, not wrong.
+  #[inline(always)]
+  pub(super) fn levels(&self) -> usize {
+    self.header().height.load(Relaxed) as usize
   }
 
   /// Goes down to the place of `probe` on the lowest level. `note` gets the place on every level that
@@ -125,16 +134,31 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     &self,
     probe: &P,
     stand: Stand,
+    note: impl FnMut(usize, &Place),
+  ) -> Result<Place, Node> {
+    let start = self.start(probe);
+    // SAFETY: The list has these levels.
+    unsafe { self.descend(start, self.levels(), probe, stand, note) }
+  }
+
+  /// Does the same on the lowest `levels` levels, for somebody who has to know how many they are.
+  ///
+  /// # Safety
+  /// - `place` is the [`start`](Self::start) of this probe.
+  /// - `levels` is no more than [`MAX_HEIGHT`](super::MAX_HEIGHT).
+  #[inline(always)]
+  pub(super) unsafe fn descend<P: Probe>(
+    &self,
+    mut place: Place,
+    levels: usize,
+    probe: &P,
+    stand: Stand,
     mut note: impl FnMut(usize, &Place),
   ) -> Result<Place, Node> {
-    let mut place = self.start(probe);
-    // `Relaxed`, because the head has a link on every level, and each of them is acquired by itself.
-    // An outdated height makes a search longer, not wrong.
-    let height = self.header().height.load(Relaxed) as usize;
-    for level in (0..height).rev() {
-      // SAFETY: The head has every level. Another node was reached by a link on this level or on a
-      // higher one, so it has this one.
-      if let Some(node) = unsafe { self.walk(level, probe, stand, &mut place) } {
+    for level in (0..levels).rev() {
+      // The head has every level. Another node was reached by a link on this level or on a higher
+      // one, so it has this one.
+      if let Some(node) = self.walk(level, probe, stand, &mut place) {
         return Err(node);
       }
       note(level, &place);
@@ -152,26 +176,49 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
   ) -> Option<Entry<'_, O, M, VERSIONS, T>> {
     let node = match self.search(probe, Stand::At(version), |_, _| {}) {
       Ok(place) if place.hit => place.next.to(),
-      Ok(place) if O::COARSER => {
-        let mut node = place.next.to();
-        loop {
-          // SAFETY: The search and each lowest link lead to an entry or the tail.
-          if node == self.tail() || !probe.same(unsafe { self.key(node) }) {
-            return None;
-          }
-          // SAFETY: The tail was excluded above.
-          if !VERSIONS || unsafe { self.version(node) } <= version {
-            break node;
-          }
-          // SAFETY: Every entry has the lowest link.
-          node = unsafe { self.next(node, 0) }.to();
-        }
-      }
+      // SAFETY: The search leads to an entry or the tail.
+      Ok(place) if O::COARSER => unsafe { self.first_same(place.next.to(), probe, version) }?,
       Ok(_) => return None,
       Err(node) => node,
     };
     // SAFETY: The key of this node was compared, so it is an entry.
     Some(unsafe { self.entry(node) })
+  }
+
+  /// The entry with exactly this key and version, even if removed or invalid. [`get`](Self::get)
+  /// also finds an older version, and another key that is the same for a reader.
+  #[inline]
+  pub(crate) fn get_exact<P: Probe>(
+    &self,
+    probe: &P,
+    version: u64,
+  ) -> Option<Entry<'_, O, M, VERSIONS, T>> {
+    let node = self.search(probe, Stand::At(version), |_, _| {}).err()?;
+    // SAFETY: The key of this node was compared, so it is an entry.
+    Some(unsafe { self.entry(node) })
+  }
+
+  /// The first entry from `node` on that is the same as the probe for a reader and that the version
+  /// sees.
+  ///
+  /// # Safety
+  /// `node` is an entry of this list or its tail.
+  #[inline(always)]
+  pub(super) unsafe fn first_same<P: Probe>(
+    &self,
+    mut node: Node,
+    probe: &P,
+    version: u64,
+  ) -> Option<Node> {
+    // Each lowest link leads to an entry or the tail.
+    while node != self.tail() && probe.same(self.key(node)) {
+      if !VERSIONS || self.version(node) <= version {
+        return Some(node);
+      }
+      // Every entry has the lowest link.
+      node = self.next(node, 0).to();
+    }
+    None
   }
 
   /// A removal or an invalid trailer hides the rest of the group. Only a hit needs the clock.

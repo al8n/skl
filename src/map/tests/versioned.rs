@@ -9,6 +9,8 @@ use keyway::{Invalid, Out};
 use crate::versioned;
 use crate::{error::Error, By};
 
+#[cfg(feature = "std")]
+use super::Ticking;
 use super::{
   key, make_value, new_value, ByPersonId, Person, PersonStore, RejectingKey, RejectingVal, Ttl,
   ARENA_SIZE,
@@ -54,9 +56,7 @@ macro_rules! versioned_suite {
               inserted += 1;
             }
             Err(Error::Full { needs, left }) => {
-              // Node reservations align up to `LINK` (8 bytes), so `requested` can be up to 7
-              // bytes below `available` when alignment padding pushes the allocation past capacity.
-              assert!(needs > 0 && needs + 7 > left);
+              assert!(needs > left);
               saw_full = true;
               break;
             }
@@ -286,6 +286,27 @@ macro_rules! versioned_suite {
           [(2, Some(20), false, Ttl(50)), (1, Some(10), true, Ttl(100))]
         );
         l.check().unwrap();
+      }
+
+      /// As in the map without versions.
+      #[cfg(feature = "std")]
+      #[test]
+      fn one_look_at_the_clock_decides() {
+        let map = Map::<str, u64, keyway::Ascend, Ticking>::new(4096).unwrap();
+        let mut writer = map.writer();
+        for (key, by_writer) in [("a", false), ("b", true)] {
+          let until = Ticking::next() + 1;
+          map.insert_with_trailer(1, key, 1, Ticking(until)).unwrap();
+          assert_eq!(Ticking::next() + 1, until);
+          let kept = if by_writer {
+            writer.get_or_insert_with_trailer(1, key, 2, Ticking(until))
+          } else {
+            map.get_or_insert_with_trailer(1, key, 2, Ticking(until))
+          };
+          let kept = kept.unwrap().unwrap();
+          assert_eq!((kept.value(), kept.is_valid()), (1, true));
+          assert_eq!(Ticking::next(), until);
+        }
       }
 
       #[test]

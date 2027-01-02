@@ -8,6 +8,8 @@
 //! The links stand in front, the lowest one last. So the key is at the same distance in every node,
 //! and a search that comes to a node on level `l` reads the links from `l` down to 0 side by side.
 
+use core::cmp;
+
 pub(crate) use keyway::Direction;
 
 /// The height of the tallest node. A height has five bits in a node.
@@ -154,4 +156,30 @@ impl Code {
   pub(crate) const fn from_summary(summary: u32) -> Self {
     Self(!summary)
   }
+}
+
+/// Compares two keys word by word without calling `memcmp` inside search loops.
+#[inline]
+pub(super) fn compare_bytes(a: &[u8], b: &[u8]) -> cmp::Ordering {
+  let (ax, ar) = a.as_chunks::<8>();
+  let (bx, br) = b.as_chunks::<8>();
+  for (x, y) in ax.iter().zip(bx) {
+    let x = u64::from_be_bytes(*x);
+    let y = u64::from_be_bytes(*y);
+    if x != y {
+      return x.cmp(&y);
+    }
+  }
+  let (ar, br) = if ax.len() == bx.len() {
+    (ar, br)
+  } else {
+    let common = ax.len().min(bx.len()) * 8;
+    (&a[common..], &b[common..])
+  };
+  for (&x, &y) in ar.iter().zip(br) {
+    if x != y {
+      return x.cmp(&y);
+    }
+  }
+  a.len().cmp(&b.len())
 }

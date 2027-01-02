@@ -5,7 +5,7 @@ use core::cmp;
 pub(crate) use keyway::{Ascend, Descend, Order};
 use keyway::{Comparator, Equivalentor};
 
-use super::node::{Code, Direction};
+use super::node::{compare_bytes, Code, Direction};
 
 /// What a link can decide for this comparator.
 ///
@@ -97,7 +97,11 @@ impl<O: Policy> Probe for Key<'_, O> {
 
   #[inline(always)]
   fn compare(&self, key: &[u8]) -> cmp::Ordering {
-    self.order.compare(key, self.bytes)
+    match O::DIRECTION {
+      Some(Direction::Up) => compare_bytes(key, self.bytes),
+      Some(Direction::Down) => compare_bytes(key, self.bytes).reverse(),
+      None => self.order.compare(key, self.bytes),
+    }
   }
 
   #[inline(always)]

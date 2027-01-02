@@ -575,7 +575,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
   ///
   /// # Safety
   /// Both are entries of this list, the first before the second.
-  #[inline(always)]
+  #[inline(never)]
   unsafe fn same_key(&self, first: Node, second: Node) -> bool {
     if O::COARSER {
       self.order.equivalent(self.key(first), self.key(second))

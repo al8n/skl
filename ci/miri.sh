@@ -1,9 +1,10 @@
 #!/bin/bash
 # usage: ci/miri.sh <sb|tb> <target> <part> <parts>
 #
-# Runs one of `parts` shares of the unit tests under Miri, with one interpreter per core. All shares
-# together run every test once under the aliasing model: Stacked Borrows (sb) or Tree Borrows (tb).
-# The first share also runs the list's tests with threads many times, each time in another order.
+# Runs one of `parts` shares of all unit tests under Miri across all available
+# CPU cores. All shares together run every test once under the aliasing model:
+# Stacked Borrows (sb) or Tree Borrows (tb).
+# The first share also runs the list's tests with threads under many seeds.
 set -euo pipefail
 
 model="${1:?no aliasing model: sb or tb}"
@@ -20,58 +21,36 @@ case "$model" in
     exit 2
     ;;
 esac
-export MIRIFLAGS
 
-rustup toolchain install nightly --component miri,rust-src
-rustup override set nightly
-cargo miri setup --target "$target"
-
-args=(miri test --target "$target" --lib --features memmap)
-cargo "${args[@]}" --no-run
-list="$(cargo "${args[@]}" -- --list --format terse)"
-tests=()
-while IFS= read -r name; do
-  tests+=("$name")
-done < <(sed -n 's/: test$//p' <<<"$list" | sort)
-echo "${#tests[@]} tests in $parts parts"
-if [ "${#tests[@]}" -eq 0 ]; then
-  echo "error: no tests found" >&2
-  exit 1
+if [ "$(uname)" = "Linux" ]; then
+  case "$target" in
+    aarch64-unknown-linux-gnu) pkg="gcc-aarch64-linux-gnu" ;;
+    i686-unknown-linux-gnu) pkg="gcc-multilib" ;;
+    powerpc64-unknown-linux-gnu) pkg="gcc-powerpc64-linux-gnu" ;;
+    s390x-unknown-linux-gnu) pkg="gcc-s390x-linux-gnu" ;;
+    riscv64gc-unknown-linux-gnu) pkg="gcc-riscv64-linux-gnu" ;;
+    *) pkg="" ;;
+  esac
+  if [ -n "$pkg" ]; then
+    sudo apt-get update && sudo apt-get install -y "$pkg"
+  fi
 fi
 
-workers="$(nproc)"
-logs="$(mktemp -d)"
-pids=()
-counts=()
-for ((w = 0; w < workers; w++)); do
-  # The variants of a test are neighbours in the list and take equally long, so deal them out.
-  share=()
-  for ((i = (part - 1) * workers + w; i < ${#tests[@]}; i += parts * workers)); do
-    share+=("${tests[i]}")
-  done
-  counts+=("${#share[@]}")
-  if [ "${#share[@]}" -eq 0 ]; then
-    pids+=("")
-    continue
-  fi
-  (cargo "${args[@]}" -- --exact "${share[@]}" 2>&1 | tee "$logs/$w" | sed -u "s/^/[$w] /") &
-  pids+=("$!")
-done
+if ! rustup component list --installed --toolchain nightly 2>/dev/null | grep -q '^miri' \
+  || ! rustup component list --installed --toolchain nightly 2>/dev/null | grep -q '^rust-src'; then
+  rustup toolchain install nightly --no-self-update --component miri --component rust-src
+fi
+rustup override set nightly
 
-status=0
-for ((w = 0; w < workers; w++)); do
-  [ -n "${pids[w]}" ] || continue
-  if ! wait "${pids[w]}"; then
-    echo "error: worker $w failed" >&2
-    status=1
-  elif ! grep -Eq "^running ${counts[w]} tests?$" "$logs/$w"; then
-    echo "error: worker $w did not run its ${counts[w]} tests" >&2
-    status=1
-  fi
-done
+unset RUSTFLAGS
+cargo miri setup --target "$target"
+
+export MIRIFLAGS
+
+python3 -B ci/miri_run.py --selftest
+python3 -B ci/miri_run.py --package skl --target "$target" --features memmap --part "$part" --parts "$parts"
 
 if [ "$part" -eq 1 ]; then
   export MIRIFLAGS="$MIRIFLAGS -Zmiri-many-seeds=0..32"
-  cargo "${args[@]}" -- list::tests::threads || status=1
+  cargo miri test --target "$target" --lib --features memmap -- list::tests::threads
 fi
-exit "$status"

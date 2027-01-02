@@ -159,6 +159,11 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
     self.list.arena().remaining()
   }
 
+  #[inline]
+  pub(crate) fn discarded(&self) -> usize {
+    self.list.arena().discarded() as usize
+  }
+
   #[cfg(test)]
   pub(crate) fn next_height(&self) -> usize {
     self.list.height()
@@ -656,6 +661,18 @@ macro_rules! define_unversioned_map {
       #[must_use]
       pub fn remaining(&self) -> usize {
         self.0.remaining()
+      }
+
+      /// Returns the number of discarded bytes in the arena that will not be reused.
+      ///
+      /// This counts values replaced by newer writes, allocations lost to a concurrent insert, and
+      /// the unused tail of a [`Writer`] chunk that could not be returned to the arena. When the
+      /// arena is configured with a [`Freelist`](crate::Freelist), freed regions that are reclaimed
+      /// for reuse do not add to this count.
+      #[inline]
+      #[must_use]
+      pub fn discarded(&self) -> usize {
+        self.0.discarded()
       }
 
       /// Returns a view that shows every entry, including removed and expired entries.

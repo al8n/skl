@@ -149,6 +149,18 @@ macro_rules! define_versioned_map {
         self.0.remaining()
       }
 
+      /// Returns the number of discarded bytes in the arena that will not be reused.
+      ///
+      /// This counts values replaced by newer writes, allocations lost to a concurrent insert, and
+      /// the unused tail of a [`Writer`] chunk that could not be returned to the arena. When the
+      /// arena is configured with a [`Freelist`](crate::Freelist), freed regions that are reclaimed
+      /// for reuse do not add to this count.
+      #[inline]
+      #[must_use]
+      pub fn discarded(&self) -> usize {
+        self.0.discarded()
+      }
+
       /// Returns the smallest version seen by this map, or `None` if no entry has ever been
       /// inserted.
       ///

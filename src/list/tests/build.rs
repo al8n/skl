@@ -65,7 +65,7 @@ pub(super) fn build<O: Order, M: Memory, const VERSIONS: bool>(
     .map(|row| row.key.len() + row.value.as_ref().map_or(0, Vec::len) + 64)
     .sum();
   let list: List<O, M, VERSIONS> = list(2 * bytes as u32 + 4096, order);
-  let mut last: [Option<(Node, &[u8])>; MAX_HEIGHT] = [None; MAX_HEIGHT];
+  let mut last: [Option<Node>; MAX_HEIGHT] = [None; MAX_HEIGHT];
   let mut nodes = Vec::new();
 
   for (i, row) in rows.iter().enumerate() {

@@ -8,8 +8,7 @@
 //! The links stand in front, the lowest one last. So the key is at the same distance in every node,
 //! and a search that comes to a node on level `l` reads the links from `l` down to 0 side by side.
 
-use keyway::Direction as KeyDirection;
-pub(crate) use KeyDirection as Direction;
+pub(crate) use keyway::Direction;
 
 /// The height of the tallest node. A height has five bits in a node.
 pub(crate) const MAX_HEIGHT: usize = 31;

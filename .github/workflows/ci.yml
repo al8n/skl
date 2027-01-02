@@ -44,16 +44,17 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    - name: Install Rust
-      run: rustup update stable && rustup default stable
-    - name: Check formatting
-      run: cargo fmt --all -- --check
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup update stable && rustup default stable
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
-  # Apply clippy lints
-  clippy:
-    name: clippy
+  # Lint, feature-powerset build, test, and examples on each host OS.
+  host:
+    name: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os:
           - ubuntu-latest
@@ -61,299 +62,106 @@ jobs:
           - windows-latest
     runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v4
-    - name: Install Rust
-      # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
-      run: rustup update stable --no-self-update && rustup default stable
-    - name: Install cargo-hack
-      run: cargo install cargo-hack
-    - name: Apply clippy lints
-      run: cargo hack clippy --each-feature --exclude-no-default-features --exclude-features tracing
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+      - name: Apply clippy lints
+        run: cargo hack clippy --each-feature --exclude-no-default-features --exclude-features tracing
+      - name: Build feature powerset
+        run: cargo hack build --feature-powerset --exclude-no-default-features --exclude-features tracing
+      - name: Verify no_std + alloc + tracing pulls zero std
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          cargo build --no-default-features --features alloc,tracing
+          tree_out="$(cargo tree -e features --edges normal,no-proc-macro --no-default-features --features alloc,tracing)"
+          printf '%s\n' "$tree_out"
+          if printf '%s\n' "$tree_out" | grep -Eq '(tracing|tracing-core|rarena-allocator) feature "std"|\b(rustix|windows-sys|memmap2|fs4)\b'; then
+            echo "error: no_std + alloc + tracing build pulled std or OS-only crates" >&2
+            exit 1
+          fi
+      - name: Run test
+        run: cargo test --all-features
+      - name: Run examples
+        run: |
+          set -euo pipefail
+          cargo build --examples --all-features
+          for example in heap generic multiple-version options writer file; do
+            cargo run --example "$example" --all-features
+          done
 
-  # Run tests on some extra platforms
+  # Build for extra cross-compilation targets in two packed groups.
   cross:
-    name: cross
+    name: cross-${{ matrix.group }}
     strategy:
+      fail-fast: false
       matrix:
-        target:
-          - aarch64-unknown-linux-gnu
-          - aarch64-linux-android
-          - aarch64-unknown-linux-musl
-          - i686-linux-android
-          - x86_64-linux-android
-          - i686-pc-windows-gnu
-          - x86_64-pc-windows-gnu
-          - i686-unknown-linux-gnu
-          - powerpc64-unknown-linux-gnu
-          # - mips64-unknown-linux-gnuabi64
-          - riscv64gc-unknown-linux-gnu
-          # - wasm32-unknown-unknown
-          - wasm32-unknown-emscripten
-          - wasm32-wasip1
-          - wasm32-wasip1-threads
-          - wasm32-wasip2
+        include:
+          - group: native
+            targets: >-
+              aarch64-unknown-linux-gnu
+              aarch64-linux-android
+              aarch64-unknown-linux-musl
+              i686-linux-android
+              x86_64-linux-android
+              i686-unknown-linux-gnu
+              powerpc64-unknown-linux-gnu
+              riscv64gc-unknown-linux-gnu
+          - group: windows-wasm
+            targets: >-
+              i686-pc-windows-gnu
+              x86_64-pc-windows-gnu
+              wasm32-unknown-emscripten
+              wasm32-wasip1
+              wasm32-wasip1-threads
+              wasm32-wasip2
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Cache cargo build and registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cross-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cross-
       - name: Install Rust
-        run: rustup update stable && rustup default stable
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-${{ matrix.group }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install MinGW dlltool for Windows GNU cross targets
-        if: matrix.target == 'i686-pc-windows-gnu' || matrix.target == 'x86_64-pc-windows-gnu'
+        if: matrix.group == 'windows-wasm'
         run: sudo apt-get update && sudo apt-get install -y binutils-mingw-w64
-      - name: cargo build --target ${{ matrix.target }}
-        run: |
-          rustup target add ${{ matrix.target }}
-          cargo build --target ${{ matrix.target }} --no-default-features --features std
-
-  build:
-    name: build
-    strategy:
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-    runs-on: ${{ matrix.os }}
-    steps:
-    - uses: actions/checkout@v4
-    - name: Cache cargo build and registry
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: ${{ runner.os }}-test-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-test-
-    - name: Install Rust
-      # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
-      run: rustup update stable --no-self-update && rustup default stable
-    - name: Install cargo-hack
-      run: cargo install cargo-hack
-    - name: Cache ~/.cargo
-      uses: actions/cache@v4
-      with:
-        path: ~/.cargo
-        key: ${{ runner.os }}-coverage-dotcargo
-    - name: Run test
-      run: cargo hack build --feature-powerset --exclude-no-default-features --exclude-features tracing
-    - name: Verify no_std + alloc + tracing pulls zero std
-      if: matrix.os == 'ubuntu-latest'
-      run: |
-        set -euo pipefail
-        cargo build --no-default-features --features alloc,tracing
-        tree_out="$(cargo tree -e features --edges normal,no-proc-macro --no-default-features --features alloc,tracing)"
-        printf '%s\n' "$tree_out"
-        if printf '%s\n' "$tree_out" | grep -Eq '(tracing|tracing-core|rarena-allocator) feature "std"|\b(rustix|windows-sys|memmap2|fs4)\b'; then
-          echo "error: no_std + alloc + tracing build pulled std or OS-only crates" >&2
-          exit 1
-        fi
-
-  test:
-    name: test
-    strategy:
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-    runs-on: ${{ matrix.os }}
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: ${{ matrix.os == 'ubuntu-latest' && 2 || 1 }}
-    - name: Cache cargo build and registry
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: ${{ runner.os }}-test-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-test-
-    - name: Install Rust
-      # --no-self-update is necessary because the windows environment cannot self-update rustup.exe.
-      run: rustup update stable --no-self-update && rustup default stable
-    - name: Cache ~/.cargo
-      uses: actions/cache@v4
-      with:
-        path: ~/.cargo
-        key: ${{ runner.os }}-coverage-dotcargo
-    - name: Run test
-      run: cargo test --all-features
-    - name: Run examples
-      run: |
-        set -euo pipefail
-        cargo build --examples --all-features
-        for example in heap generic multiple-version options writer file; do
-          cargo run --example "$example" --all-features
-        done
-    - name: Verify file-opening regressions against the base
-      if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest' && github.base_ref == 'chore/rarena-main' && github.head_ref == 'fix/validate-arena-open'
-      env:
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        CARGO_TERM_COLOR: never
-      run: |
-        set -euo pipefail
-        base_dir="$RUNNER_TEMP/file-open-base"
-        result="$RUNNER_TEMP/file-open-base.log"
-        mkdir "$base_dir"
-        git archive "$BASE_SHA" | tar -x -C "$base_dir"
-        mkdir -p "$base_dir/src/tests"
-        cp src/tests/file_open.rs "$base_dir/src/tests/"
-        printf '\n#[cfg(all(test, feature = "memmap", not(target_family = "wasm"), not(miri)))]\nmod file_open;\n' >> "$base_dir/src/tests.rs"
-        if [ -f Cargo.lock ]; then
-          cp Cargo.lock "$base_dir/Cargo.lock"
-        fi
-        if (
-          cd "$base_dir"
-          cargo test --all-features --lib tests::file_open:: -- --test-threads=1
-        ) >"$result" 2>&1; then
-          cat "$result"
-          echo "::error::file-opening regressions passed on the base"
-          exit 1
-        fi
-        cat "$result"
-        for test in rejects_previous_format creates_on_a_blank_file requires_write_access validates_before_recovery; do
-          if ! grep -Fqx "test tests::file_open::$test ... FAILED" "$result"; then
-            echo "::error::$test did not fail on the base"
-            exit 1
-          fi
-        done
-    - name: Verify list core tests fail without their fixes
-      if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest' && github.base_ref == 'fix/validate-arena-open' && (github.head_ref == 'feat/list-core' || github.head_ref == 'feat/one-list')
-      env:
-        CARGO_TERM_COLOR: never
-      run: |
-        set -euo pipefail
-        tree="$RUNNER_TEMP/list-neg-check"
-        mkdir "$tree"
-        git archive HEAD | tar -x -C "$tree"
-        if [ -f Cargo.lock ]; then
-          cp Cargo.lock "$tree/Cargo.lock"
-        fi
-        cp "$tree/src/list/write.rs" "$RUNNER_TEMP/write-original.rs"
-        cp "$tree/src/list/walk.rs" "$RUNNER_TEMP/walk-original.rs"
-        cp "$tree/src/list/tests/trailer.rs" "$RUNNER_TEMP/trailer-original.rs"
-
-        replace_once() {
-          python3 - "$1" "$2" "$3" <<'PY'
-        import pathlib
-        import sys
-
-        path = pathlib.Path(sys.argv[1])
-        source = path.read_text()
-        old, new = sys.argv[2:]
-        if source.count(old) != 1:
-            sys.exit(f"expected exactly one match in {path}: {old!r}")
-        path.write_text(source.replace(old, new, 1))
-        PY
-        }
-
-        expect_failure() {
-          local name="$1"
-          local result="$RUNNER_TEMP/list-neg-result.log"
-          if (
-            cd "$tree"
-            cargo test --all-features --lib "$name" -- --exact --test-threads=1
-          ) >"$result" 2>&1; then
-            cat "$result"
-            echo "::error::$name passed without its fix"
-            return 1
-          fi
-          cat "$result"
-          if ! grep -Fqx "test $name ... FAILED" "$result"; then
-            echo "::error::$name did not report a test failure"
-            return 1
-          fi
-        }
-
-        # Empty-value offset fix in write.rs
-        replace_once "$tree/src/list/write.rs" \
-          $'    let new = match bytes.len() {\n      0 => Value::new(0, 0),\n      len => Value::new(bytes.offset(), len),\n    };' \
-          '    let new = Value::new(bytes.offset(), bytes.len());'
-        expect_failure 'list::tests::write::inserts_in_the_middle_of_each_other_are_one_after_the_other'
-        expect_failure 'list::tests::write::an_empty_value_over_a_concurrent_insert_passes_check'
-        expect_failure 'list::tests::write::an_empty_value_with_a_reclaimed_reservation_passes_check'
-        cp "$RUNNER_TEMP/write-original.rs" "$tree/src/list/write.rs"
-
-        # Pre-link version bounds fix in write.rs
-        replace_once "$tree/src/list/write.rs" \
-          $'    // Before a link leads there: who finds the entry finds its version within the bounds.\n    if VERSIONS {\n      let header = self.header();\n      header.oldest.lower(version, Release);\n      header.counts.newest.raise(version, Release);\n    }' \
-          '    let _ = version;'
-        replace_once "$tree/src/list/write.rs" \
-          '    self.count();' \
-          $'    self.count();\n    if VERSIONS {\n      let header = self.header();\n      header.oldest.lower(version, Release);\n      header.counts.newest.raise(version, Release);\n    }'
-        expect_failure 'list::tests::write::version_bounds_are_updated_before_linking'
-        cp "$RUNNER_TEMP/write-original.rs" "$tree/src/list/write.rs"
-
-        # Walk::behind and Walk::before far-edge and time fix in walk.rs
-        replace_once "$tree/src/list/walk.rs" \
-          $'    let limit = end.map_or(Code::END, |end| {\n      end.probe.code(end.is_behind(entry.key(), 0).1)\n    });\n    Self {\n      front: Some(entry),\n      limit,\n      ..Self::at(entry.list, version, now)\n    }' \
-          $'    let _ = (now, end);\n    Self {\n      front: Some(entry),\n      ..Self::new(entry.list, version)\n    }'
-        replace_once "$tree/src/list/walk.rs" \
-          $'    let shared = start.map_or(0, |start| start.is_behind(entry.key(), 0).1);\n    Self {\n      back: Some(entry),\n      shared,\n      ..Self::at(entry.list, version, now)\n    }' \
-          $'    let _ = (now, start);\n    Self {\n      back: Some(entry),\n      ..Self::new(entry.list, version)\n    }'
-        expect_failure 'list::tests::walk::a_walk_from_an_entry_respects_its_far_edge_and_time'
-        cp "$RUNNER_TEMP/walk-original.rs" "$tree/src/list/walk.rs"
-
-        # Uncoded probe Stand::Before fix in walk.rs::first
-        replace_once "$tree/src/list/walk.rs" \
-          $'    let stand = if edge.behind {\n      Stand::Behind\n    } else if P::CODED {\n      Stand::At(version)\n    } else {\n      Stand::Before\n    };' \
-          $'    let stand = if edge.behind {\n      Stand::Behind\n    } else {\n      Stand::At(version)\n    };'
-        expect_failure 'map::tests::model::sync_versioned::versioned_prefix_by_queries_against_model'
-        expect_failure 'map::tests::model::unsync_versioned::versioned_prefix_by_queries_against_model'
-        cp "$RUNNER_TEMP/walk-original.rs" "$tree/src/list/walk.rs"
-
-        # Equivalence and expiry hooks in trailer.rs
-        replace_once "$tree/src/list/tests/trailer.rs" 'key.first() == query.first()' 'key == query'
-        expect_failure 'list::tests::trailer::equivalent_keys_follow_the_range'
-        cp "$RUNNER_TEMP/trailer-original.rs" "$tree/src/list/tests/trailer.rs"
-        replace_once "$tree/src/list/tests/trailer.rs" 'now < self.0' 'let _ = now; true'
-        expect_failure 'list::tests::trailer::expiry_hides_older_versions'
+      - name: Build cross targets (${{ matrix.group }})
+        run: bash ci/cross.sh ${{ matrix.targets }}
 
   sanitizer:
-    name: sanitizer
+    name: sanitizer (${{ matrix.pass }})
     strategy:
+      fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          # - macos-latest
-          # - windows-latest
-    runs-on: ${{ matrix.os }}
+        pass:
+          - asan-lsan
+          - msan
+          - tsan
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Cache cargo build and registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-sanitizer-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-sanitizer-
       - name: Install Rust
-        run: rustup update $nightly && rustup default $nightly
-      - name: Install rust-src
-        run: rustup component add rust-src
-      - name: Install cargo-hack
-        run: cargo install cargo-hack
-      - name: ASAN / LSAN / MSAN / TSAN (Linux)
-        run: ci/sanitizer.sh
-        if: matrix.os == 'ubuntu-latest'
+        run: rustup update nightly --no-self-update && rustup default nightly && rustup component add rust-src
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sanitizer-${{ matrix.pass }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Sanitizer (${{ matrix.pass }})
+        run: bash ci/sanitizer.sh ${{ matrix.pass }}
 
   # valgrind
   valgrind:
@@ -361,13 +169,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust ${{ env.stable }}
-        uses: actions-rs/toolchain@v1
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
         with:
-            toolchain: ${{ env.stable }}
-            override: true
-      - uses: Swatinem/rust-cache@v2
-
+          key: valgrind
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Valgrind
         run: |
           sudo apt-get update -y
@@ -378,7 +186,7 @@ jobs:
           cargo build --bin test-vec --target-dir .
           valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite,indirect --track-origins=yes --show-leak-kinds=all ./debug/test-vec
         working-directory: integration
-  
+
   # Stacked and Tree Borrows on three targets. Every job runs a share of all tests, on all its cores.
   miri:
     name: miri-${{ matrix.model }}-${{ matrix.target }}-${{ matrix.part }}
@@ -395,16 +203,13 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install nightly --no-self-update --component miri --component rust-src && rustup default nightly
       - name: Cache cargo build and registry
-        uses: actions/cache@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-miri-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-miri-
+          key: miri-${{ matrix.model }}-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Miri
         run: ci/miri.sh ${{ matrix.model }} ${{ matrix.target }} ${{ matrix.part }} 2
 
@@ -413,20 +218,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup update nightly --no-self-update && rustup default nightly
       - name: Cache cargo build and registry
-        uses: actions/cache@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ubuntu-latest-docs-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ubuntu-latest-docs-
-      - uses: actions-rs/toolchain@v1
-        with:
-          toolchain: ${{ env.nightly }}
-          override: true
+          key: docs
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: "doc --lib --all-features"
         run: cargo doc --lib --no-deps --all-features
         env:

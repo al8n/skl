@@ -161,25 +161,21 @@ impl Code {
 /// Compares two keys word by word without calling `memcmp` inside search loops.
 #[inline]
 pub(super) fn compare_bytes(a: &[u8], b: &[u8]) -> cmp::Ordering {
-  let (ax, ar) = a.as_chunks::<8>();
-  let (bx, br) = b.as_chunks::<8>();
-  for (x, y) in ax.iter().zip(bx) {
-    let x = u64::from_be_bytes(*x);
-    let y = u64::from_be_bytes(*y);
+  let common = a.len().min(b.len());
+  let mut i = 0;
+  while let (Some(x), Some(y)) = (a.get(i..i + 8), b.get(i..i + 8)) {
+    let x = u64::from_be_bytes([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]);
+    let y = u64::from_be_bytes([y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]]);
     if x != y {
       return x.cmp(&y);
     }
+    i += 8;
   }
-  let (ar, br) = if ax.len() == bx.len() {
-    (ar, br)
-  } else {
-    let common = ax.len().min(bx.len()) * 8;
-    (&a[common..], &b[common..])
-  };
-  for (&x, &y) in ar.iter().zip(br) {
-    if x != y {
-      return x.cmp(&y);
+  while i < common {
+    if a[i] != b[i] {
+      return a[i].cmp(&b[i]);
     }
+    i += 1;
   }
   a.len().cmp(&b.len())
 }

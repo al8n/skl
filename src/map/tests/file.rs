@@ -835,3 +835,152 @@ fn the_first_page_stays_in_memory() {
   assert!(stays(&path));
   drop(map);
 }
+
+/// Ending a process mid-insert across map writes, writers, and reserved batches leaves version
+/// bounds that enclose every entry visible after reopening the file.
+#[test]
+fn version_bounds_hold_across_process_ends_with_writers_and_batches() {
+  fn check_snapshot(options: Options, copy: &Path) {
+    let ro = Versioned::read(options, copy).unwrap();
+    assert_eq!(ro.check(), Ok(State::Unflushed));
+    let entries: Vec<u64> = ro.all().iter().map(|e| e.version()).collect();
+    if !entries.is_empty() {
+      let min = ro.minimum_version().expect("non-empty map has min version");
+      let max = ro.maximum_version().expect("non-empty map has max version");
+      assert!(min <= max);
+      for &v in &entries {
+        assert!(min <= v && v <= max, "version {v} outside [{min}, {max}]");
+      }
+    }
+    drop(ro);
+
+    let (rw, found) = Versioned::write(options, copy).unwrap();
+    assert_eq!(found, Found::Unflushed);
+    assert_eq!(rw.check(), Ok(State::Unflushed));
+    let entries: Vec<u64> = rw.all().iter().map(|e| e.version()).collect();
+    if !entries.is_empty() {
+      let min = rw.minimum_version().expect("non-empty map has min version");
+      let max = rw.maximum_version().expect("non-empty map has max version");
+      assert!(min <= max);
+      for &v in &entries {
+        assert!(min <= v && v <= max, "version {v} outside [{min}, {max}]");
+      }
+      if max < u64::MAX {
+        let next = max + 1;
+        rw.insert_with_trailer(next, b"after-crash", b"v", Ttl(9))
+          .unwrap();
+        assert_eq!(rw.maximum_version(), Some(next));
+      }
+    }
+  }
+
+  let dir = Dir::new("version-bounds");
+  let (path, copy) = (dir.file("map"), dir.file("copy"));
+  let options = Options::new(CAPACITY).with_seed(1);
+
+  let (map, found) = Versioned::write(options, &path).unwrap();
+  assert_eq!(found, Found::New);
+  assert_eq!((map.minimum_version(), map.maximum_version()), (None, None));
+  drop(map);
+
+  // An empty file opened read-only and read-write still reports `None`.
+  let ro = Versioned::read(Options::new(0), &path).unwrap();
+  assert_eq!((ro.minimum_version(), ro.maximum_version()), (None, None));
+  drop(ro);
+
+  let (map, _) = Versioned::write(options, &path).unwrap();
+  let moments = [
+    Moment::Found,
+    Moment::Placed,
+    Moment::Linked,
+    Moment::Below(1),
+    Moment::Below(2),
+    Moment::Changed,
+  ];
+  let mut rng = Random(7);
+  let mut came = [0usize; 6];
+  let mut writer = map.writer();
+
+  for step in 0..180_u64 {
+    let which = rng.below(moments.len());
+    let key = format!("k-{:02}", rng.below(12));
+    let version = match step {
+      0 => 50,
+      1 => 0,
+      179 => u64::MAX,
+      _ => [10, 20, 30, 50, 120, 250][rng.below(6)],
+    };
+
+    match step % 3 {
+      0 => {
+        let (from, to) = (path.clone(), copy.clone());
+        at(moments[which], move || {
+          if !to.exists() {
+            fs::write(&to, fs::read(&from).unwrap()).unwrap();
+          }
+        });
+        if step % 6 == 0 {
+          map
+            .insert_with_trailer(version, key.as_bytes(), b"map", Ttl(9))
+            .unwrap();
+        } else {
+          map
+            .remove_with_trailer(version, key.as_bytes(), Ttl(9))
+            .unwrap();
+        }
+      }
+      1 => {
+        let (from, to) = (path.clone(), copy.clone());
+        at(moments[which], move || {
+          if !to.exists() {
+            fs::write(&to, fs::read(&from).unwrap()).unwrap();
+          }
+        });
+        if step % 2 == 1 {
+          writer
+            .insert_with_trailer(version, key.as_bytes(), b"writer", Ttl(9))
+            .unwrap();
+        } else {
+          writer
+            .remove_with_trailer(version, key.as_bytes(), Ttl(9))
+            .unwrap();
+        }
+      }
+      _ => {
+        let k1 = format!("b-{:02}", rng.below(12));
+        let k2 = format!("b-{:02}", rng.below(12));
+        let v2 = version.saturating_add(5);
+        let batch = [
+          (version, k1.as_bytes(), Some(&b"batch"[..]), Ttl(9)),
+          (v2, k2.as_bytes(), None, Ttl(9)),
+        ];
+        let reserved = map.reserve_with_trailer(batch).unwrap();
+        // Ending after `reserve` and before `insert` leaves bounds consistent too.
+        fs::write(&copy, fs::read(&path).unwrap()).unwrap();
+        check_snapshot(options, &copy);
+        fs::remove_file(&copy).unwrap();
+
+        let (from, to) = (path.clone(), copy.clone());
+        at(moments[which], move || {
+          if !to.exists() {
+            fs::write(&to, fs::read(&from).unwrap()).unwrap();
+          }
+        });
+        reserved.insert();
+      }
+    }
+    forget();
+
+    if copy.exists() {
+      came[which] += 1;
+      check_snapshot(options, &copy);
+      fs::remove_file(&copy).unwrap();
+    }
+  }
+  drop(writer);
+  assert!(came.iter().all(|&count| count > 0), "{came:?}");
+  assert_eq!(
+    (map.minimum_version(), map.maximum_version()),
+    (Some(0), Some(u64::MAX))
+  );
+}

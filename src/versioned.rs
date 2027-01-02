@@ -149,6 +149,42 @@ macro_rules! define_versioned_map {
         self.0.remaining()
       }
 
+      /// Returns the number of discarded bytes in the arena that will not be reused.
+      ///
+      /// This counts values replaced by newer writes, allocations lost to a concurrent insert, and
+      /// the unused tail of a [`Writer`] chunk that could not be returned to the arena. When the
+      /// arena is configured with a [`Freelist`](crate::Freelist), freed regions that are reclaimed
+      /// for reuse do not add to this count.
+      #[inline]
+      #[must_use]
+      pub fn discarded(&self) -> usize {
+        self.0.discarded()
+      }
+
+      /// Returns the smallest version seen by this map, or `None` if no entry has ever been
+      /// inserted.
+      ///
+      /// An insert updates the version bounds before linking its entry, so this bound can be
+      /// smaller than the smallest version currently linked, and never larger: no entry in the
+      /// map has a smaller version than this.
+      #[inline]
+      #[must_use]
+      pub fn minimum_version(&self) -> Option<u64> {
+        self.0.minimum_version()
+      }
+
+      /// Returns the largest version seen by this map, or `None` if no entry has ever been
+      /// inserted.
+      ///
+      /// An insert updates the version bounds before linking its entry, so this bound can be
+      /// larger than the largest version currently linked, and never smaller: no entry in the
+      /// map has a larger version than this.
+      #[inline]
+      #[must_use]
+      pub fn maximum_version(&self) -> Option<u64> {
+        self.0.maximum_version()
+      }
+
       /// Returns a snapshot view seeing the newest visible entry with version `<= version` for
       /// each key.
       #[inline(always)]

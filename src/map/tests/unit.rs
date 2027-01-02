@@ -42,7 +42,54 @@ macro_rules! unversioned_suite {
         assert!(l.is_empty());
         assert_eq!(l.len(), 0);
         assert!(l.remaining() > 0);
+        assert_eq!(l.discarded(), 0);
         l.check().unwrap();
+      }
+
+      #[test]
+      fn discarded_tracks_dead_bytes() {
+        let map = Map::<[u8], [u8]>::new(ARENA_SIZE).unwrap();
+        assert_eq!(map.discarded(), 0);
+
+        // Replacing a value discards the old value bytes.
+        map.insert(b"k", b"12345678").unwrap();
+        assert_eq!(map.discarded(), 0);
+        map.insert(b"k", b"new").unwrap();
+        assert_eq!(map.discarded(), 8);
+
+        // Removing a key discards its value bytes.
+        map.remove(b"k");
+        assert_eq!(map.discarded(), 8 + 3);
+
+        // An unused writer chunk tail that cannot be returned to the arena is discarded.
+        let before = map.discarded();
+        let mut writer = map.writer().with_chunk(512);
+        writer.insert(b"w1", b"val").unwrap();
+        map.insert(b"blocker", b"1").unwrap();
+        drop(writer);
+        assert!(map.discarded() > before + 300, "{}", map.discarded() - before);
+
+        // A dropped reservation behind another write is discarded without a free list,
+        // and reclaimed without increasing `discarded()` when a free list is enabled.
+        let none: Map<[u8], [u8]> = crate::Builder::new(ARENA_SIZE)
+          .with_freelist(crate::Freelist::None)
+          .alloc()
+          .unwrap();
+        let res = none.reserve([(&b"big"[..], Some(&[7u8; 256][..]))]).unwrap();
+        none.insert(b"pin", b"1").unwrap();
+        let before_none = none.discarded();
+        drop(res);
+        assert!(none.discarded() >= before_none + 256);
+
+        let opt: Map<[u8], [u8]> = crate::Builder::new(ARENA_SIZE)
+          .with_freelist(crate::Freelist::Optimistic)
+          .alloc()
+          .unwrap();
+        let res = opt.reserve([(&b"big"[..], Some(&[7u8; 256][..]))]).unwrap();
+        opt.insert(b"pin", b"1").unwrap();
+        let before_opt = opt.discarded();
+        drop(res);
+        assert_eq!(opt.discarded(), before_opt);
       }
 
       /// A type that refuses its own bytes breaks its contract. An order that looks at decoded keys

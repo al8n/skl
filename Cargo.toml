@@ -64,26 +64,26 @@ std = ["rarena-allocator/std", "keyway/std"]
 tracing = ["rarena-allocator/tracing"]
 
 [dependencies]
-keyway = { git = "https://github.com/al8n/keyway.git", rev = "73f697e3b3f1820b4327f0d14246d0fd75580637", default-features = false }
+keyway = { version = "0.1", default-features = false }
 rarena-allocator = { version = "0.7", default-features = false, features = ["segment"] }
 
 [dev-dependencies]
 arenaskiplist = "0.2"
-criterion = "0.5"
+criterion = "0.8"
 crossbeam-skiplist = "0.1"
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Other maps in `benches/memtable.rs` built only on 64-bit x86 and ARM targets.
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
 arc-swap = "1"
-artmap = "0.8.0"
-concurrent-map = "5.0"
+artmap = "0.8"
+concurrent-map = "5"
 crossbeam-epoch = "0.9"
-ferntree = "0.7.0"
-iradix = "0.5.0"
-masstree = { version = "1.0.1", default-features = false }
-scc = "3.9"
-vart = "0.11.0"
+ferntree = "0.7"
+iradix = "0.5"
+masstree = { version = "1", default-features = false }
+scc = "3"
+vart = "0.11"
 
 [profile.bench]
 opt-level = 3
@@ -102,7 +102,10 @@ rustdoc-args = ["--cfg", "docsrs"]
 [workspace]
 members = ["integration"]
 
-[lints.rust]
+[lints]
+workspace = true
+
+[workspace.lints.rust]
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [

@@ -75,6 +75,8 @@ pub(crate) struct Walk<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, 
   /// The entries that came last from the two ends.
   front: Option<Entry<'a, O, M, VERSIONS, T>>,
   back: Option<Entry<'a, O, M, VERSIONS, T>>,
+  /// The code of `front`'s key when skipping older versions of the same key.
+  front_code: Code,
   finished: bool,
 }
 
@@ -109,6 +111,7 @@ impl<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer>
       now,
       front: None,
       back: None,
+      front_code: Code::END,
       finished: false,
     }
   }
@@ -149,8 +152,14 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     now: T::Now,
     _end: Option<&Edge<P>>,
   ) -> Self {
+    let front_code = if VERSIONS && !ALL && !O::COARSER {
+      code(&entry.list.order, entry.key())
+    } else {
+      Code::END
+    };
     Self {
       front: Some(entry),
+      front_code,
       ..Self::at(entry.list, version, now)
     }
   }
@@ -294,6 +303,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     // Whether it is known what the walk gets of the key of `at`. More entries can have it, and it
     // does not get those.
     let mut settled = self.front.is_some();
+    let mut prev_code = self.front_code;
     let limit = end.map_or(Code::END, |end| end.probe.code());
 
     loop {
@@ -318,15 +328,28 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
           break None;
         }
       }
+      let from_first = first.is_some();
       first = None;
 
       let before = core::mem::replace(&mut at, node);
       if VERSIONS || O::COARSER {
         if settled && !ALL {
-          if unsafe { list.same_key(before, node) } {
+          let same = if !O::COARSER && !from_first && link.code() != prev_code {
+            false
+          } else {
+            unsafe { list.same_key(before, node) }
+          };
+          if same {
             continue;
           }
           settled = false;
+        }
+        if VERSIONS && !ALL && !O::COARSER {
+          prev_code = if from_first {
+            code(&list.order, unsafe { list.key(node) })
+          } else {
+            link.code()
+          };
         }
         if VERSIONS && unsafe { list.version(node) } > self.version {
           continue;
@@ -349,6 +372,9 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
             break None;
           }
         }
+      }
+      if VERSIONS && !ALL && !O::COARSER {
+        self.front_code = prev_code;
       }
       break Some(entry);
     }
@@ -526,7 +552,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     if O::COARSER {
       self.order.equivalent(self.key(first), self.key(second))
     } else if O::DIRECTION.is_some() {
-      self.key(first) == self.key(second)
+      eq_bytes(self.key(first), self.key(second))
     } else {
       self
         .order
@@ -534,4 +560,36 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
         .is_eq()
     }
   }
+}
+
+/// Checks byte equality cheaply from the end first so neighbouring keys in a sorted list diverge
+/// without scanning a shared prefix or calling `bcmp`.
+#[inline(always)]
+fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  if let (Some(x), Some(y)) = (a.last_chunk::<8>(), b.last_chunk::<8>()) {
+    if u64::from_ne_bytes(*x) != u64::from_ne_bytes(*y) {
+      return false;
+    }
+  }
+  eq_bytes_rest(a, b)
+}
+
+#[inline]
+fn eq_bytes_rest(a: &[u8], b: &[u8]) -> bool {
+  let (ax, ar) = a.as_chunks::<8>();
+  let (bx, br) = b.as_chunks::<8>();
+  for (x, y) in ax.iter().zip(bx) {
+    if u64::from_ne_bytes(*x) != u64::from_ne_bytes(*y) {
+      return false;
+    }
+  }
+  for (&x, &y) in ar.iter().zip(br) {
+    if x != y {
+      return false;
+    }
+  }
+  true
 }

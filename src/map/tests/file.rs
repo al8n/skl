@@ -841,8 +841,7 @@ fn the_first_page_stays_in_memory() {
 #[test]
 fn version_bounds_hold_across_process_ends_with_writers_and_batches() {
   fn check_snapshot(options: Options, copy: &Path) {
-    // SAFETY: The copy belongs to this test and holds a `Versioned` map.
-    let ro: Versioned = unsafe { Builder::from_options(options, Ascend).map(copy) }.unwrap();
+    let ro = Versioned::read(options, copy).unwrap();
     assert_eq!(ro.check(), Ok(State::Unflushed));
     let entries: Vec<u64> = ro.all().iter().map(|e| e.version()).collect();
     if !entries.is_empty() {
@@ -855,9 +854,7 @@ fn version_bounds_hold_across_process_ends_with_writers_and_batches() {
     }
     drop(ro);
 
-    // SAFETY: Reopening the isolated copy exclusively for writing.
-    let (rw, found): (Versioned, Found) =
-      unsafe { Builder::from_options(options, Ascend).map_mut(copy) }.unwrap();
+    let (rw, found) = Versioned::write(options, copy).unwrap();
     assert_eq!(found, Found::Unflushed);
     assert_eq!(rw.check(), Ok(State::Unflushed));
     let entries: Vec<u64> = rw.all().iter().map(|e| e.version()).collect();

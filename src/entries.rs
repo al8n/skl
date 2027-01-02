@@ -303,6 +303,9 @@ impl<
 
   #[inline]
   pub(crate) fn front(&self) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>> {
+    if self.walk.back().is_none() {
+      return None;
+    }
     self
       .walk
       .front()
@@ -522,6 +525,9 @@ impl<
 
   #[inline]
   pub(crate) fn front(&self) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>> {
+    if self.walk.back().is_none() {
+      return None;
+    }
     self
       .walk
       .front()
@@ -744,6 +750,9 @@ impl<
 
   #[inline]
   pub(crate) fn front(&self) -> Option<CoreEntry<'a, K, V, C, T, M, S, VERSIONS, ALL>> {
+    if self.walk.back().is_none() {
+      return None;
+    }
     self
       .walk
       .front()

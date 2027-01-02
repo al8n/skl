@@ -210,9 +210,9 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     if self.finished {
       return None;
     }
-    let first = match self.back {
-      Some(_) => None,
-      None => Some(self.list.last(end)),
+    let first = match (&self.back, end) {
+      (None, Some(end)) => Some(self.list.last(end)),
+      _ => None,
     };
     let next = self.backward(first, start);
     if next.is_some() {
@@ -259,11 +259,15 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     end: Option<&Edge<P>>,
   ) -> Option<Entry<'a, O, M, VERSIONS, T>> {
     let list = self.list;
-    let mut last = list.last(edge);
+    let mut last = match edge {
+      Some(edge) => list.last(edge),
+      // SAFETY: The tail has a way back.
+      None => unsafe { list.before(list.tail()) }.0,
+    };
     if let Some(end) = end {
       // SAFETY: Neither end of the list, so an entry.
       if last != list.head() && !end.is_behind(unsafe { list.key(last) }) {
-        last = list.last(Some(end));
+        last = list.last(end);
       }
     }
     let found = Self::at(list, self.version, self.now).backward(Some(last), start);
@@ -402,7 +406,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     'walk: loop {
       let node = match first {
         Some(node) => node,
-        // SAFETY: `at` is an entry: the walk has come to it.
+        // SAFETY: `at` is the tail or an entry: the walk has come to it.
         None => unsafe { list.before(at) }.0,
       };
       if node == stop || node == list.head() {
@@ -524,13 +528,9 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     }
   }
 
-  /// Returns the last entry before an edge, or before the end of the list. It can be the head.
+  /// Returns the last entry before an edge. It can be the head.
   #[inline(never)]
-  fn last<P: Probe>(&self, edge: Option<&Edge<P>>) -> Node {
-    let Some(edge) = edge else {
-      // SAFETY: The tail has a way back.
-      return unsafe { self.before(self.tail()) }.0;
-    };
+  fn last<P: Probe>(&self, edge: &Edge<P>) -> Node {
     let stand = if edge.behind {
       Stand::Behind
     } else {

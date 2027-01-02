@@ -5,7 +5,7 @@ use std::boxed::Box;
 
 use rarena_allocator::segment::{Freelist, SegmentOptions};
 
-use super::{List, Memory};
+use super::{List, Memory, Policy};
 
 /// These orders compare whole keys, so only identical bytes are equivalent.
 macro_rules! byte_order {
@@ -29,6 +29,7 @@ macro_rules! byte_order {
 mod build;
 mod check;
 mod codes;
+mod file;
 mod many;
 mod memory;
 mod model;
@@ -50,7 +51,10 @@ fn arena<M: Memory>(capacity: u32) -> M::Arena {
     .unwrap()
 }
 
-fn list<O, M: Memory, const VERSIONS: bool>(capacity: u32, order: O) -> List<O, M, VERSIONS> {
+fn list<O: Policy, M: Memory, const VERSIONS: bool>(
+  capacity: u32,
+  order: O,
+) -> List<O, M, VERSIONS> {
   List::new_in(arena::<M>(capacity), order, 0).unwrap()
 }
 
@@ -67,6 +71,11 @@ pub(crate) enum Moment {
   Linked,
   /// The entry is linked on all levels below this one.
   Below(usize),
+  /// An entry that was there has another value, or none.
+  Changed,
+  /// A flush has written the whole file, and the file does not say so yet.
+  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  Written,
 }
 
 type Action = Box<dyn FnOnce()>;
@@ -82,7 +91,7 @@ pub(crate) fn at(moment: Moment, action: impl FnOnce() + 'static) {
 }
 
 /// Does nothing any more at that moment.
-fn forget() {
+pub(crate) fn forget() {
   NEXT.set(None);
 }
 

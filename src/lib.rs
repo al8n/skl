@@ -4,6 +4,8 @@
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
 #![allow(unexpected_cfgs, clippy::type_complexity, rustdoc::bare_urls)]
+// Without files, the documentation still names what is only there for them.
+#![cfg_attr(not(feature = "memmap"), allow(rustdoc::broken_intra_doc_links))]
 
 #[cfg(not(feature = "std"))]
 extern crate alloc as std;
@@ -18,7 +20,7 @@ mod list;
 #[doc(hidden)]
 pub use list::bench as __list;
 
-pub use list::Trailer;
+pub use list::{Found, State, Trailer};
 
 #[cfg(feature = "std")]
 mod trailer;
@@ -30,6 +32,7 @@ mod builder;
 mod entries;
 /// Error types for skip map operations.
 pub mod error;
+mod file;
 mod map;
 /// Configuration options for skip maps.
 pub mod options;
@@ -54,7 +57,7 @@ pub mod unsync {
 }
 
 pub use builder::{Build, Builder};
-pub use error::Error;
+pub use error::{Damage, Error, Mismatch};
 pub use keyway::{
   self, Ascend, Comparable, Comparator, Descend, Direction, Equivalent, Equivalentor, Invalid,
   Natural, Order, Out, Stored,

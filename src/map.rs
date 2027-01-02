@@ -9,8 +9,9 @@ use rarena_allocator::segment::{AnySegment, Error as ArenaError};
 
 use crate::{
   entries::{define_entries, CoreEntry, Snap},
-  error::Error,
-  list::{self, Existing, Key, List, Memory, Shared, Trailer, Way},
+  error::{Damage, Error},
+  file::define_file,
+  list::{self, Existing, Key, List, Memory, Shared, State, Trailer, Way},
   options::Options,
   typed::{checked_write, map_put_bytes_error, map_put_value_error, Adapter, KeyOrder},
   views::{define_view, CoreView},
@@ -49,12 +50,11 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool> fmt::
 impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
   RawMap<K, V, C, T, M, VERSIONS>
 {
-  /// The single entry point that constructs any map over an arena, checking that byte-ordered
-  /// comparators are only paired with ordered key encodings.
-  fn new_in(arena: M::Arena, comparator: C, options: &Options) -> Result<Self, Error>
+  /// Pairs a comparator with the type of the keys. Every map comes through here, which checks that
+  /// byte-ordered comparators are only paired with ordered key encodings.
+  fn order(comparator: C) -> Adapter<K, C>
   where
     K: Stored,
-    V: Stored,
     C: KeyOrder<K>,
   {
     const {
@@ -63,7 +63,17 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
         "Ascend and Descend compare encoded bytes; use By(Natural) or a comparator of your own for keys whose encoding is not ordered",
       );
     }
-    let order = Adapter::new(comparator);
+    Adapter::new(comparator)
+  }
+
+  /// Makes a map in an empty arena.
+  fn new_in(arena: M::Arena, comparator: C, options: &Options) -> Result<Self, Error>
+  where
+    K: Stored,
+    V: Stored,
+    C: KeyOrder<K>,
+  {
+    let order = Self::order(comparator);
     let list = List::new_in(arena, order, options.resolve_seed()).map_err(|err| match err {
       ArenaError::InsufficientSpace { .. } => Error::ArenaTooSmall,
       other => Error::Arena(other),
@@ -72,6 +82,34 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
       list: list.with_freelist(options.freelist()),
       _value: PhantomData,
     })
+  }
+
+  /// Takes the map in the file at `path`.
+  ///
+  /// # Safety
+  /// As for [`Builder::map`](crate::Builder::map) and [`Builder::map_mut`](crate::Builder::map_mut).
+  #[cfg(all(feature = "memmap", not(target_family = "wasm")))]
+  #[allow(unsafe_code, reason = "the caller vouches for the file")]
+  pub(crate) unsafe fn open(
+    options: Options,
+    comparator: C,
+    path: &std::path::Path,
+    writing: bool,
+  ) -> Result<(Self, crate::Found), Error>
+  where
+    K: Stored,
+    V: Stored,
+    C: KeyOrder<K>,
+  {
+    let order = Self::order(comparator);
+    let arena = options.map_arena::<M::Arena>(path, writing)?;
+    let (seed, magic_version) = (options.resolve_seed(), options.magic_version());
+    let (list, found) = List::open_in(arena, order, seed, magic_version)?;
+    let map = Self {
+      list: list.with_freelist(options.freelist()),
+      _value: PhantomData,
+    };
+    Ok((map, found))
   }
 
   /// Allocates an unzeroed arena of `capacity` bytes and initializes a map in it.
@@ -145,12 +183,20 @@ impl<K: ?Sized, V: ?Sized, C, T: Trailer, M: Memory, const VERSIONS: bool>
     self.list.arena()
   }
 
-  #[cfg(test)]
-  pub(crate) fn check(&self) -> Result<(), list::Damage>
+  pub(crate) fn check(&self) -> Result<State, Damage>
   where
+    K: Stored,
+    V: Stored,
     C: KeyOrder<K>,
   {
-    self.list.check()
+    let is_key = |bytes: &[u8]| K::decode(bytes).is_ok();
+    let is_value = |bytes: &[u8]| V::decode(bytes).is_ok();
+    match self.list.inspect(is_key, is_value)? {
+      // Only the end of a process leaves something behind, and only a file outlives one.
+      Some(behind) if !self.list.arena().is_ondisk() => Err(behind),
+      None if self.list.is_flushed() => Ok(State::Flushed),
+      _ => Ok(State::Unflushed),
+    }
   }
 
   #[cfg(test)]
@@ -291,7 +337,10 @@ impl<K: ?Sized, V: ?Sized, C, M: Memory> RawMap<K, V, C, (), M, false> {
           Ok(list::Put::Kept(cur, _)) => {
             cur.value()?;
           }
-          Ok(list::Put::New(_)) | Err(_) => return None,
+          Ok(list::Put::New(_)) => return None,
+          // An entry that is there needs no memory to go. So the map was opened for reading, unless
+          // its order contradicts itself.
+          Err(error) => panic!("nothing was removed: {}", map_put_bytes_error(error)),
         }
       }
     })
@@ -432,6 +481,7 @@ macro_rules! define_unversioned_map {
     );
     define_view!(memory = $mem, snap = (), versions = false);
     define_writer!(memory = $mem, path = $path, versions = false);
+    define_file!();
 
     #[doc = $doc]
     ///
@@ -911,15 +961,6 @@ macro_rules! define_unversioned_map {
 
       #[cfg(test)]
       #[allow(dead_code)]
-      pub(crate) fn check(&self) -> Result<(), crate::list::Damage>
-      where
-        C: crate::KeyOrder<K>,
-      {
-        self.0.check()
-      }
-
-      #[cfg(test)]
-      #[allow(dead_code)]
       pub(crate) fn next_height(&self) -> usize {
         self.0.next_height()
       }
@@ -1037,6 +1078,9 @@ macro_rules! define_unversioned_map {
       ///
       /// If `key` is not in the map, nothing is written and `None` is returned. Retries if another
       /// thread replaces the value in between so no two operations can both claim the same value.
+      ///
+      /// # Panics
+      /// If `key` is there and the map was opened for reading only.
       #[inline]
       pub fn remove(&self, key: K::View<'_>) -> Option<Entry<'_, K, V, C, (), false>>
       where
@@ -1057,7 +1101,10 @@ define_unversioned_map!(
 
 /// Single-threaded unversioned skip map types, re-exported under `crate::unsync`.
 pub(crate) mod unsync {
-  use crate::{entries::define_entries, list::Local, views::define_view, writer::define_writer};
+  use crate::{
+    entries::define_entries, file::define_file, list::Local, views::define_view,
+    writer::define_writer,
+  };
 
   define_unversioned_map!(
     memory = Local,

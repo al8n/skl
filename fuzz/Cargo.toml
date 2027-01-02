@@ -1,0 +1,36 @@
+[package]
+name = "skl-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+skl = { path = "..", features = ["memmap"] }
+
+[[bin]]
+name = "versioned_expires_model"
+path = "fuzz_targets/versioned_expires_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unversioned_model"
+path = "fuzz_targets/unversioned_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "damaged_file"
+path = "fuzz_targets/damaged_file.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone workspace so workspace builds of `skl` do not compile libfuzzer-sys.
+[workspace]

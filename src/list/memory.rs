@@ -10,7 +10,10 @@ use rarena_allocator::segment::{
   AnySegment, Error as ArenaError, LocalSegment, Segment, SubBump, SubBumpOwned, VacantBuffer,
 };
 
-use super::node::{LINK, MAX_HEIGHT, VERSION};
+use super::{
+  file::Format,
+  node::{LINK, MAX_HEIGHT, VERSION},
+};
 
 /// Who can use a list at the same time, and so what its words are.
 ///
@@ -238,6 +241,11 @@ pub(super) struct Header<M: Memory> {
   pub(super) oldest: M::U64,
   /// Where a search begins. 0: no list is here. A higher node is still being linked.
   pub(super) height: M::U32,
+  /// Whether the file has everything: see [`file`](super::file). An insert looks at it, and its search
+  /// has just read this cache line.
+  pub(super) mark: M::U32,
+  /// What kind of list this is, for whoever opens its file. It does not change.
+  pub(super) format: Format,
   pub(super) counts: Counts<M>,
 }
 
@@ -247,7 +255,13 @@ pub(super) struct Counts<M: Memory> {
   pub(super) newest: M::U64,
   /// The number of entries, the removed ones too.
   pub(super) len: M::U32,
+  pub(super) user: User<M>,
 }
+
+/// Two numbers that belong to whoever uses the map. They have a cache line of their own, so that no
+/// insert waits for it.
+#[repr(C, align(64))]
+pub(super) struct User<M: Memory>(pub(super) [M::U64; 2]);
 
 const HEADER: usize = size_of::<Header<Shared>>();
 /// From the start of the first block to the head: a node that has all links and nothing else.
@@ -255,7 +269,7 @@ pub(super) const HEAD: usize = HEADER + LINK * (MAX_HEIGHT - 1);
 /// From the start of the first block to the tail: a node that has nothing but the way back.
 pub(super) const TAIL: usize = HEADER + LINK * MAX_HEIGHT;
 /// The size of the first block of a list, and what it is aligned to.
-pub(super) const BLOCK: usize = TAIL + VERSION;
+pub(crate) const BLOCK: usize = TAIL + VERSION;
 pub(super) const BLOCK_ALIGN: usize = align_of::<Header<Shared>>();
 
 const _: () = {
@@ -271,9 +285,12 @@ macro_rules! same_header {
       assert!(align_of::<Header<$memory>>() == BLOCK_ALIGN);
       assert!(offset_of!(Header<$memory>, oldest) == 0);
       assert!(offset_of!(Header<$memory>, height) == 8);
+      assert!(offset_of!(Header<$memory>, mark) == 12);
+      assert!(offset_of!(Header<$memory>, format) == 16);
       assert!(offset_of!(Header<$memory>, counts) == 128);
       assert!(offset_of!(Counts<$memory>, newest) == 0);
       assert!(offset_of!(Counts<$memory>, len) == 8);
+      assert!(offset_of!(Counts<$memory>, user) == 64);
       assert!(size_of::<<$memory as Memory>::U32>() == 4);
       assert!(align_of::<<$memory as Memory>::U32>() == 4);
       assert!(size_of::<<$memory as Memory>::U64>() == 8);

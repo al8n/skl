@@ -498,7 +498,7 @@ impl keyway::Comparator<&[u8]> for Fuse {
 }
 
 /// An order panics at every comparison that an insert makes, while another insert gets in its way on
-/// every level.
+/// every level that the list had. The new entry would be the tallest one.
 #[test]
 fn an_order_that_panics_leaves_a_list() {
   let fuse = Fuse(Rc::new(core::cell::Cell::new(usize::MAX)));
@@ -525,7 +525,7 @@ fn an_order_that_panics_leaves_a_list() {
 
     fuse.0.set(comparisons);
     let insert = || {
-      put(&list, 4, &[55], Some(b"new"), Existing::Replace);
+      put(&list, 6, &[55], Some(b"new"), Existing::Replace);
     };
     let done = catch_unwind(AssertUnwindSafe(insert)).is_ok();
     super::forget();
@@ -542,6 +542,34 @@ fn an_order_that_panics_leaves_a_list() {
     list.check().unwrap();
   }
   assert!(panics > 8, "{panics}");
+}
+
+/// An insert ends before it has linked its entry on all levels, and before it has raised the height.
+/// The list is sound: a search begins lower, and finds everything.
+#[test]
+fn an_insert_that_ends_halfway_leaves_a_list() {
+  for level in 1..4 {
+    let list: List<_, Shared, true> = list(1 << 12, Ascend);
+    for key in [b"a", b"c"] {
+      put(&list, 1, key, Some(b"before"), Existing::Replace);
+    }
+    at(Moment::Below(level), || panic!("on purpose"));
+    let insert = || {
+      put(&list, 4, b"b", Some(b"new"), Existing::Replace);
+    };
+    assert!(catch_unwind(AssertUnwindSafe(insert)).is_err());
+
+    assert_eq!(list.inspect(|_| true, |_| true), Ok(None));
+    assert_eq!(list.levels(), 1);
+    assert_eq!(list.len(), 3);
+    for key in [b"a", b"b", b"c"] {
+      assert!(list.get(&Key::new(key, &Ascend), 0).is_some());
+    }
+    put(&list, 2, b"bb", Some(b"again"), Existing::Replace);
+    assert_eq!(list.inspect(|_| true, |_| true), Ok(None));
+    put(&list, 5, b"bc", Some(b"the tallest"), Existing::Replace);
+    list.check().unwrap();
+  }
 }
 
 fn empty_value_over_concurrent_insert<M: Memory + 'static>() {

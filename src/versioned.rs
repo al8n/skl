@@ -2,7 +2,10 @@
 
 //! Versioned (MVCC) skip maps.
 
-use crate::{entries::define_entries, list::Shared, views::define_view, writer::define_writer};
+use crate::{
+  entries::define_entries, file::define_file, list::Shared, views::define_view,
+  writer::define_writer,
+};
 
 macro_rules! define_versioned_map {
   (memory = $mem:ty, path = $path:literal, concurrency_doc = $doc:literal) => {
@@ -16,6 +19,7 @@ macro_rules! define_versioned_map {
     );
     define_view!(memory = $mem, snap = u64, versions = true, at_method = at);
     define_writer!(memory = $mem, path = $path, versions = true, version = version: u64);
+    define_file!();
 
     #[doc = $doc]
     ///
@@ -243,15 +247,6 @@ macro_rules! define_versioned_map {
 
       #[cfg(test)]
       #[allow(dead_code)]
-      pub(crate) fn check(&self) -> Result<(), crate::list::Damage>
-      where
-        C: crate::KeyOrder<K>,
-      {
-        self.0.check()
-      }
-
-      #[cfg(test)]
-      #[allow(dead_code)]
       pub(crate) fn next_height(&self) -> usize {
         self.0.next_height()
       }
@@ -414,7 +409,10 @@ define_versioned_map!(
 
 /// Single-threaded versioned skip map types, re-exported under `crate::unsync::versioned`.
 pub(crate) mod unsync {
-  use crate::{entries::define_entries, list::Local, views::define_view, writer::define_writer};
+  use crate::{
+    entries::define_entries, file::define_file, list::Local, views::define_view,
+    writer::define_writer,
+  };
 
   define_versioned_map!(
     memory = Local,

@@ -52,6 +52,13 @@ fn main() -> Result<(), skl::Error> {
   skl = "0.23"
   ```
 
+- Maps in files:
+
+  ```toml
+  [dependencies]
+  skl = { version = "0.23", features = ["memmap"] }
+  ```
+
 - `no_std` with `alloc` (requires a target with 64-bit atomics, including for the single-threaded maps):
 
   ```toml
@@ -68,7 +75,8 @@ fn main() -> Result<(), skl::Error> {
 - **MVCC snapshots and views:** `versioned::SkipMap` tracks `u64` versions per entry and provides lightweight `at(version)`, `all()`, and `valid_at(now)` views with double-ended `iter()` and `range(...)` iterators.
 - **Value trailers and expiration:** Attach a fixed-size `Trailer` (such as `Expires` under `std`) in front of each value and removal, evaluated once per lookup or walk rather than at every search step.
 - **Writers, batches, and several lookups at a time:** `writer()` gives a thread memory of its own and remembers the place of its last entry, so threads hardly wait for each other and keys that come in order are hardly searched for. `reserve(batch)` takes the memory for many entries in one piece: a log can be written between it and `insert()`, which cannot fail any more. `get_many` looks several keys up together, which is faster in a large map.
-- **Explicit fixed-capacity arenas:** Capacities are specified in bytes via `SkipMap::new(capacity)` / `with_comparator(capacity, cmp)`, or configured with alignment, reserved bytes, free-list policy (`Freelist`), metadata locking, and magic version through `Options` and `Builder`. Maps never grow (returning `Error::Full { needs, left }` unchanged) and leave untouched pages unzeroed by default (`with_zeroed(false)`).
+- **Maps in files (`memmap`):** `Builder::map_mut` opens a file for reading and writing. An entry is in the file as soon as it is in the map, so a map outlives its program, however that ends. `flush` takes it to the disk: what was written since the last one can be lost with the power, and then the map is not to be used. `Builder::map` opens a finished map for reading, in any number of programs at the same time. A file with another kind of map is refused, and `check` looks at every entry of one that is not trusted.
+- **Explicit fixed-capacity arenas:** Capacities are specified in bytes via `SkipMap::new(capacity)` / `with_comparator(capacity, cmp)`, or configured with alignment, free-list policy (`Freelist`), and, for files, metadata locking and a magic version through `Options` and `Builder`. Maps never grow (returning `Error::Full { needs, left }` unchanged) and leave untouched pages unzeroed by default (`with_zeroed(false)`).
 - **`no_std` support:** Works without the standard library when the `alloc` feature is enabled. The target needs 64-bit atomics (`target_has_atomic = "64"`), for the single-threaded maps too.
 
 ## Examples
@@ -80,6 +88,7 @@ See the [examples](https://github.com/al8n/skl/tree/main/examples) directory:
 - `multiple-version`: concurrent MVCC `versioned::SkipMap` with `at(version)` snapshots, tombstones, and `all()`.
 - `options`: `Options`, `Builder`, custom `By` comparators, `With` reader equivalence, and `Expires` value trailers.
 - `writer`: a writer for each thread, a batch that is written to a log before it is inserted, and `get_many`.
+- `file`: a map that outlives a restart of its program, and one that is built once, flushed, and then read by many.
 
 ## Related projects
 
@@ -102,6 +111,7 @@ See the [examples](https://github.com/al8n/skl/tree/main/examples) directory:
   cargo run --example multiple-version --all-features
   cargo run --example options --all-features
   cargo run --example writer --all-features
+  cargo run --example file --all-features
   ```
 
 - Miri (Stacked Borrows):

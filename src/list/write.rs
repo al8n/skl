@@ -361,6 +361,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     // The lowest level. The entry is in the list as soon as a link leads to it here.
     let mut place = places[0].assume_init();
     at.add(BACK).cast::<M::U32>().write(Word::new(place.prev.0));
+    self.touch();
     // Before a link leads there: who finds the entry finds its version within the bounds.
     if VERSIONS {
       let header = self.header();
@@ -551,6 +552,10 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     if entry.keep(removing, now) {
       return Ok(Put::Kept(entry, now));
     }
+    // An arena for reading refuses to give memory. But a removal needs none, nor does an empty value.
+    if cfg!(feature = "memmap") && self.arena.read_only() {
+      return Err(PutError::List(Error::read_only()));
+    }
     if removing && T::SIZE == 0 {
       return Ok(self.remove(entry, None));
     }
@@ -619,6 +624,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
       0 => Value::new(0, 0),
       len => Value::new(bytes.offset(), len),
     };
+    self.touch();
     // `Release` shows the bytes to those who acquire the word, and `Acquire` shows those of the old
     // value to the caller.
     let old = match now {
@@ -637,6 +643,9 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
         }
       },
     };
+    #[cfg(all(test, feature = "std"))]
+    super::tests::meanwhile(super::tests::Moment::Changed);
+
     if !bytes.is_empty() {
       bytes.commit_and_trim();
     }
@@ -660,8 +669,12 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
 
     // SAFETY: An `Entry` has an entry of its list.
     let word = unsafe { self.value(entry.node) };
+    self.touch();
     match word.exchange(entry.value.0, removed.0, AcqRel, Acquire) {
       Ok(_) => {
+        #[cfg(all(test, feature = "std"))]
+        super::tests::meanwhile(super::tests::Moment::Changed);
+
         if let Some(bytes) = bytes {
           bytes.commit_and_trim();
         }

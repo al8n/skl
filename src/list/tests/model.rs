@@ -218,19 +218,9 @@ impl Model {
     list: &List<O, M, VERSIONS>,
   ) {
     list.check().unwrap();
-    let mut rows = self.rows(list.order());
+    let rows = self.rows(list.order());
     assert_eq!(list.len(), rows.len());
-    // SAFETY: Each node is one that the list leads to, and the way ends at the other end.
-    let forwards = collect(list, list.head(), list.tail(), |node| unsafe {
-      list.next(node, 0).to()
-    });
-    assert_eq!(forwards, rows);
-    // SAFETY: As above.
-    let backwards = collect(list, list.tail(), list.head(), |node| unsafe {
-      Node(list.back(node).load(Acquire))
-    });
-    rows.reverse();
-    assert_eq!(backwards, rows);
+    assert_eq!(both_ways(list), rows);
 
     let versions = || self.0.keys().map(|(_, version)| *version);
     if VERSIONS {
@@ -238,6 +228,23 @@ impl Model {
       assert_eq!(list.newest(), versions().max().unwrap_or(0));
     }
   }
+}
+
+/// Reads the whole list, forwards and backwards.
+pub(super) fn both_ways<O: Order, M: Memory, const VERSIONS: bool>(
+  list: &List<O, M, VERSIONS>,
+) -> Vec<Row> {
+  // SAFETY: Each node is one that the list leads to, and the way ends at the other end.
+  let forwards = collect(list, list.head(), list.tail(), |node| unsafe {
+    list.next(node, 0).to()
+  });
+  // SAFETY: As above.
+  let mut backwards = collect(list, list.tail(), list.head(), |node| unsafe {
+    Node(list.back(node).load(Acquire))
+  });
+  backwards.reverse();
+  assert_eq!(forwards, backwards);
+  forwards
 }
 
 fn collect<O: Order, M: Memory, const VERSIONS: bool>(

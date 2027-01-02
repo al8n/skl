@@ -206,6 +206,58 @@ pub fn build_skl_fixture(data: &WorkloadData) -> SkipMap {
   map
 }
 
+/// The map of `build_skl_fixture` in a file, which goes away with this.
+#[cfg(all(feature = "memmap", target_pointer_width = "64"))]
+pub struct MapFile(std::path::PathBuf);
+
+#[cfg(all(feature = "memmap", target_pointer_width = "64"))]
+impl MapFile {
+  /// Makes the file. Without a flush it is like one whose program was killed, and each time that
+  /// somebody opens it for writing, the map is put right.
+  pub fn new(data: &WorkloadData, flushed: bool) -> Self {
+    let name = format!("skl-bench-{}-{flushed}", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_file(&path);
+    let builder = Builder::new(arena_capacity_for(data.rand_keys.len())).with_seed(SEED_DEFAULT);
+    // SAFETY: Nobody else knows the file.
+    let (map, _) = unsafe { builder.map_mut::<SkipMap>(&path) }.expect("make a file");
+    for (k, v) in data.rand_keys.iter().zip(data.values.iter()) {
+      map
+        .insert(k.as_slice(), v.as_slice())
+        .expect("insert into a file");
+    }
+    if flushed {
+      map.flush().expect("flush a file");
+    }
+    Self(path)
+  }
+
+  /// Opens the file for reading.
+  #[inline(never)]
+  pub fn read(&self) -> u64 {
+    // SAFETY: This program has written the file, and nobody writes to it meanwhile.
+    let map = unsafe { Builder::new(0).map::<SkipMap>(&self.0) };
+    black_box(map.expect("open a file for reading")).len() as u64
+  }
+
+  /// Opens the file for writing.
+  #[inline(never)]
+  pub fn write(&self) -> u64 {
+    let builder = Builder::new(1 << 16);
+    // SAFETY: This program has written the file, and nobody else uses it.
+    let opened = unsafe { builder.map_mut::<SkipMap>(&self.0) };
+    let (map, found) = opened.expect("open a file for writing");
+    black_box(map).len() as u64 ^ (found as u64) << 32
+  }
+}
+
+#[cfg(all(feature = "memmap", target_pointer_width = "64"))]
+impl Drop for MapFile {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_file(&self.0);
+  }
+}
+
 pub fn build_mvcc_fixture(data: &WorkloadData) -> VersionedSkipMap {
   let map: VersionedSkipMap = Builder::new(arena_capacity_for(data.rand_keys.len()))
     .with_seed(SEED_DEFAULT)
@@ -315,6 +367,13 @@ pub fn run_skl_get_hit(map: &SkipMap, data: &WorkloadData) -> u64 {
     acc = acc.wrapping_add(fold_bytes(ent.value()));
   }
   black_box(acc)
+}
+
+/// Goes through a whole map and looks whether it is damaged.
+#[inline(never)]
+pub fn run_skl_check(map: &SkipMap) -> u64 {
+  let state = map.check().expect("nothing is damaged");
+  map.len() as u64 ^ (state as u64) << 32
 }
 
 /// Looks up the keys of `run_skl_get_hit`, eight at a time.

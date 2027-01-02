@@ -14,6 +14,7 @@ mod driver {
   use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    cmp::Ordering as CmpOrdering,
     env,
     hint::black_box,
     ops::Bound,
@@ -21,12 +22,15 @@ mod driver {
     sync::atomic::{AtomicBool, Ordering},
   };
 
-  use skl::{__list::Bytes, versioned::SkipMap as VersionedSkipMap, SkipMap};
+  use skl::{
+    __list::Bytes, unsync::SkipMap as UnsyncSkipMap, versioned::SkipMap as VersionedSkipMap,
+    Ascend, Builder, By, Comparator, Equivalentor, Expires, Invalid, Out, SkipMap, Stored,
+  };
 
   use super::common::{
-    build_mvcc_fixture, build_skl_fixture, run_skl_get_hit, run_skl_get_miss, run_skl_insert,
-    run_skl_mvcc_get_hit, run_skl_mvcc_insert, run_skl_range_scan, splitmix64, SplitMix64,
-    WorkloadData,
+    arena_capacity_for, build_mvcc_fixture, build_skl_fixture, fold_bytes, fold_ordered_entry,
+    rand_key, run_skl_get_hit, run_skl_get_miss, run_skl_mvcc_get_hit, run_skl_range_scan,
+    splitmix64, value_for, SplitMix64, WorkloadData, KEY_LEN, SEED_DEFAULT, VAL_LEN,
   };
 
   const INSERT_N: usize = 512;
@@ -34,7 +38,56 @@ mod driver {
   const READ_QUERY_N: usize = 256;
   const RANGE_WINDOWS_N: usize = 16;
   const RANGE_WIDTH: usize = 64;
+  const SHORT_RANGE_WIDTH: usize = 10;
+  const MVCC_MULTI_KEYS: usize = 1_024;
+  const MVCC_MULTI_VERSIONS: u64 = 4;
+  const REMOVE_BATCH: usize = 32;
+  const WRITE_POOL: usize = 256;
+  const REMOVE_MAP_N: usize = WRITE_POOL * REMOVE_BATCH;
+  const EXPIRY_TS: u64 = 1_700_000_000;
   const WARMUP_ITERS: usize = 4;
+
+  struct LeU64;
+
+  impl Stored for LeU64 {
+    type View<'a> = u64;
+    const ORDERED: bool = false;
+
+    #[inline]
+    fn size(_: &u64) -> usize {
+      8
+    }
+
+    #[inline]
+    fn encode(value: &u64, mut out: Out<'_>) -> Result<(), Invalid> {
+      out.put(&value.to_le_bytes())
+    }
+
+    #[inline]
+    fn decode(bytes: &[u8]) -> Result<u64, Invalid> {
+      bytes
+        .try_into()
+        .map(u64::from_le_bytes)
+        .map_err(|_| Invalid::new("expected 8 bytes"))
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  struct ReverseU64;
+
+  impl Equivalentor<u64> for ReverseU64 {
+    #[inline]
+    fn equivalent(&self, key: u64, query: u64) -> bool {
+      key == query
+    }
+  }
+
+  impl Comparator<u64> for ReverseU64 {
+    #[inline]
+    fn compare(&self, key: u64, query: u64) -> CmpOrdering {
+      query.cmp(&key)
+    }
+  }
 
   /// Disables thread-local bookkeeping outside `--alloc` measurement windows so Callgrind runs pay
   /// only a single relaxed atomic load on allocations and never touch TLS.
@@ -175,6 +228,22 @@ mod driver {
     GetMiss,
     RangeScan,
     MvccGetHit,
+    InsertOverwrite,
+    GetOrInsert,
+    RemoveHit,
+    RemoveMiss,
+    RangeShort,
+    ScanBack,
+    Seek,
+    FirstLast,
+    CustomComparator,
+    ExpiresLive,
+    ExpiresExpired,
+    MvccGetOld,
+    MvccMultiScan,
+    UnsyncGet,
+    UnsyncInsert,
+    UnsyncScan,
     List {
       shape: ListShape,
       versions: bool,
@@ -238,17 +307,17 @@ mod driver {
     Case {
       name: "seq_insert",
       kind: CaseKind::SeqInsert,
-      expect_zero_alloc: false,
+      expect_zero_alloc: true,
     },
     Case {
       name: "rand_insert",
       kind: CaseKind::RandInsert,
-      expect_zero_alloc: false,
+      expect_zero_alloc: true,
     },
     Case {
       name: "mvcc_insert",
       kind: CaseKind::MvccInsert,
-      expect_zero_alloc: false,
+      expect_zero_alloc: true,
     },
     Case {
       name: "get_hit",
@@ -268,6 +337,86 @@ mod driver {
     Case {
       name: "mvcc_get_hit",
       kind: CaseKind::MvccGetHit,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "insert_overwrite",
+      kind: CaseKind::InsertOverwrite,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "get_or_insert",
+      kind: CaseKind::GetOrInsert,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "remove_hit",
+      kind: CaseKind::RemoveHit,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "remove_miss",
+      kind: CaseKind::RemoveMiss,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "range_short",
+      kind: CaseKind::RangeShort,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "scan_back",
+      kind: CaseKind::ScanBack,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "seek",
+      kind: CaseKind::Seek,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "first_last",
+      kind: CaseKind::FirstLast,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "custom_comparator",
+      kind: CaseKind::CustomComparator,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "expires_live",
+      kind: CaseKind::ExpiresLive,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "expires_expired",
+      kind: CaseKind::ExpiresExpired,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "mvcc_get_old",
+      kind: CaseKind::MvccGetOld,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "mvcc_multi_scan",
+      kind: CaseKind::MvccMultiScan,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "unsync_get",
+      kind: CaseKind::UnsyncGet,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "unsync_insert",
+      kind: CaseKind::UnsyncInsert,
+      expect_zero_alloc: true,
+    },
+    Case {
+      name: "unsync_scan",
+      kind: CaseKind::UnsyncScan,
       expect_zero_alloc: true,
     },
     list_case!(
@@ -623,40 +772,274 @@ mod driver {
     }
   }
 
+  #[inline(never)]
+  fn run_insert_into(map: &SkipMap, keys: &[[u8; KEY_LEN]], values: &[[u8; VAL_LEN]]) -> u64 {
+    for (k, v) in keys.iter().zip(values.iter()) {
+      map
+        .insert(k.as_slice(), v.as_slice())
+        .expect("insert into pre-allocated SkipMap");
+    }
+    let first = map.get(keys[0].as_slice()).expect("first key must exist");
+    let last = map
+      .get(keys[keys.len() - 1].as_slice())
+      .expect("last key must exist");
+    let checksum = (map.len() as u64)
+      ^ fold_bytes(first.value()).rotate_left(11)
+      ^ fold_bytes(last.value()).rotate_left(23);
+    black_box(checksum)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn populate_skl(map: &SkipMap, entries: impl Iterator<Item = ([u8; KEY_LEN], [u8; VAL_LEN])>) {
+    for (k, v) in entries {
+      map
+        .insert(k.as_slice(), v.as_slice())
+        .expect("populate SkipMap fixture");
+    }
+  }
+
+  #[inline(always)]
+  fn run_mvcc_insert_into(
+    map: &VersionedSkipMap,
+    keys: &[[u8; KEY_LEN]],
+    versions_per_key: u64,
+  ) -> u64 {
+    for ver in 1..=versions_per_key {
+      for (idx, k) in keys.iter().enumerate() {
+        let val = value_for(idx as u64, ver);
+        map
+          .insert(ver, k.as_slice(), val.as_slice())
+          .expect("insert into pre-allocated versioned SkipMap");
+      }
+    }
+    let latest = map
+      .at(versions_per_key)
+      .get(keys[0].as_slice())
+      .expect("latest version must exist");
+    let checksum = (map.len() as u64)
+      ^ latest.version().rotate_left(7)
+      ^ fold_bytes(latest.value()).rotate_left(19);
+    black_box(checksum)
+  }
+
+  #[inline(always)]
+  fn run_get_or_insert_into(
+    map: &SkipMap,
+    keys: &[[u8; KEY_LEN]],
+    values: &[[u8; VAL_LEN]],
+  ) -> u64 {
+    let half = keys.len() / 2;
+    for (k, v) in keys[..half].iter().zip(values[..half].iter()) {
+      let prev = map
+        .get_or_insert(k.as_slice(), v.as_slice())
+        .expect("get_or_insert into pre-allocated SkipMap");
+      assert!(prev.is_none());
+    }
+    let mut acc = 0u64;
+    for (k, v) in keys[..half].iter().zip(values[..half].iter()) {
+      let existing = map
+        .get_or_insert(k.as_slice(), v.as_slice())
+        .expect("get_or_insert existing key")
+        .expect("existing entry must be kept");
+      acc = acc.wrapping_add(fold_bytes(existing.value()));
+    }
+    black_box(acc ^ (map.len() as u64))
+  }
+
+  #[inline(always)]
+  fn run_unsync_insert_into(
+    map: &UnsyncSkipMap,
+    keys: &[[u8; KEY_LEN]],
+    values: &[[u8; VAL_LEN]],
+  ) -> u64 {
+    for (k, v) in keys.iter().zip(values.iter()) {
+      map
+        .insert(k.as_slice(), v.as_slice())
+        .expect("insert into pre-allocated unsync SkipMap");
+    }
+    let first = map.get(keys[0].as_slice()).expect("first key must exist");
+    let last = map
+      .get(keys[keys.len() - 1].as_slice())
+      .expect("last key must exist");
+    let checksum = (map.len() as u64)
+      ^ fold_bytes(first.value()).rotate_left(11)
+      ^ fold_bytes(last.value()).rotate_left(23);
+    black_box(checksum)
+  }
+
   /// Per-case prebuilt fixture so single-case Callgrind invocations avoid constructing unrelated
-  /// maps before the counted loop.
+  /// maps before the counted loop and never allocate backing arenas inside counted iterations.
   enum Fixture {
-    Insert(WorkloadData),
-    MvccInsert(WorkloadData),
+    InsertPool {
+      data: WorkloadData,
+      maps: Vec<SkipMap>,
+      next: Cell<usize>,
+    },
+    MvccInsertPool {
+      data: WorkloadData,
+      maps: Vec<VersionedSkipMap>,
+      next: Cell<usize>,
+    },
+    UnsyncInsertPool {
+      data: WorkloadData,
+      maps: Vec<UnsyncSkipMap>,
+      next: Cell<usize>,
+    },
     Read {
       data: WorkloadData,
       map: SkipMap,
+    },
+    RemoveHit {
+      keys: Vec<[u8; KEY_LEN]>,
+      map: SkipMap,
+      next: Cell<usize>,
     },
     MvccRead {
       data: WorkloadData,
       map: VersionedSkipMap,
     },
-    ListInsert(ListData),
+    CustomComparator {
+      keys: Vec<u64>,
+      queries: Vec<usize>,
+      map: SkipMap<LeU64, u64, By<ReverseU64>>,
+    },
+    ExpiresRead {
+      data: WorkloadData,
+      map: SkipMap<[u8], [u8], Ascend, Expires>,
+    },
+    UnsyncRead {
+      data: WorkloadData,
+      map: UnsyncSkipMap,
+    },
+    ListInsert {
+      data: ListData,
+      work: ListWork,
+    },
     ListRead {
       data: ListData,
       map: Bytes<false>,
+      work: ListWork,
       expected: u64,
     },
     ListReadVersions {
       data: ListData,
       map: Bytes<true>,
+      work: ListWork,
       expected: u64,
     },
   }
 
   impl Fixture {
-    fn build(kind: CaseKind) -> Self {
+    #[cold]
+    #[inline(never)]
+    fn build(kind: CaseKind, pool_size: usize) -> Self {
       match kind {
-        CaseKind::SeqInsert | CaseKind::RandInsert => {
-          Self::Insert(WorkloadData::generate(INSERT_N, 1, 1, 1))
+        CaseKind::SeqInsert | CaseKind::RandInsert | CaseKind::GetOrInsert => {
+          let data = WorkloadData::generate(INSERT_N, 1, 1, 1);
+          let cap = arena_capacity_for(INSERT_N);
+          let maps = (0..pool_size)
+            .map(|_| {
+              Builder::new(cap)
+                .with_seed(SEED_DEFAULT)
+                .alloc::<SkipMap>()
+                .expect("pre-allocate SkipMap")
+            })
+            .collect();
+          Self::InsertPool {
+            data,
+            maps,
+            next: Cell::new(0),
+          }
         }
-        CaseKind::MvccInsert => Self::MvccInsert(WorkloadData::generate(INSERT_N / 2, 1, 1, 1)),
-        CaseKind::GetHit | CaseKind::GetMiss | CaseKind::RangeScan => {
+        CaseKind::MvccInsert => {
+          let key_count = INSERT_N / 2;
+          let data = WorkloadData::generate(key_count, 1, 1, 1);
+          let cap = arena_capacity_for(key_count * 2);
+          let maps = (0..pool_size)
+            .map(|_| {
+              Builder::new(cap)
+                .with_seed(SEED_DEFAULT)
+                .alloc::<VersionedSkipMap>()
+                .expect("pre-allocate versioned SkipMap")
+            })
+            .collect();
+          Self::MvccInsertPool {
+            data,
+            maps,
+            next: Cell::new(0),
+          }
+        }
+        CaseKind::UnsyncInsert => {
+          let data = WorkloadData::generate(INSERT_N, 1, 1, 1);
+          let cap = arena_capacity_for(INSERT_N);
+          let maps = (0..pool_size)
+            .map(|_| {
+              Builder::new(cap)
+                .with_seed(SEED_DEFAULT)
+                .alloc::<UnsyncSkipMap>()
+                .expect("pre-allocate unsync SkipMap")
+            })
+            .collect();
+          Self::UnsyncInsertPool {
+            data,
+            maps,
+            next: Cell::new(0),
+          }
+        }
+        CaseKind::InsertOverwrite => {
+          let data = WorkloadData::generate(READ_MAP_N, READ_QUERY_N, 1, 1);
+          let overwrite_bytes = pool_size * READ_QUERY_N * (VAL_LEN + 16);
+          let cap = arena_capacity_for(READ_MAP_N) + (overwrite_bytes as u32);
+          let map: SkipMap = Builder::new(cap)
+            .with_seed(SEED_DEFAULT)
+            .alloc()
+            .expect("allocate overwrite SkipMap");
+          populate_skl(
+            &map,
+            data
+              .rand_keys
+              .iter()
+              .copied()
+              .zip(data.values.iter().copied()),
+          );
+          Self::Read { data, map }
+        }
+        CaseKind::RemoveHit => {
+          let mut keys = Vec::with_capacity(REMOVE_MAP_N);
+          let map: SkipMap = Builder::new(arena_capacity_for(REMOVE_MAP_N))
+            .with_seed(SEED_DEFAULT)
+            .alloc()
+            .expect("allocate remove_hit SkipMap");
+          for idx in 0..REMOVE_MAP_N {
+            keys.push(rand_key(idx as u64));
+          }
+          populate_skl(
+            &map,
+            keys
+              .iter()
+              .enumerate()
+              .map(|(idx, &k)| (k, value_for((idx % REMOVE_BATCH) as u64, 1))),
+          );
+          Self::RemoveHit {
+            keys,
+            map,
+            next: Cell::new(0),
+          }
+        }
+        CaseKind::RangeShort => {
+          let data =
+            WorkloadData::generate(READ_MAP_N, READ_QUERY_N, RANGE_WINDOWS_N, SHORT_RANGE_WIDTH);
+          let map = build_skl_fixture(&data);
+          Self::Read { data, map }
+        }
+        CaseKind::GetHit
+        | CaseKind::GetMiss
+        | CaseKind::RangeScan
+        | CaseKind::RemoveMiss
+        | CaseKind::ScanBack
+        | CaseKind::Seek
+        | CaseKind::FirstLast => {
           let data = WorkloadData::generate(READ_MAP_N, READ_QUERY_N, RANGE_WINDOWS_N, RANGE_WIDTH);
           let map = build_skl_fixture(&data);
           Self::Read { data, map }
@@ -665,6 +1048,73 @@ mod driver {
           let data = WorkloadData::generate(READ_MAP_N, READ_QUERY_N, RANGE_WINDOWS_N, RANGE_WIDTH);
           let map = build_mvcc_fixture(&data);
           Self::MvccRead { data, map }
+        }
+        CaseKind::MvccGetOld | CaseKind::MvccMultiScan => {
+          let data =
+            WorkloadData::generate(MVCC_MULTI_KEYS, READ_QUERY_N, RANGE_WINDOWS_N, RANGE_WIDTH);
+          let total_entries = MVCC_MULTI_KEYS * (MVCC_MULTI_VERSIONS as usize);
+          let map: VersionedSkipMap = Builder::new(arena_capacity_for(total_entries))
+            .with_seed(SEED_DEFAULT)
+            .alloc()
+            .expect("allocate multi-version SkipMap");
+          for ver in 1..=MVCC_MULTI_VERSIONS {
+            for (idx, k) in data.rand_keys.iter().enumerate() {
+              let val = value_for(idx as u64, ver);
+              map
+                .insert(ver, k.as_slice(), val.as_slice())
+                .expect("populate multi-version SkipMap");
+            }
+          }
+          Self::MvccRead { data, map }
+        }
+        CaseKind::CustomComparator => {
+          let mut keys = Vec::with_capacity(READ_MAP_N);
+          let map: SkipMap<LeU64, u64, By<ReverseU64>> =
+            Builder::with_comparator(arena_capacity_for(READ_MAP_N), By(ReverseU64))
+              .with_seed(SEED_DEFAULT)
+              .alloc()
+              .expect("allocate custom comparator SkipMap");
+          for i in 0..READ_MAP_N {
+            let k = splitmix64((i as u64).wrapping_add(1));
+            let v = splitmix64(k ^ 0x9e37_79b9_7f4a_7c15);
+            map
+              .insert(k, v)
+              .expect("populate custom comparator SkipMap");
+            keys.push(k);
+          }
+          let mut rng = SplitMix64::new(SEED_DEFAULT ^ 0x4355_5354_4f4d_0001);
+          let mut queries = Vec::with_capacity(READ_QUERY_N);
+          for _ in 0..READ_QUERY_N {
+            queries.push(rng.next_usize(READ_MAP_N));
+          }
+          Self::CustomComparator { keys, queries, map }
+        }
+        CaseKind::ExpiresLive | CaseKind::ExpiresExpired => {
+          let data = WorkloadData::generate(READ_MAP_N, READ_QUERY_N, 1, 1);
+          let map: SkipMap<[u8], [u8], Ascend, Expires> =
+            Builder::new(arena_capacity_for(READ_MAP_N) + (READ_MAP_N as u32) * 16)
+              .with_seed(SEED_DEFAULT)
+              .alloc()
+              .expect("allocate Expires SkipMap");
+          for (k, v) in data.rand_keys.iter().zip(data.values.iter()) {
+            map
+              .insert_with_trailer(k.as_slice(), v.as_slice(), Expires::at(EXPIRY_TS))
+              .expect("populate Expires SkipMap");
+          }
+          Self::ExpiresRead { data, map }
+        }
+        CaseKind::UnsyncGet | CaseKind::UnsyncScan => {
+          let data = WorkloadData::generate(READ_MAP_N, READ_QUERY_N, RANGE_WINDOWS_N, RANGE_WIDTH);
+          let map: UnsyncSkipMap = Builder::new(arena_capacity_for(READ_MAP_N))
+            .with_seed(SEED_DEFAULT)
+            .alloc()
+            .expect("allocate unsync SkipMap");
+          for (k, v) in data.rand_keys.iter().zip(data.values.iter()) {
+            map
+              .insert(k.as_slice(), v.as_slice())
+              .expect("populate unsync SkipMap");
+          }
+          Self::UnsyncRead { data, map }
         }
         CaseKind::List {
           shape,
@@ -680,7 +1130,7 @@ mod driver {
             },
           );
           if work.is_insert() {
-            Self::ListInsert(data)
+            Self::ListInsert { data, work }
           } else {
             let expected = data.expected(work);
             if versions {
@@ -688,6 +1138,7 @@ mod driver {
               Self::ListReadVersions {
                 data,
                 map,
+                work,
                 expected,
               }
             } else {
@@ -695,6 +1146,7 @@ mod driver {
               Self::ListRead {
                 data,
                 map,
+                work,
                 expected,
               }
             }
@@ -705,63 +1157,423 @@ mod driver {
   }
 
   #[inline(never)]
-  fn run_once(kind: CaseKind, fixture: &Fixture) -> u64 {
-    match (kind, fixture) {
-      (CaseKind::SeqInsert, Fixture::Insert(data)) => {
-        run_skl_insert(black_box(&data.seq_keys), black_box(&data.values))
+  fn run_seq_insert(fixture: &Fixture) -> u64 {
+    let Fixture::InsertPool { data, maps, next } = fixture else {
+      unreachable!();
+    };
+    let slot = next.get();
+    next.set(slot + 1);
+    run_insert_into(
+      black_box(&maps[slot]),
+      black_box(&data.seq_keys),
+      black_box(&data.values),
+    )
+  }
+
+  #[inline(never)]
+  fn run_rand_insert(fixture: &Fixture) -> u64 {
+    let Fixture::InsertPool { data, maps, next } = fixture else {
+      unreachable!();
+    };
+    let slot = next.get();
+    next.set(slot + 1);
+    run_insert_into(
+      black_box(&maps[slot]),
+      black_box(&data.rand_keys),
+      black_box(&data.values),
+    )
+  }
+
+  #[inline(never)]
+  fn run_get_or_insert(fixture: &Fixture) -> u64 {
+    let Fixture::InsertPool { data, maps, next } = fixture else {
+      unreachable!();
+    };
+    let slot = next.get();
+    next.set(slot + 1);
+    run_get_or_insert_into(
+      black_box(&maps[slot]),
+      black_box(&data.rand_keys),
+      black_box(&data.values),
+    )
+  }
+
+  #[inline(never)]
+  fn run_mvcc_insert(fixture: &Fixture) -> u64 {
+    let Fixture::MvccInsertPool { data, maps, next } = fixture else {
+      unreachable!();
+    };
+    let slot = next.get();
+    next.set(slot + 1);
+    run_mvcc_insert_into(black_box(&maps[slot]), black_box(&data.rand_keys), 2)
+  }
+
+  #[inline(never)]
+  fn run_unsync_insert(fixture: &Fixture) -> u64 {
+    let Fixture::UnsyncInsertPool { data, maps, next } = fixture else {
+      unreachable!();
+    };
+    let slot = next.get();
+    next.set(slot + 1);
+    run_unsync_insert_into(
+      black_box(&maps[slot]),
+      black_box(&data.rand_keys),
+      black_box(&data.values),
+    )
+  }
+
+  #[inline(never)]
+  fn run_get_hit(fixture: &Fixture) -> u64 {
+    let Fixture::Read { data, map } = fixture else {
+      unreachable!();
+    };
+    run_skl_get_hit(black_box(map), black_box(data))
+  }
+
+  #[inline(never)]
+  fn run_get_miss(fixture: &Fixture) -> u64 {
+    let Fixture::Read { data, map } = fixture else {
+      unreachable!();
+    };
+    let misses = run_skl_get_miss(black_box(map), black_box(data));
+    assert_eq!(misses as usize, READ_QUERY_N);
+    misses
+  }
+
+  #[inline(never)]
+  fn run_range_scan(fixture: &Fixture) -> u64 {
+    let Fixture::Read { data, map } = fixture else {
+      unreachable!();
+    };
+    run_skl_range_scan(black_box(map), black_box(data))
+  }
+
+  #[inline(never)]
+  fn run_insert_overwrite(fixture: &Fixture) -> u64 {
+    let Fixture::Read { data, map } = fixture else {
+      unreachable!();
+    };
+    let map = black_box(map);
+    let data = black_box(data);
+    let mut acc = 0u64;
+    for &idx in &data.hit_queries {
+      let prev = map
+        .insert(data.rand_keys[idx].as_slice(), data.values[idx].as_slice())
+        .expect("overwrite existing key")
+        .expect("existing entry must be returned");
+      acc = acc.wrapping_add(fold_bytes(prev.value()));
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_remove_hit(fixture: &Fixture) -> u64 {
+    let Fixture::RemoveHit { keys, map, next } = fixture else {
+      unreachable!();
+    };
+    let batch = next.get();
+    next.set(batch + 1);
+    let start = batch * REMOVE_BATCH;
+    let map = black_box(map);
+    let slice = black_box(&keys[start..start + REMOVE_BATCH]);
+    let mut acc = 0u64;
+    for k in slice {
+      let removed = map
+        .remove(k.as_slice())
+        .expect("present key must be removed");
+      acc = acc.wrapping_add(fold_bytes(removed.value()));
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_remove_miss(fixture: &Fixture) -> u64 {
+    let Fixture::Read { data, map } = fixture else {
+      unreachable!();
+    };
+    let map = black_box(map);
+    let data = black_box(data);
+    let mut misses = 0u64;
+    for &idx in &data.miss_queries {
+      if map.remove(data.miss_keys[idx].as_slice()).is_none() {
+        misses += 1;
       }
-      (CaseKind::RandInsert, Fixture::Insert(data)) => {
-        run_skl_insert(black_box(&data.rand_keys), black_box(&data.values))
+    }
+    assert_eq!(misses as usize, READ_QUERY_N);
+    black_box(misses)
+  }
+
+  #[inline(never)]
+  fn run_scan_back(fixture: &Fixture) -> u64 {
+    let Fixture::Read { data, map } = fixture else {
+      unreachable!();
+    };
+    let map = black_box(map);
+    let data = black_box(data);
+    let mut acc = 0u64;
+    for (lo, hi) in &data.range_windows {
+      for ent in map.range(lo.as_slice()..hi.as_slice()).rev() {
+        acc = fold_ordered_entry(acc, ent.key(), ent.value());
       }
-      (CaseKind::MvccInsert, Fixture::MvccInsert(data)) => {
-        run_skl_mvcc_insert(black_box(&data.rand_keys), 2)
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_seek(fixture: &Fixture) -> u64 {
+    let Fixture::Read { data, map } = fixture else {
+      unreachable!();
+    };
+    let map = black_box(map);
+    let data = black_box(data);
+    let mut iter = map.iter();
+    let half = data.miss_queries.len() / 2;
+    let mut acc = 0u64;
+    for &idx in &data.miss_queries[..half] {
+      let k = data.miss_keys[idx].as_slice();
+      if let Some(ent) = iter.seek_lower_bound(Bound::Included(k)) {
+        acc = acc.wrapping_add(fold_bytes(ent.value()));
       }
-      (CaseKind::GetHit, Fixture::Read { data, map }) => {
-        run_skl_get_hit(black_box(map), black_box(data))
+    }
+    for &idx in &data.miss_queries[half..] {
+      let k = data.miss_keys[idx].as_slice();
+      if let Some(ent) = iter.seek_upper_bound(Bound::Included(k)) {
+        acc = acc.wrapping_add(fold_bytes(ent.value()));
       }
-      (CaseKind::GetMiss, Fixture::Read { data, map }) => {
-        let misses = run_skl_get_miss(black_box(map), black_box(data));
-        assert_eq!(misses as usize, READ_QUERY_N);
-        misses
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_first_last(fixture: &Fixture) -> u64 {
+    let Fixture::Read { map, .. } = fixture else {
+      unreachable!();
+    };
+    let mut acc = 0u64;
+    for _ in 0..READ_QUERY_N {
+      let m = black_box(map);
+      let first = m.first().expect("first entry must exist");
+      let last = m.last().expect("last entry must exist");
+      acc = fold_ordered_entry(acc, first.key(), first.value());
+      acc = fold_ordered_entry(acc, last.key(), last.value());
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_custom_comparator(fixture: &Fixture) -> u64 {
+    let Fixture::CustomComparator { keys, queries, map } = fixture else {
+      unreachable!();
+    };
+    let map = black_box(map);
+    let keys = black_box(keys);
+    let queries = black_box(queries);
+    let mut acc = 0u64;
+    for &idx in queries {
+      let ent = map
+        .get(keys[idx])
+        .expect("custom comparator key must exist");
+      acc = acc.wrapping_add(ent.value());
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_expires_live(fixture: &Fixture) -> u64 {
+    let Fixture::ExpiresRead { data, map } = fixture else {
+      unreachable!();
+    };
+    let view = black_box(map).valid_at(EXPIRY_TS - 1);
+    let data = black_box(data);
+    let mut acc = 0u64;
+    for &idx in &data.hit_queries {
+      let ent = view
+        .get(data.rand_keys[idx].as_slice())
+        .expect("entry before expiry must be visible");
+      acc = acc.wrapping_add(fold_bytes(ent.value()));
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_expires_expired(fixture: &Fixture) -> u64 {
+    let Fixture::ExpiresRead { data, map } = fixture else {
+      unreachable!();
+    };
+    let view = black_box(map).valid_at(EXPIRY_TS);
+    let data = black_box(data);
+    let mut expired = 0u64;
+    for &idx in &data.hit_queries {
+      if view.get(data.rand_keys[idx].as_slice()).is_none() {
+        expired += 1;
       }
-      (CaseKind::RangeScan, Fixture::Read { data, map }) => {
-        run_skl_range_scan(black_box(map), black_box(data))
+    }
+    assert_eq!(expired as usize, READ_QUERY_N);
+    black_box(expired)
+  }
+
+  #[inline(never)]
+  fn run_mvcc_get_hit(fixture: &Fixture) -> u64 {
+    let Fixture::MvccRead { data, map } = fixture else {
+      unreachable!();
+    };
+    run_skl_mvcc_get_hit(black_box(map), black_box(data))
+  }
+
+  #[inline(never)]
+  fn run_mvcc_get_old(fixture: &Fixture) -> u64 {
+    let Fixture::MvccRead { data, map } = fixture else {
+      unreachable!();
+    };
+    let view = black_box(map).at(2);
+    let data = black_box(data);
+    let mut acc = 0u64;
+    for &idx in &data.hit_queries {
+      let ent = view
+        .get(data.rand_keys[idx].as_slice())
+        .expect("older version must be visible");
+      assert_eq!(ent.version(), 2);
+      acc = acc.wrapping_add(fold_bytes(ent.value()));
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_mvcc_multi_scan(fixture: &Fixture) -> u64 {
+    let Fixture::MvccRead { data, map } = fixture else {
+      unreachable!();
+    };
+    let view = black_box(map).at(3);
+    let data = black_box(data);
+    let mut acc = 0u64;
+    for (lo, hi) in &data.range_windows {
+      for ent in view.range(lo.as_slice()..hi.as_slice()) {
+        assert_eq!(ent.version(), 3);
+        acc = fold_ordered_entry(acc, ent.key(), ent.value());
       }
-      (CaseKind::MvccGetHit, Fixture::MvccRead { data, map }) => {
-        run_skl_mvcc_get_hit(black_box(map), black_box(data))
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_unsync_get(fixture: &Fixture) -> u64 {
+    let Fixture::UnsyncRead { data, map } = fixture else {
+      unreachable!();
+    };
+    let map = black_box(map);
+    let data = black_box(data);
+    let mut acc = 0u64;
+    for &idx in &data.hit_queries {
+      let ent = map
+        .get(data.rand_keys[idx].as_slice())
+        .expect("unsync hit query must find key");
+      acc = acc.wrapping_add(fold_bytes(ent.value()));
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_unsync_scan(fixture: &Fixture) -> u64 {
+    let Fixture::UnsyncRead { data, map } = fixture else {
+      unreachable!();
+    };
+    let map = black_box(map);
+    let data = black_box(data);
+    let mut acc = 0u64;
+    for (lo, hi) in &data.range_windows {
+      for ent in map.range(lo.as_slice()..hi.as_slice()) {
+        acc = fold_ordered_entry(acc, ent.key(), ent.value());
       }
-      (CaseKind::List { versions, work, .. }, Fixture::ListInsert(data)) => {
-        if versions {
-          list_insert::<true>(black_box(data), work)
-        } else {
-          list_insert::<false>(black_box(data), work)
-        }
-      }
-      (
-        CaseKind::List { work, .. },
-        Fixture::ListRead {
-          data,
-          map,
-          expected,
-        },
-      ) => {
-        let found = list_read(black_box(map), black_box(data), work);
-        assert_eq!(found, *expected);
-        found
-      }
-      (
-        CaseKind::List { work, .. },
-        Fixture::ListReadVersions {
-          data,
-          map,
-          expected,
-        },
-      ) => {
-        let found = list_read(black_box(map), black_box(data), work);
-        assert_eq!(found, *expected);
-        found
-      }
-      _ => unreachable!("fixture matches case kind"),
+    }
+    black_box(acc)
+  }
+
+  #[inline(never)]
+  fn run_list_insert_plain(fixture: &Fixture) -> u64 {
+    let Fixture::ListInsert { data, work } = fixture else {
+      unreachable!();
+    };
+    list_insert::<false>(black_box(data), *work)
+  }
+
+  #[inline(never)]
+  fn run_list_insert_mvcc(fixture: &Fixture) -> u64 {
+    let Fixture::ListInsert { data, work } = fixture else {
+      unreachable!();
+    };
+    list_insert::<true>(black_box(data), *work)
+  }
+
+  #[inline(never)]
+  fn run_list_read_plain(fixture: &Fixture) -> u64 {
+    let Fixture::ListRead {
+      data,
+      map,
+      work,
+      expected,
+    } = fixture
+    else {
+      unreachable!();
+    };
+    let found = list_read(black_box(map), black_box(data), *work);
+    assert_eq!(found, *expected);
+    found
+  }
+
+  #[inline(never)]
+  fn run_list_read_mvcc(fixture: &Fixture) -> u64 {
+    let Fixture::ListReadVersions {
+      data,
+      map,
+      work,
+      expected,
+    } = fixture
+    else {
+      unreachable!();
+    };
+    let found = list_read(black_box(map), black_box(data), *work);
+    assert_eq!(found, *expected);
+    found
+  }
+
+  fn runner_for(kind: CaseKind) -> fn(&Fixture) -> u64 {
+    match kind {
+      CaseKind::SeqInsert => run_seq_insert,
+      CaseKind::RandInsert => run_rand_insert,
+      CaseKind::MvccInsert => run_mvcc_insert,
+      CaseKind::GetHit => run_get_hit,
+      CaseKind::GetMiss => run_get_miss,
+      CaseKind::RangeScan | CaseKind::RangeShort => run_range_scan,
+      CaseKind::MvccGetHit => run_mvcc_get_hit,
+      CaseKind::InsertOverwrite => run_insert_overwrite,
+      CaseKind::GetOrInsert => run_get_or_insert,
+      CaseKind::RemoveHit => run_remove_hit,
+      CaseKind::RemoveMiss => run_remove_miss,
+      CaseKind::ScanBack => run_scan_back,
+      CaseKind::Seek => run_seek,
+      CaseKind::FirstLast => run_first_last,
+      CaseKind::CustomComparator => run_custom_comparator,
+      CaseKind::ExpiresLive => run_expires_live,
+      CaseKind::ExpiresExpired => run_expires_expired,
+      CaseKind::MvccGetOld => run_mvcc_get_old,
+      CaseKind::MvccMultiScan => run_mvcc_multi_scan,
+      CaseKind::UnsyncGet => run_unsync_get,
+      CaseKind::UnsyncInsert => run_unsync_insert,
+      CaseKind::UnsyncScan => run_unsync_scan,
+      CaseKind::List {
+        versions: false,
+        work,
+        ..
+      } if work.is_insert() => run_list_insert_plain,
+      CaseKind::List {
+        versions: true,
+        work,
+        ..
+      } if work.is_insert() => run_list_insert_mvcc,
+      CaseKind::List {
+        versions: false, ..
+      } => run_list_read_plain,
+      CaseKind::List { versions: true, .. } => run_list_read_mvcc,
     }
   }
 
@@ -774,9 +1586,10 @@ mod driver {
 
   fn check_cases() {
     for case in CASES {
-      let fixture = Fixture::build(case.kind);
-      let first = run_once(case.kind, &fixture);
-      let second = run_once(case.kind, &fixture);
+      let run = runner_for(case.kind);
+      let fixture = Fixture::build(case.kind, 2);
+      let first = run(&fixture);
+      let second = run(&fixture);
       if first == 0 || first != second {
         eprintln!(
           "icount check failed for `{}`: checksums ({first:#x}, {second:#x}) must be deterministic and non-zero",
@@ -794,12 +1607,13 @@ mod driver {
     let mut observed_alloc = false;
 
     for case in CASES {
-      let fixture = Fixture::build(case.kind);
+      let run = runner_for(case.kind);
+      let fixture = Fixture::build(case.kind, WARMUP_ITERS + 2);
       for _ in 0..WARMUP_ITERS {
-        black_box(run_once(case.kind, black_box(&fixture)));
+        black_box(run(black_box(&fixture)));
       }
-      let (sum1, stats1) = measure_alloc(|| run_once(case.kind, black_box(&fixture)));
-      let (sum2, stats2) = measure_alloc(|| run_once(case.kind, black_box(&fixture)));
+      let (sum1, stats1) = measure_alloc(|| run(black_box(&fixture)));
+      let (sum2, stats2) = measure_alloc(|| run(black_box(&fixture)));
       if sum1 == 0 || sum1 != sum2 {
         eprintln!(
           "icount alloc check failed for `{}`: checksum ({sum1:#x}, {sum2:#x}) must be deterministic and non-zero",
@@ -852,11 +1666,12 @@ mod driver {
     println!("{{");
     println!("  \"cases\": {{");
     for (idx, case) in targets.iter().enumerate() {
-      let fixture = Fixture::build(case.kind);
+      let run = runner_for(case.kind);
+      let fixture = Fixture::build(case.kind, WARMUP_ITERS + 1);
       for _ in 0..WARMUP_ITERS {
-        black_box(run_once(case.kind, black_box(&fixture)));
+        black_box(run(black_box(&fixture)));
       }
-      let (_, stats) = measure_alloc(|| run_once(case.kind, black_box(&fixture)));
+      let (_, stats) = measure_alloc(|| run(black_box(&fixture)));
       let comma = if idx + 1 < targets.len() { "," } else { "" };
       println!(
         "    \"{}\": {{\"alloc_count\": {}, \"alloc_bytes\": {}, \"peak_bytes\": {}}}{comma}",
@@ -869,13 +1684,23 @@ mod driver {
 
   fn run_counted(name: &str, iters: usize) {
     let case = find_case(name);
-    let fixture = Fixture::build(case.kind);
+    let run = runner_for(case.kind);
+    if WARMUP_ITERS + iters > WRITE_POOL {
+      eprintln!(
+        "iterations ({iters}) exceeds pre-allocated pool limit ({})",
+        WRITE_POOL - WARMUP_ITERS
+      );
+      process::exit(2);
+    }
+    // Use a fixed pool size independent of `iters` so k1/k2 Callgrind differencing cancels
+    // fixture construction and teardown identically across both runs.
+    let fixture = Fixture::build(case.kind, WRITE_POOL);
     for _ in 0..WARMUP_ITERS {
-      black_box(run_once(case.kind, black_box(&fixture)));
+      black_box(run(black_box(&fixture)));
     }
     let mut checksum = 0u64;
     for _ in 0..iters {
-      checksum = checksum.wrapping_add(black_box(run_once(case.kind, black_box(&fixture))));
+      checksum = checksum.wrapping_add(black_box(run(black_box(&fixture))));
     }
     black_box(checksum);
     // Fixed-width formatting keeps stdout length identical across k1 and k2 runs.

@@ -194,6 +194,7 @@ mod driver {
   enum ListShape {
     Random16,
     Shared24,
+    User,
   }
 
   #[derive(Clone, Copy)]
@@ -471,6 +472,15 @@ mod driver {
       InsertChunkedOrdered,
       false
     ),
+    list_case!("list_user_plain_get_hit", User, false, GetHit, true),
+    list_case!("list_user_plain_scan", User, false, Scan, true),
+    list_case!("list_user_plain_range", User, false, Range, true),
+    list_case!("list_user_plain_scan_back", User, false, ScanBack, true),
+    list_case!("list_user_mvcc_get_hit", User, true, GetHit, true),
+    list_case!("list_user_mvcc_scan", User, true, Scan, true),
+    list_case!("list_user_mvcc_range", User, true, Range, true),
+    list_case!("list_user_mvcc_scan_back", User, true, ScanBack, true),
+    list_case!("list_user_mvcc_range_short", User, true, RangeShort, true),
   ];
 
   struct ListData {
@@ -561,6 +571,7 @@ mod driver {
           .flat_map(|part| splitmix64(part).to_be_bytes())
           .collect()
       }
+      ListShape::User => format!("user:{:012}", 2 * i).into_bytes(),
     }
   }
 

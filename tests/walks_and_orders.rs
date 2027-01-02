@@ -115,13 +115,13 @@ fn filter_in_order<K: Copy>(
   ordered: &[(K, u64)],
   start: Bound<K>,
   end: Bound<K>,
-  cmp: impl Fn(K, K) -> Ordering,
+  cmp: impl Fn(&K, &K) -> Ordering,
 ) -> Vec<(K, u64)> {
   // Check whether the requested interval itself is inverted or empty.
   let empty = match (start, end) {
-    (Bound::Included(s), Bound::Included(e)) => cmp(s, e).is_gt(),
+    (Bound::Included(s), Bound::Included(e)) => cmp(&s, &e).is_gt(),
     (Bound::Included(s) | Bound::Excluded(s), Bound::Excluded(e))
-    | (Bound::Excluded(s), Bound::Included(e)) => !cmp(s, e).is_lt(),
+    | (Bound::Excluded(s), Bound::Included(e)) => !cmp(&s, &e).is_lt(),
     _ => false,
   };
   if empty {
@@ -133,13 +133,13 @@ fn filter_in_order<K: Copy>(
     .filter(|&(k, _)| {
       let ok_start = match start {
         Bound::Unbounded => true,
-        Bound::Included(s) => !cmp(k, s).is_lt(),
-        Bound::Excluded(s) => cmp(k, s).is_gt(),
+        Bound::Included(s) => !cmp(&k, &s).is_lt(),
+        Bound::Excluded(s) => cmp(&k, &s).is_gt(),
       };
       let ok_end = match end {
         Bound::Unbounded => true,
-        Bound::Included(e) => !cmp(k, e).is_gt(),
-        Bound::Excluded(e) => cmp(k, e).is_lt(),
+        Bound::Included(e) => !cmp(&k, &e).is_gt(),
+        Bound::Excluded(e) => cmp(&k, &e).is_lt(),
       };
       ok_start && ok_end
     })
@@ -588,7 +588,7 @@ macro_rules! walks_and_orders_suite {
           (Bound::Excluded(60), Bound::Included(20)),
           (Bound::Excluded(60), Bound::Excluded(20)),
         ] {
-          let window = filter_in_order(&ordered_down, r_start, r_end, |a, b| b.cmp(&a));
+          let window = filter_in_order(&ordered_down, r_start, r_end, |a, b| b.cmp(a));
           for &sb in &seek_bounds {
             let exp_fwd: Vec<(u64, u64)> = window
               .iter()

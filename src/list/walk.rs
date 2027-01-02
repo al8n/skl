@@ -201,7 +201,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
   }
 
   /// Returns the next entry from the back.
-  #[inline]
+  #[inline(always)]
   pub(crate) fn next_back<P: Probe>(
     &mut self,
     start: Option<&Edge<P>>,

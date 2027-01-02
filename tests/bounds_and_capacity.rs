@@ -82,14 +82,14 @@ macro_rules! unversioned_capacity_and_bounds {
         let rem_before = map.remaining();
         let len_before = map.len();
 
-        let huge_key = vec![b'k'; 70_000];
+        let large_key = vec![b'k'; 70_000];
         assert!(matches!(
-          map.insert(huge_key.as_slice(), b"v"),
-          Err(Error::KeyTooLarge { size: 70_000, .. })
+          map.insert(large_key.as_slice(), b"v"),
+          Err(Error::Full { needs, left }) if needs >= 70_000 && left == rem_before
         ));
         assert!(matches!(
-          map.get_or_insert(huge_key.as_slice(), b"v"),
-          Err(Error::KeyTooLarge { size: 70_000, .. })
+          map.get_or_insert(large_key.as_slice(), b"v"),
+          Err(Error::Full { needs, left }) if needs >= 70_000 && left == rem_before
         ));
 
         let mut called = false;
@@ -552,10 +552,10 @@ macro_rules! versioned_capacity_and_bounds {
         let rem_before = map.remaining();
         let len_before = map.len();
 
-        let huge_key = vec![b'k'; 70_000];
+        let large_key = vec![b'k'; 70_000];
         assert!(matches!(
-          map.insert(1, huge_key.as_slice(), b"v"),
-          Err(Error::KeyTooLarge { size: 70_000, .. })
+          map.insert(1, large_key.as_slice(), b"v"),
+          Err(Error::Full { needs, left }) if needs >= 70_000 && left == rem_before
         ));
 
         let mut called = false;

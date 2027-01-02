@@ -148,19 +148,14 @@ jobs:
           "$py" -B ci/bench/memtable_table.py --selftest
           "$py" -B ci/bench/summarize_matrix.py --selftest
 
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-bench-check-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-bench-check-
-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Cache cargo build and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-check-${{ matrix.label }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Compile all benchmarks
         env:
@@ -253,12 +248,24 @@ jobs:
           fi
 
       - name: Cache cargo registry
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-icount-reg-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-icount-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-icount-reg-
+
+      - name: Restore cargo registry
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-icount-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-icount-reg-
 
@@ -319,7 +326,7 @@ jobs:
   # ── Job 3: same-runner alternating ABBA Criterion comparison (dual-arch Linux) ──────────────
   ab:
     name: ab (${{ matrix.label }})
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -404,12 +411,24 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Cache cargo registry
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-ab-reg-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ab-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ab-reg-
+
+      - name: Restore cargo registry
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-ab-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-ab-reg-
 
@@ -553,12 +572,24 @@ jobs:
           rustc --version
 
       - name: Cache cargo registry
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-${{ runner.arch }}-matrix-reg-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-matrix-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-matrix-reg-
+
+      - name: Restore cargo registry
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-matrix-reg-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-matrix-reg-
 

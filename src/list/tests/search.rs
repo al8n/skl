@@ -8,7 +8,7 @@ use std::{collections::BTreeSet, vec::Vec};
 
 use crate::{
   list::{
-    node::{compare, Link, Node},
+    node::{Link, Node},
     order::code,
     search::Place,
     Ascend, Code, Descend, Entry, Key, List, Local, Memory, Order, Probe, Shared, Stand,
@@ -123,7 +123,6 @@ fn check_search<O: Order, M: Memory, const VERSIONS: bool>(
     let next = (index..rows.len()).find(on_level).map_or(tail, node);
     (prev, next)
   };
-  let shared = |a: Option<&[u8]>, b: &[u8]| a.map_or(0, |a| compare(a, b, 0).1);
   for stand in [Stand::Before, Stand::At(version), Stand::Behind] {
     let index = rows.iter().filter(|row| side(row, stand).is_lt()).count();
     let exact = rows.get(index).is_some_and(|row| side(row, stand).is_eq());
@@ -146,12 +145,12 @@ fn check_search<O: Order, M: Memory, const VERSIONS: bool>(
       }
     }
     for (level, place) in places {
-      let ((prev, prev_key), (next, next_key)) = wanted(index, level);
+      let ((prev, _), (next, next_key)) = wanted(index, level);
       assert_eq!((place.prev, place.next.to()), (prev, next), "level {level}");
-      assert_eq!(place.code, code(order, key, shared(prev_key, key)));
+      assert_eq!(place.code, code(order, key));
       // SAFETY: The node is on this level.
       assert_eq!(place.old, unsafe { list.next(prev, level) });
-      let next_code = next_key.map_or(Code::END, |next| code(order, next, shared(Some(key), next)));
+      let next_code = next_key.map_or(Code::END, |next| code(order, next));
       assert_eq!(place.next, Link::new(next, next_code));
       assert_eq!(place.hit, next_key == Some(key));
     }
@@ -225,7 +224,6 @@ fn nothing_is_found_in_an_empty_list() {
 /// Writes down the keys that it is compared with.
 struct Asked<'a, O> {
   probe: Key<'a, O>,
-  key: &'a [u8],
   asked: RefCell<Vec<Vec<u8>>>,
 }
 
@@ -234,17 +232,13 @@ impl<O: Order> Probe for Asked<'_, O> {
     self.probe.same(key)
   }
 
-  fn code(&self, shared: u32) -> Code {
-    self.probe.code(shared)
+  fn code(&self) -> Code {
+    self.probe.code()
   }
 
-  fn compare(&self, key: &[u8], known: u32) -> (Ordering, u32) {
-    if O::BYTES.is_some() {
-      let (_, shared) = compare(key, self.key, 0);
-      assert!(known <= shared, "{key:x?} and {:x?}", self.key);
-    }
+  fn compare(&self, key: &[u8]) -> Ordering {
     self.asked.borrow_mut().push(key.to_vec());
-    self.probe.compare(key, known)
+    self.probe.compare(key)
   }
 }
 
@@ -262,7 +256,6 @@ fn comparisons<O: Order + Copy>(order: O, keys: &BTreeSet<Vec<u8>>) -> f64 {
     }
     let probe = Asked {
       probe: Key::new(&key, &order),
-      key: &key,
       asked: RefCell::new(Vec::new()),
     };
     assert_eq!(list.get(&probe, 0).is_some(), keys.contains(&key));
@@ -289,19 +282,6 @@ fn a_search_seldom_compares() {
   assert!(
     taken < 1.1,
     "{taken} comparisons for random keys, turned round"
-  );
-
-  // A thousand keys have the first 24 bytes in common.
-  let keys: BTreeSet<Vec<u8>> = (0..entries)
-    .map(|i| {
-      let group = splitmix64(i / 1_000 + 1);
-      bytes(&[group, !group, group, splitmix64(i + 1)])
-    })
-    .collect();
-  let taken = comparisons(Ascend, &keys);
-  assert!(
-    taken < 4.0,
-    "{taken} comparisons for keys with a common start"
   );
 
   // Without codes every new node is compared, but none twice: `comparisons` looks after that.

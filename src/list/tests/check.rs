@@ -164,8 +164,6 @@ fn every_damage_is_found() {
 ///
 /// # Safety
 /// Both are entries of the list, and the first stands before the second.
-unsafe fn relink(list: &List<Ascend, Local, true>, from: Node, to: Node) -> Link {
-  let (from, key) = (list.key(from), list.key(to));
-  let (_, shared) = crate::list::node::compare(from, key, 0);
-  Link::new(to, crate::list::order::code(&Ascend, key, shared))
+unsafe fn relink(list: &List<Ascend, Local, true>, _from: Node, to: Node) -> Link {
+  Link::new(to, crate::list::order::code(&Ascend, list.key(to)))
 }

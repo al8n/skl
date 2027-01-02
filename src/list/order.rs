@@ -5,7 +5,7 @@ use core::cmp;
 pub(crate) use keyway::{Ascend, Descend, Order};
 use keyway::{Comparator, Equivalentor};
 
-use super::node::{compare, Code, Direction};
+use super::node::{Code, Direction};
 
 /// What a link can decide for this comparator.
 ///
@@ -65,13 +65,11 @@ pub(crate) trait Probe {
   /// Whether `code` says where the probe stands. If not, every step asks `compare`.
   const CODED: bool = true;
 
-  /// The code of the key relative to one that stands before it and has `shared` columns in common
-  /// with it.
-  fn code(&self, shared: u32) -> Code;
+  /// The code of the key.
+  fn code(&self) -> Code;
 
-  /// Returns on which side of the probe a key of the list stands, and how many columns both have in
-  /// common. At least `known` are known to be the same.
-  fn compare(&self, key: &[u8], known: u32) -> (cmp::Ordering, u32);
+  /// Returns on which side of the probe a key of the list stands.
+  fn compare(&self, key: &[u8]) -> cmp::Ordering;
 
   /// Whether a key behind the probe is equivalent to it, when equivalence is coarser.
   fn same(&self, key: &[u8]) -> bool;
@@ -93,20 +91,13 @@ impl<'a, O> Key<'a, O> {
 
 impl<O: Policy> Probe for Key<'_, O> {
   #[inline(always)]
-  fn code(&self, shared: u32) -> Code {
-    code(self.order, self.bytes, shared)
+  fn code(&self) -> Code {
+    code(self.order, self.bytes)
   }
 
   #[inline(always)]
-  fn compare(&self, key: &[u8], known: u32) -> (cmp::Ordering, u32) {
-    match O::DIRECTION {
-      Some(Direction::Up) => compare(key, self.bytes, known),
-      Some(Direction::Down) => {
-        let (side, shared) = compare(key, self.bytes, known);
-        (side.reverse(), shared)
-      }
-      None => (self.order.compare(key, self.bytes), 0),
-    }
+  fn compare(&self, key: &[u8]) -> cmp::Ordering {
+    self.order.compare(key, self.bytes)
   }
 
   #[inline(always)]
@@ -115,12 +106,8 @@ impl<O: Policy> Probe for Key<'_, O> {
   }
 }
 
-/// The code of a key relative to one that stands before it and has `shared` columns in common with
-/// it.
+/// The code of a key under `order`.
 #[inline(always)]
-pub(super) fn code<O: Policy>(order: &O, key: &[u8], shared: u32) -> Code {
-  match O::DIRECTION {
-    Some(direction) => Code::new(key, shared, direction),
-    None => Code::from_summary(order.hint(key)),
-  }
+pub(super) fn code<O: Policy>(order: &O, key: &[u8]) -> Code {
+  Code::from_summary(order.hint(key))
 }

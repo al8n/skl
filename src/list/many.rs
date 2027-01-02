@@ -8,8 +8,8 @@
 use core::{array, cmp, sync::atomic::Ordering::Relaxed};
 
 use super::{
-  node::{Link, Node, SHAPE},
-  order::{code, Policy, Probe},
+  node::{Node, SHAPE},
+  order::{Policy, Probe},
   search::{Place, Stand},
   Entry, List, Memory, Trailer, Word, LINK,
 };
@@ -141,7 +141,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
         // Somebody can have put another node here in the meantime. Then it is that one's turn.
         search.waits_for_key = false;
         let key = self.key(node);
-        let (side, shared) = probe.compare(key, link.code().columns());
+        let side = probe.compare(key);
         let hit = side.is_eq();
         let side = if hit {
           self.side(node, Stand::At(version))
@@ -151,12 +151,11 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
         match side {
           cmp::Ordering::Less => {
             place.prev = node;
-            place.code = probe.code(shared);
             continue;
           }
           cmp::Ordering::Equal => return Some(Some(node)),
           cmp::Ordering::Greater => {
-            place.next = Link::new(node, code(&self.order, key, shared));
+            place.next = link;
             place.hit = hit;
           }
         }

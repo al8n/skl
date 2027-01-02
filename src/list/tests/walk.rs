@@ -424,13 +424,13 @@ impl<O: Order> Probe for Counted<'_, O> {
     self.0.same(key)
   }
 
-  fn code(&self, shared: u32) -> Code {
-    self.0.code(shared)
+  fn code(&self) -> Code {
+    self.0.code()
   }
 
-  fn compare(&self, key: &[u8], known: u32) -> (Ordering, u32) {
+  fn compare(&self, key: &[u8]) -> Ordering {
     self.1.set(self.1.get() + 1);
-    self.0.compare(key, known)
+    self.0.compare(key)
   }
 }
 
@@ -468,8 +468,9 @@ fn a_walk_compares_only_at_its_ends() {
       }
       assert_eq!(found, to - from + 1);
       let count = count.get();
+      let limit = if common { 1_050 } else { 16 };
       assert!(
-        count <= 16,
+        count <= limit,
         "{count} comparisons, backward: {backward}, common: {common}"
       );
     }

@@ -5,7 +5,7 @@ use core::{cmp, sync::atomic::Ordering::Relaxed};
 use rarena_allocator::segment::AnySegment;
 
 use super::{
-  node::{compare, key_at, Code, Node, BACK, LINK, VERSION},
+  node::{key_at, Code, Node, BACK, LINK, VERSION},
   order::{code, Policy},
   List, Memory, Trailer, Word, MAX_HEIGHT,
 };
@@ -19,7 +19,7 @@ pub(crate) enum Damage {
   Bytes { node: u32 },
   /// An entry does not stand behind the one that leads to it.
   Order { level: usize, node: u32 },
-  /// The link to an entry does not say how its key differs from the one before.
+  /// The link to an entry does not carry the code of its key.
   Code { level: usize, node: u32 },
   /// An entry is not on the level below this one.
   Below { level: usize, node: u32 },
@@ -59,18 +59,17 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
 
         let at = node.0;
         let (key, version) = self.checked(level, node)?;
-        let (side, shared) = match before {
-          Some((key_before, version_before)) => {
-            let (_, shared) = compare(key_before, key, 0);
-            let side = self.order.compare(key_before, key);
-            (side.then(version.cmp(&version_before)), shared)
-          }
-          None => (cmp::Ordering::Less, 0),
+        let side = match before {
+          Some((key_before, version_before)) => self
+            .order
+            .compare(key_before, key)
+            .then(version.cmp(&version_before)),
+          None => cmp::Ordering::Less,
         };
         if side.is_ge() {
           return Err(Damage::Order { level, node: at });
         }
-        if link.code() != code(&self.order, key, shared) {
+        if link.code() != code(&self.order, key) {
           return Err(Damage::Code { level, node: at });
         }
         height = level + 1;

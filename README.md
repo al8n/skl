@@ -62,7 +62,7 @@ fn main() -> Result<(), skl::Error> {
 ## Features
 
 - **Unified single-list core:** Concurrent lock-free `SkipMap<K, V, C, T>` and MVCC `versioned::SkipMap<K, V, C, T>`, plus single-threaded counterparts under `unsync`, all built on one byte-level arena skip list.
-- **Offset-value-coded links:** Each link carries a 32-bit comparison code alongside its node offset so searches avoid touching unrelated keys, while bottom-level back-links keep reverse scans fast.
+- **Prefix-coded links:** Each link carries a 32-bit key summary alongside its node offset so searches avoid touching unrelated keys, while bottom-level back-links keep reverse scans fast.
 - **Typed keys and values:** Powered by `keyway::Stored`, supporting raw `[u8]`, `str`, numeric primitives, and custom encoded types with zero-copy in-place value writing via `insert_with` and `get_or_insert_with`.
 - **Byte-ordered and custom comparators:** `Ascend` and `Descend` compare encoded bytes and reject unordered key encodings (`Stored::ORDERED == false`) at compile time. Use `By(Natural)` or `By(comparator)` for custom decoded orderings, `With(order, equivalence)` for coarser reader equivalence, and `get_by` / `range_by` / `lower_bound_by` / `upper_bound_by` for queries of another type.
 - **MVCC snapshots and views:** `versioned::SkipMap` tracks `u64` versions per entry and provides lightweight `at(version)`, `all()`, and `valid_at(now)` views with double-ended `iter()` and `range(...)` iterators.

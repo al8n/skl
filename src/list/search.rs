@@ -4,7 +4,7 @@ use core::{cmp, sync::atomic::Ordering::Relaxed};
 
 use super::{
   node::{Code, Link, Node},
-  order::{code, Policy, Probe},
+  order::{Policy, Probe},
   Entry, List, Memory, Trailer, Word,
 };
 
@@ -25,7 +25,7 @@ pub(crate) enum Stand {
 pub(super) struct Place {
   /// The last node before the place.
   pub(super) prev: Node,
-  /// The code of the probe relative to `prev`.
+  /// The code of the probe.
   pub(super) code: Code,
   /// The link of `prev`, as it was read.
   pub(super) old: Link,
@@ -42,7 +42,7 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     let end = Link::new(self.tail(), Code::END);
     Place {
       prev: self.head(),
-      code: probe.code(0),
+      code: probe.code(),
       old: end,
       next: end,
       hit: false,
@@ -84,17 +84,16 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
       }
 
       let key = self.key(node);
-      let (side, shared) = probe.compare(key, link.code().columns());
+      let side = probe.compare(key);
       let hit = side.is_eq();
       let side = if hit { self.side(node, stand) } else { side };
       match side {
         cmp::Ordering::Less => {
           place.prev = node;
-          place.code = probe.code(shared);
         }
         cmp::Ordering::Equal => return Some(node),
         cmp::Ordering::Greater => {
-          place.next = Link::new(node, code(&self.order, key, shared));
+          place.next = link;
           place.hit = hit;
           return None;
         }

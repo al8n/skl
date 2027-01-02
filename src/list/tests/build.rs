@@ -9,7 +9,7 @@ use rarena_allocator::segment::AnySegment;
 use crate::{
   list::{
     memory::Word,
-    node::{compare, key_at, Code, Link, Node, Shape, Value, LINK, SHAPE, VERSION},
+    node::{key_at, Code, Link, Node, Shape, Value, LINK, SHAPE, VERSION},
     order::code,
     List, Memory, Order, MAX_HEIGHT,
   },
@@ -99,19 +99,16 @@ pub(super) fn build<O: Order, M: Memory, const VERSIONS: bool>(
       };
       list.value(node).store(word.0, Relaxed);
 
-      let before = last[0].map_or(list.head(), |(node, _)| node);
+      let before = last[0].unwrap_or(list.head());
       list.back(node).store(before.0, Relaxed);
       list.back(list.tail()).store(node.0, Relaxed);
+      let link = Link::new(node, code(&list.order, &row.key));
       for (level, last) in last.iter_mut().enumerate().take(height) {
-        let (before, shared) = match *last {
-          Some((node, key)) => (node, compare(key, &row.key, 0).1),
-          None => (list.head(), 0),
-        };
-        let link = Link::new(node, code(&list.order, &row.key, shared));
+        let before = last.unwrap_or(list.head());
         list.link(before, level).store(link.0, Relaxed);
         let end = Link::new(list.tail(), Code::END);
         list.link(node, level).store(end.0, Relaxed);
-        *last = Some((node, row.key.as_slice()));
+        *last = Some(node);
       }
     }
 

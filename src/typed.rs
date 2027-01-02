@@ -277,13 +277,13 @@ impl<K: ?Sized, C> Clone for BytesProbe<'_, K, C> {
 
 impl<K: ?Sized, C: KeyOrder<K>> Probe for BytesProbe<'_, K, C> {
   #[inline(always)]
-  fn code(&self, shared: u32) -> Code {
-    Key::new(self.bytes.as_slice(), self.order).code(shared)
+  fn code(&self) -> Code {
+    Key::new(self.bytes.as_slice(), self.order).code()
   }
 
   #[inline(always)]
-  fn compare(&self, key: &[u8], known: u32) -> (cmp::Ordering, u32) {
-    Key::new(self.bytes.as_slice(), self.order).compare(key, known)
+  fn compare(&self, key: &[u8]) -> cmp::Ordering {
+    Key::new(self.bytes.as_slice(), self.order).compare(key)
   }
 
   #[inline(always)]
@@ -330,13 +330,13 @@ where
   const CODED: bool = false;
 
   #[inline(always)]
-  fn code(&self, _shared: u32) -> Code {
+  fn code(&self) -> Code {
     Code::END
   }
 
   #[inline(always)]
-  fn compare(&self, key: &[u8], _known: u32) -> (cmp::Ordering, u32) {
-    (self.comparator.compare(decode::<K>(key), self.query), 0)
+  fn compare(&self, key: &[u8]) -> cmp::Ordering {
+    self.comparator.compare(decode::<K>(key), self.query)
   }
 
   #[inline(always)]

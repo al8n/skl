@@ -1,23 +1,13 @@
 //! The place of the last insert, where the next one begins to look.
 //!
 //! Keys often come in order: a table that is loaded, the rows of one transaction, times. Then each
-//! key has its place near the one before it. But a search begins at the head and goes down level by
-//! level, twenty of them in a list of a million entries, and comes to the same nodes again on most.
+//! key has its place right behind or right before the one before it. A search from the head goes
+//! down every level of the list and comes to the same nodes again on most.
 //!
-//! A [`Finger`] keeps those nodes, one for each level. The next search goes up from the lowest one,
-//! until the key lies between the node of a level and the one behind it, and goes down from there.
-//! So its way is as long as the two places are apart, and not as the list is high.
-//!
-//! **No keys are compared on the way up,** except once at its start. Take a node `p`, the last entry
-//! `x` behind it, and a key `k`.
-//!
-//! - If `k` stands behind `x`, then its code relative to `p` is the smaller one of two: that of `x`
-//!   relative to `p`, and that of `k` relative to `x`. For `k` parts from `p` in the column where `x`
-//!   does, or in the one where it parts from `x`, whichever comes first. If both are the same column,
-//!   then `k` is the latest of the three there, and a later key has the smaller code.
-//! - If `k` stands before `x`, and `p` parts from `x` in an earlier column than `k` does, then `p`
-//!   parts from `k` in that column too. So it stands before `k`, and the code is the same for both. In
-//!   all other cases the codes do not tell, and the way goes on.
+//! A [`Finger`] keeps those nodes and their links, one pair for each level. If the next key lies
+//! directly behind or directly before the last entry on the lowest level, and the kept links on the
+//! upper levels still match what is in the list, then those are the places on every level and only
+//! one or two keys were compared.
 
 use core::{
   cmp,
@@ -28,7 +18,7 @@ use super::{
   node::{Code, Link, Node},
   order::{code, Policy, Probe},
   search::{Place, Stand},
-  List, Memory, Trailer, Word, MAX_HEIGHT,
+  List, Memory, Trailer, MAX_HEIGHT,
 };
 
 /// The places of a key, one for each level.
@@ -104,11 +94,8 @@ pub(crate) struct Finger {
   /// On how many levels `before` knows a node, from the lowest one on. 0: the last place is not
   /// known.
   levels: usize,
-  /// A node before the last entry on each level, none of them before the one on the level above.
-  ///
-  /// The code of the last entry relative to a node is **the smallest one from the lowest level up to
-  /// this one**. So a search that goes up only a few levels changes only these.
-  before: [(Node, Code); MAX_HEIGHT],
+  /// A node before the last entry on each level and the link it held at the time of that insert.
+  before: [(Node, Link); MAX_HEIGHT],
   /// How many searches have missed. A hit makes up for a miss.
   misses: u8,
   /// At which entry from here on a resting finger looks again. 0: it does not rest.
@@ -137,7 +124,7 @@ impl Finger {
       last: Node(0),
       linked: 0,
       levels: 0,
-      before: [(Node(0), Code::END); MAX_HEIGHT],
+      before: [(Node(0), Link::new(Node(0), Code::END)); MAX_HEIGHT],
       misses: 0,
       rest: 1,
       pause: 1,
@@ -161,7 +148,7 @@ impl Finger {
     self.linked = linked;
     for (before, place) in self.before.iter_mut().zip(places).take(found.written) {
       let place = place.assume_init_ref();
-      *before = (place.prev, place.code);
+      *before = (place.prev, place.next);
     }
     self.levels = found.levels;
   }
@@ -195,9 +182,9 @@ impl Finger {
     }
   }
 
-  /// Goes up from the last entry to a level on which `probe` lies between two neighbours, and then
-  /// down as every search does. Returns on how many levels it has written a place, or `None` if the
-  /// key lies far away from the last one.
+  /// Checks whether `probe` lies directly behind or directly before the last entry and the kept
+  /// upper links are unchanged. Returns on how many levels it has written a place, or `None` if the
+  /// search has to start at the head.
   ///
   /// # Safety
   /// `before` knows a node of this list on `levels` levels, and `last` is an entry of it.
@@ -212,7 +199,7 @@ impl Finger {
   ) -> Result<Option<usize>, Node> {
     let last = self.last;
     let key = list.key(last);
-    let (side, shared) = probe.compare(key, 0);
+    let side = probe.compare(key);
     let same_key = side.is_eq();
     let side = if same_key {
       list.side(last, stand)
@@ -224,99 +211,108 @@ impl Finger {
       cmp::Ordering::Equal => return Err(last),
       cmp::Ordering::Greater => false,
     };
+
+    let probe_code = probe.code();
+    let reach = height.min(levels);
     if behind {
       // On the levels that the last entry has, no other node is as near.
-      let here = (last, probe.code(shared));
-      self
-        .before
-        .iter_mut()
-        .take(self.linked)
-        .for_each(|before| *before = here);
-    }
-
-    // The code of the later one of the two keys, relative to the node of the level.
-    let mut smallest = Code(u32::MAX);
-    // The lowest level from which on the place is known on all levels up to the present one.
-    let mut lowest = None;
-    let mut top = 0;
-    let steps = places.iter_mut().zip(&self.before);
-    for (level, (place, &(prev, known))) in steps.enumerate().take(levels) {
-      // The upper levels have few nodes, and the cache has all of them. A search from the head comes
-      // there as soon as this one.
-      if lowest.is_none() && level > levels / 2 {
+      for before in self.before.iter_mut().take(self.linked) {
+        before.0 = last;
+      }
+      let link0 = list.next(last, 0);
+      let after = link0.to();
+      let same_after = if after == list.tail() || (P::CODED && link0.code() < probe_code) {
+        false
+      } else {
+        let side = probe.compare(list.key(after));
+        let same = side.is_eq();
+        let side = if same { list.side(after, stand) } else { side };
+        match side {
+          cmp::Ordering::Less => return Ok(None),
+          cmp::Ordering::Equal => return Err(after),
+          cmp::Ordering::Greater => same,
+        }
+      };
+      places[0].write(Place {
+        prev: last,
+        code: probe_code,
+        old: link0,
+        next: link0,
+        hit: same_after,
+      });
+      for level in 1..reach {
+        let (prev, expected) = self.before[level];
+        let cur = list.next(prev, level);
+        if cur != expected {
+          return Ok(None);
+        }
+        places[level].write(Place {
+          prev,
+          code: probe_code,
+          old: cur,
+          next: cur,
+          hit: same_after && cur.to() == after,
+        });
+      }
+    } else {
+      let last_link = Link::new(last, code(&list.order, key));
+      for before in self.before.iter_mut().take(self.linked) {
+        before.1 = last_link;
+      }
+      let (prev0, expected0) = self.before[0];
+      let link0 = list.next(prev0, 0);
+      if link0 != expected0 {
         return Ok(None);
       }
-      top = level;
-
-      let (code_here, is_before) = if prev == list.head() {
-        // It has no key, and it stands before all.
-        (probe.code(0), true)
-      } else {
-        smallest = smallest.min(known);
-        let parts_earlier = O::DIRECTION.is_some() && smallest.shared() < shared;
-        (smallest, behind || parts_earlier)
-      };
-
-      let mut next = None;
-      let mut old = Link::new(list.tail(), Code::END);
-      if is_before {
-        old = list.next(prev, level);
-        if !behind && old.to() == last {
-          next = Some(Link::new(last, code(&list.order, key, shared)));
-        } else if old.code() < code_here || old.to() == list.tail() {
-          next = Some(old);
+      if prev0 != list.head() {
+        let side = probe.compare(list.key(prev0));
+        let side = if side.is_eq() {
+          list.side(prev0, stand)
+        } else {
+          side
+        };
+        match side {
+          cmp::Ordering::Less => {}
+          cmp::Ordering::Equal => return Err(prev0),
+          cmp::Ordering::Greater => return Ok(None),
         }
-        // If the codes are equal, only the keys can tell. They are not read here.
       }
-      let Some(next) = next else {
-        lowest = None;
-        continue;
-      };
-      place.write(Place {
-        prev,
-        code: code_here,
-        old,
-        next,
-        hit: same_key && next.to() == last,
+      places[0].write(Place {
+        prev: prev0,
+        code: probe_code,
+        old: link0,
+        next: link0,
+        hit: same_key,
       });
-      lowest = lowest.or(Some(level));
-      if level + 1 >= height {
-        break;
+      for level in 1..reach {
+        let (prev, expected) = self.before[level];
+        let cur = list.next(prev, level);
+        if cur != expected {
+          return Ok(None);
+        }
+        places[level].write(Place {
+          prev,
+          code: probe_code,
+          old: cur,
+          next: cur,
+          hit: same_key && cur.to() == last,
+        });
       }
     }
-    let Some(lowest) = lowest else {
-      return Ok(None);
-    };
 
-    // The levels above `top` keep their nodes. What was learned below counts for the first of them,
-    // and so for all.
-    if let Some((_, code)) = self.before.get_mut(top + 1) {
-      *code = smallest.min(*code);
-    }
-    let mut written = top + 1;
     if height > levels {
       // As far as the finger knows, there is nothing up there. `find` has looked at the height.
       let start = list.start(probe);
       for place in &mut places[levels..height] {
         place.write(start);
       }
-      written = height;
     }
-
-    let mut place = places[lowest].assume_init();
-    for level in (0..lowest).rev() {
-      // `place.prev` has this level, since it was found on a higher one.
-      if let Some(node) = list.walk(level, probe, stand, &mut place) {
-        return Err(node);
-      }
-      places[level].write(place);
-    }
-    Ok(Some(written))
+    Ok(Some(height))
   }
 }
 
-// SAFETY: Each of the two ways writes a place on every level below `height`: `climb` from `lowest` up
-// while it goes up, and below that while it goes down, and `places` as for the list itself.
+// SAFETY: Each of the two ways writes a place on every level below `height`: `climb` writes every
+// level from `0` to `height`, and `places` does so as for the list itself.
 unsafe impl Begin for &mut Finger {
   type Found = Found;
 

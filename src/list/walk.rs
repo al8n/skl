@@ -1,9 +1,9 @@
 //! From entry to entry, in both directions.
 
-use core::{mem, ops::Bound, sync::atomic::Ordering::Acquire};
+use core::{ops::Bound, sync::atomic::Ordering::Acquire};
 
 use super::{
-  node::{Code, Link, Node, MOST},
+  node::{Code, Link, Node},
   order::{code, Policy, Probe},
   search::{Place, Stand},
   Entry, List, Memory, Trailer, Word,
@@ -49,44 +49,11 @@ impl<P: Probe> Edge<P> {
     }
   }
 
-  /// Returns whether a key stands before this edge, and how many columns both have in common. At
-  /// least `known` are known to be the same.
+  /// Returns whether a key stands before this edge.
   #[inline(always)]
-  fn is_behind(&self, key: &[u8], known: u32) -> (bool, u32) {
-    let (side, shared) = self.probe.compare(key, known);
-    (side.is_lt() || self.behind && side.is_eq(), shared)
-  }
-}
-
-/// A note that is again what it was before if nobody keeps the new one.
-///
-/// A walk looks at one entry after the other, and notes at once what it learns about an edge. Then it
-/// asks the order and the trailer whether the entry is the next one, and they can panic. The note
-/// would then belong to an entry that the walk has not come to, and the walk would end too early.
-///
-/// A local that is stored at the end of the step would do as well. But with it the compiler makes a
-/// slower loop: a walk back takes 5 % more instructions.
-struct Undo<'a, T: Copy> {
-  now: &'a mut T,
-  before: T,
-}
-
-impl<'a, T: Copy> Undo<'a, T> {
-  #[inline(always)]
-  fn new(now: &'a mut T) -> Self {
-    Self { before: *now, now }
-  }
-
-  #[inline(always)]
-  fn keep(self) {
-    mem::forget(self);
-  }
-}
-
-impl<T: Copy> Drop for Undo<'_, T> {
-  #[inline]
-  fn drop(&mut self) {
-    *self.now = self.before;
+  fn is_behind(&self, key: &[u8]) -> bool {
+    let side = self.probe.compare(key);
+    side.is_lt() || self.behind && side.is_eq()
   }
 }
 
@@ -108,10 +75,6 @@ pub(crate) struct Walk<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, 
   /// The entries that came last from the two ends.
   front: Option<Entry<'a, O, M, VERSIONS, T>>,
   back: Option<Entry<'a, O, M, VERSIONS, T>>,
-  /// The code of the far edge relative to `front`.
-  limit: Code,
-  /// How many columns the near edge has in common with `back`.
-  shared: u32,
   finished: bool,
 }
 
@@ -146,8 +109,6 @@ impl<'a, O, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer>
       now,
       front: None,
       back: None,
-      limit: Code::END,
-      shared: 0,
       finished: false,
     }
   }
@@ -186,14 +147,10 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     entry: Entry<'a, O, M, VERSIONS, T>,
     version: u64,
     now: T::Now,
-    end: Option<&Edge<P>>,
+    _end: Option<&Edge<P>>,
   ) -> Self {
-    let limit = end.map_or(Code::END, |end| {
-      end.probe.code(end.is_behind(entry.key(), 0).1)
-    });
     Self {
       front: Some(entry),
-      limit,
       ..Self::at(entry.list, version, now)
     }
   }
@@ -204,12 +161,10 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     entry: Entry<'a, O, M, VERSIONS, T>,
     version: u64,
     now: T::Now,
-    start: Option<&Edge<P>>,
+    _start: Option<&Edge<P>>,
   ) -> Self {
-    let shared = start.map_or(0, |start| start.is_behind(entry.key(), 0).1);
     Self {
       back: Some(entry),
-      shared,
       ..Self::at(entry.list, version, now)
     }
   }
@@ -226,11 +181,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     }
     let first = match (&self.front, start) {
       (None, Some(start)) => Some(self.list.first(start, self.version)),
-      (None, None) => {
-        self.limit = end.map_or(Code::END, |end| end.probe.code(0));
-        None
-      }
-      (Some(_), _) => None,
+      _ => None,
     };
     self.forward(first, end)
   }
@@ -273,7 +224,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
       let mut first = list.first(edge, self.version);
       if let Some(start) = start {
         // SAFETY: Neither end of the list, so an entry.
-        if first != list.tail() && start.is_behind(unsafe { list.key(first) }, 0).0 {
+        if first != list.tail() && start.is_behind(unsafe { list.key(first) }) {
           first = list.first(start, self.version);
         }
       }
@@ -297,7 +248,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     let mut last = list.last(edge);
     if let Some(end) = end {
       // SAFETY: Neither end of the list, so an entry.
-      if last != list.head() && !end.is_behind(unsafe { list.key(last) }, 0).0 {
+      if last != list.head() && !end.is_behind(unsafe { list.key(last) }) {
         last = list.last(Some(end));
       }
     }
@@ -343,9 +294,9 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     // Whether it is known what the walk gets of the key of `at`. More entries can have it, and it
     // does not get those.
     let mut settled = self.front.is_some();
-    let limit = Undo::new(&mut self.limit);
+    let limit = end.map_or(Code::END, |end| end.probe.code());
 
-    let found = loop {
+    loop {
       let link = match first {
         Some(node) => Link::new(node, Code::END),
         // SAFETY: `at` is the head or an entry, and those are on the lowest level.
@@ -359,18 +310,11 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
       // and `at` is one if `settled` says that it was looked at.
       if let Some(end) = end {
         // The code decides, as in a search. There is none for the first entry.
-        if !P::CODED || first.is_some() || link.code() == *limit.now {
-          let known = if !P::CODED || first.is_some() {
-            0
-          } else {
-            link.code().columns()
-          };
-          let (inside, shared) = end.is_behind(unsafe { list.key(node) }, known);
-          if !inside {
+        if !P::CODED || first.is_some() || link.code() == limit {
+          if !end.is_behind(unsafe { list.key(node) }) {
             break None;
           }
-          *limit.now = end.probe.code(shared);
-        } else if link.code() < *limit.now {
+        } else if link.code() < limit {
           break None;
         }
       }
@@ -379,7 +323,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
       let before = core::mem::replace(&mut at, node);
       if VERSIONS || O::COARSER {
         if settled && !ALL {
-          if unsafe { list.same_key(before, link, node) } {
+          if unsafe { list.same_key(before, node) } {
             continue;
           }
           settled = false;
@@ -407,9 +351,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
         }
       }
       break Some(entry);
-    };
-    limit.keep();
-    found
+    }
   }
 
   /// Goes backward to the next entry that belongs to the walk, from `back`, or from `first`, which
@@ -428,13 +370,13 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
     };
     let mut at = self.back.as_ref().map_or(list.tail(), |back| back.node);
     let mut settled = self.back.is_some();
-    let shared = Undo::new(&mut self.shared);
+    let start_code = start.map_or(Code::END, |start| start.probe.code());
 
-    let found = 'walk: loop {
-      let (node, link) = match first {
-        Some(node) => (node, Link::new(at, Code::END)),
+    'walk: loop {
+      let node = match first {
+        Some(node) => node,
         // SAFETY: `at` is an entry: the walk has come to it.
-        None => unsafe { list.before(at) },
+        None => unsafe { list.before(at) }.0,
       };
       if node == stop || node == list.head() {
         break None;
@@ -442,14 +384,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
       // SAFETY of all blocks from here on: `node` is an entry, since it is neither end of the list,
       // and `at` is one if `settled` says that it was looked at.
       if let Some(start) = start {
-        let inside = if first.is_some() {
-          let outside;
-          (outside, *shared.now) = start.is_behind(unsafe { list.key(node) }, 0);
-          !outside
-        } else {
-          unsafe { list.stays_behind(start, node, link.code(), shared.now) }
-        };
-        if !inside {
+        if !unsafe { list.stays_behind(start, start_code, node) } {
           break None;
         }
       }
@@ -458,7 +393,7 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
       let behind = core::mem::replace(&mut at, node);
       if VERSIONS || O::COARSER {
         if settled && !ALL {
-          if unsafe { list.same_key(node, link, behind) } {
+          if unsafe { list.same_key(node, behind) } {
             continue;
           }
           settled = false;
@@ -468,24 +403,23 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
         }
         if !ALL {
           // The first visible member of this group comes last this way. Across distinct keys
-          // versions need not be monotone. Remember the edge state at the candidate too, since
-          // the next call resumes there even if we pass over newer entries before it.
-          let mut candidate = (at, *shared.now);
+          // versions need not be monotone.
+          let mut candidate = at;
           loop {
-            let (newer, link) = unsafe { list.before(at) };
+            let newer = unsafe { list.before(at) }.0;
             if newer == stop && self.front.is_some() {
               // The newest one, if it has this key, came from the front.
-              if unsafe { list.same_key(newer, link, at) } {
+              if unsafe { list.same_key(newer, at) } {
                 break 'walk None;
               }
               break;
             }
-            if newer == list.head() || !unsafe { list.same_key(newer, link, at) } {
+            if newer == list.head() || !unsafe { list.same_key(newer, at) } {
               break;
             }
             if O::COARSER {
               if let Some(start) = start {
-                if !unsafe { list.stays_behind(start, newer, link.code(), shared.now) } {
+                if !unsafe { list.stays_behind(start, start_code, newer) } {
                   break;
                 }
               }
@@ -497,9 +431,9 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
               }
               break;
             }
-            candidate = (at, *shared.now);
+            candidate = at;
           }
-          (at, *shared.now) = candidate;
+          at = candidate;
         }
       }
       let entry = unsafe { list.entry(at) };
@@ -510,50 +444,26 @@ impl<'a, O: Policy, M: Memory, const VERSIONS: bool, const ALL: bool, T: Trailer
         }
       }
       break Some(entry);
-    };
-    shared.keep();
-    found
+    }
   }
 }
 
 impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS, T> {
-  /// Returns whether an entry stands behind the near edge as the one behind it does, to which it has
-  /// a link with this code.
-  ///
-  /// Say that the edge and the entry behind have the first `s` columns in common, and the two entries
-  /// the first `c`. If `c` is larger, then the edge parts from both entries in the same column, and
-  /// stands before both. If `s` is larger, then this entry parts from the edge and the other one, and
-  /// stands before both. If they are the same, the next column decides. Each time that the answer is
-  /// yes, the edge has as many columns in common with this entry as with the one behind.
+  /// Returns whether an entry stands behind the near edge.
   ///
   /// # Safety
   /// `node` is an entry of the list.
   #[inline(always)]
-  unsafe fn stays_behind<P: Probe>(
-    &self,
-    edge: &Edge<P>,
-    node: Node,
-    link: Code,
-    shared: &mut u32,
-  ) -> bool {
+  unsafe fn stays_behind<P: Probe>(&self, edge: &Edge<P>, start_code: Code, node: Node) -> bool {
     let key = self.key(node);
-    let mut known = 0;
-    if P::CODED && O::DIRECTION.is_some() {
-      let common = link.shared();
-      if common != *shared {
-        return common > *shared;
-      }
-      let its = code(&self.order, key, common);
-      let that_of_the_edge = edge.probe.code(common);
-      if its != that_of_the_edge {
+    if P::CODED {
+      let its = code(&self.order, key);
+      if its != start_code {
         // The larger code is the earlier key.
-        return its < that_of_the_edge;
+        return its < start_code;
       }
-      known = its.columns();
     }
-    let outside;
-    (outside, *shared) = edge.is_behind(key, known);
-    !outside
+    !edge.is_behind(key)
   }
 
   /// Returns the first entry behind an edge, or the tail. Newer versions than `version` of the key of
@@ -607,18 +517,16 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     }
   }
 
-  /// Returns whether two entries have the same key. `link` was the link of the first when the second
-  /// was behind it, or is any that it has had since.
+  /// Returns whether two entries have the same key.
   ///
   /// # Safety
   /// Both are entries of this list, the first before the second.
   #[inline(always)]
-  unsafe fn same_key(&self, first: Node, link: Link, second: Node) -> bool {
+  unsafe fn same_key(&self, first: Node, second: Node) -> bool {
     if O::COARSER {
       self.order.equivalent(self.key(first), self.key(second))
     } else if O::DIRECTION.is_some() {
-      // Everything between two entries with the same key has this key too.
-      link.code() == Code::SAME && self.key(first) == self.key(second)
+      self.key(first) == self.key(second)
     } else {
       self
         .order
@@ -627,5 +535,3 @@ impl<O: Policy, M: Memory, const VERSIONS: bool, T: Trailer> List<O, M, VERSIONS
     }
   }
 }
-
-const _: () = assert!(MOST == Code::SAME.shared());

@@ -1,21 +1,21 @@
-//! What a link knows: held against a table that `codes.py` writes, and the rules of `Code` for
-//! every three keys of that table.
+//! What a link knows: the summary code of every key and the layout of packed node words.
 
 use core::cmp::Ordering;
 use std::vec::Vec;
 
 use crate::list::{
-  node::{compare, Code, Direction, Link, Node, Shape, Value, MAX_HEIGHT, MAX_KEY, MOST},
+  node::{Code, Link, Node, Shape, Value, MAX_HEIGHT, MAX_KEY},
   order::{code, Ascend, Descend, Key, Probe},
 };
 
-struct Row {
-  key: Vec<u8>,
-  /// The codes of the keys behind this one if the smallest stands first, of the next one first.
-  up: Vec<u32>,
-  /// The codes of the keys behind this one if the largest stands first, of the smallest one first.
-  down: Vec<u32>,
-}
+/// Keys that are hard to tell apart: empty, runs of zeros and `0xff`, shared prefixes across word
+/// boundaries, and adjacent suffixes.
+const STRANGE: &str = "\
+- 00 0000 000000 00000000 00*9 00*765 00*766 00*768 00*765+01 000001 0001 00ff 01 0100 010000 010001
+61 6100 610000 61000000 6161 616161 61616100 61616161 6162 616200 61620000 616263 61626364 616264
+75*3+30*12 75*3+30*11+31 75*3+30*10+31+30 75*3+30*9+313233 75*3+30*9+313234
+78*762 78*764 78*765 78*765+00 78*765+0001 78*766 78*765+7900 78*768 78*771 78*764+79
+ff ff00 ffff ffff00 ffffff ffffff00 ffffff01 ffffffff ff*12 ff*765 ff*766 feffff";
 
 /// Reads parts with `+` between them. Each is bytes in hex, or `hh*n` for `n` equal bytes.
 fn read(text: &str) -> Vec<u8> {
@@ -34,113 +34,41 @@ fn read(text: &str) -> Vec<u8> {
   key
 }
 
-/// The lines of the table, without what stands above it.
-fn lines() -> impl Iterator<Item = &'static str> {
-  include_str!("codes.txt")
-    .lines()
-    .filter(|line| !line.starts_with('#'))
-}
-
-fn table() -> Vec<Row> {
-  let codes = |text: &str| {
-    text
-      .split_whitespace()
-      .map(|code| u32::from_str_radix(code, 16).unwrap())
-      .collect()
-  };
-  lines()
-    .map(|line| {
-      let mut parts = line.split('|');
-      Row {
-        key: read(parts.next().unwrap()),
-        up: codes(parts.next().unwrap()),
-        down: codes(parts.next().unwrap()),
-      }
-    })
-    .collect()
-}
-
 /// Keys that are hard to tell apart, the smallest first.
 pub(super) fn strange_keys() -> Vec<Vec<u8>> {
-  // Many tests ask for them, and Miri would take half a minute each time to read the codes as well.
-  lines()
-    .map(|line| read(line.split('|').next().unwrap()))
-    .collect()
+  let mut keys: Vec<Vec<u8>> = STRANGE.split_whitespace().map(read).collect();
+  keys.sort();
+  keys.dedup();
+  keys
 }
 
-/// The code of `key` relative to `base`, which stands before it.
-fn code_of(key: &[u8], base: &[u8], direction: Direction) -> Code {
-  let (_, shared) = compare(base, key, 0);
-  Code::new(key, shared, direction)
+/// The first four bytes of a key, padded with zeros on the right.
+fn prefix(key: &[u8]) -> [u8; 4] {
+  let mut head = [0u8; 4];
+  let len = key.len().min(4);
+  head[..len].copy_from_slice(&key[..len]);
+  head
 }
 
-#[test]
-fn codes_are_those_of_the_table() {
-  let rows = table();
-  assert!(rows.windows(2).all(|pair| pair[0].key < pair[1].key));
-  for (i, row) in rows.iter().enumerate() {
-    let (before, behind) = (&rows[..i], &rows[i + 1..]);
-    assert_eq!((before.len(), behind.len()), (row.down.len(), row.up.len()));
-    for (other, &wanted) in behind.iter().zip(&row.up) {
-      let code = code_of(&other.key, &row.key, Direction::Up);
-      assert_eq!(code, Code(wanted), "{:x?} behind {:x?}", other.key, row.key);
-    }
-    for (other, &wanted) in before.iter().zip(&row.down) {
-      let code = code_of(&other.key, &row.key, Direction::Down);
-      assert_eq!(code, Code(wanted), "{:x?} behind {:x?}", other.key, row.key);
-    }
-  }
-}
-
-#[test]
-fn a_comparison_can_begin_where_the_keys_are_known_to_part() {
-  let keys = strange_keys();
-  for a in &keys {
-    for b in &keys {
-      let (side, shared) = compare(a, b, 0);
-      assert_eq!(side, a.cmp(b));
-      assert_eq!(compare(b, a, 0), (side.reverse(), shared));
-      for known in [1, 2, shared / 2, shared.saturating_sub(1), shared] {
-        if known <= shared {
-          assert_eq!(compare(a, b, known), (side, shared));
-        }
-      }
-      let probe = Key::new(b, &Descend);
-      assert_eq!(probe.compare(a, shared), (side.reverse(), shared));
-    }
-  }
-}
-
-/// Holds the codes of two keys behind the same node against the keys themselves.
+/// Holds the codes of two keys against the keys themselves, in both byte orders.
 #[test]
 fn the_larger_code_is_the_earlier_key() {
-  let mut keys = strange_keys();
-  if cfg!(miri) {
-    keys = keys.into_iter().step_by(5).collect();
-  }
+  let keys = strange_keys();
+  assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+
   let mut decided = 0;
-  for direction in [Direction::Up, Direction::Down] {
-    if direction == Direction::Down {
-      keys.reverse();
-    }
-    for (i, a) in keys.iter().enumerate() {
-      for (j, b) in keys.iter().enumerate().skip(i) {
-        for k in &keys[j..] {
-          let (code_b, code_k) = (code_of(b, a, direction), code_of(k, a, direction));
-          assert!(code_b >= code_k, "{b:x?} before {k:x?}, behind {a:x?}");
-          if code_b > code_k {
-            decided += 1;
-            assert_eq!(code_of(k, b, direction), code_k, "{k:x?} at {b:x?}");
-          } else {
-            // The comparison that has to decide can begin behind what the codes say.
-            let (_, shared) = compare(b, k, 0);
-            assert!(
-              code_b.columns() <= shared,
-              "{b:x?} and {k:x?}, behind {a:x?}"
-            );
-          }
-        }
+  for (i, a) in keys.iter().enumerate() {
+    for b in &keys[i..] {
+      let (up_a, up_b) = (code(&Ascend, a), code(&Ascend, b));
+      assert!(up_a >= up_b, "ascend: {a:x?} before {b:x?}");
+      assert_eq!(up_a > up_b, prefix(a) < prefix(b));
+      if up_a > up_b {
+        decided += 1;
       }
+
+      let (down_b, down_a) = (code(&Descend, b), code(&Descend, a));
+      assert!(down_b >= down_a, "descend: {b:x?} before {a:x?}");
+      assert_eq!(down_b > down_a, prefix(b) > prefix(a));
     }
   }
   assert!(decided > 0);
@@ -172,12 +100,12 @@ fn another_order_can_bring_a_summary() {
   let keys = numbers.map(u64::to_le_bytes);
   for (i, a) in keys.iter().enumerate() {
     for b in &keys[i + 1..] {
-      let (code_a, code_b) = (code(&Numbers, a, 0), code(&Numbers, b, 7));
+      let (code_a, code_b) = (code(&Numbers, a), code(&Numbers, b));
       assert!(code_a >= code_b);
       assert_eq!(code_a > code_b, number(a) >> 32 < number(b) >> 32);
       let probe = Key::new(b, &Numbers);
-      assert_eq!(probe.compare(a, 0), (Ordering::Less, 0));
-      assert_eq!(probe.code(3), code_b);
+      assert_eq!(probe.compare(a), Ordering::Less);
+      assert_eq!(probe.code(), code_b);
     }
   }
 }
@@ -185,15 +113,14 @@ fn another_order_can_bring_a_summary() {
 #[test]
 fn the_ends_of_the_codes() {
   // Nothing is behind the end of a list, so no code is smaller than its code, in both directions.
-  assert_eq!(code(&Ascend, b"\xff\xff\xff\xff", 0), Code::END);
-  assert_eq!(code(&Descend, b"", 0), Code::END);
-  assert_eq!(code(&Descend, b"\0\0\0\x01", 0), Code::END);
-  // Two keys with a code between them that is not `SAME` are not the same.
-  assert_eq!(code_of(b"ab\0", b"ab", Direction::Up), Code::SAME);
-  assert_eq!(code_of(b"ab", b"ab", Direction::Down), Code::SAME);
-  assert!(code_of(b"ab\0\x01", b"ab", Direction::Up) < Code::SAME);
-  assert!(Code::new(&[7; 765], MOST - 1, Direction::Up) < Code::SAME);
-  assert_eq!(Code::new(&[7; 768], MOST, Direction::Up), Code::SAME);
+  assert_eq!(code(&Ascend, b"\xff\xff\xff\xff"), Code::END);
+  assert_eq!(code(&Ascend, b"\xff\xff\xff\xff\x01"), Code::END);
+  assert_eq!(code(&Descend, b""), Code::END);
+  assert_eq!(code(&Descend, b"\0\0\0\0"), Code::END);
+  assert_eq!(code(&Descend, b"\0\0\0\0\x01"), Code::END);
+  assert!(code(&Descend, b"\0\0\0\x01") > Code::END);
+  assert_eq!(code(&Ascend, b""), Code(u32::MAX));
+  assert_eq!(code(&Descend, b"\xff\xff\xff\xff"), Code(u32::MAX));
 }
 
 #[test]
